@@ -99,6 +99,8 @@ const
   MAX_SEARCHES = 2;
   // Старые фото в контексте не повторяем: каждый кадр — сотни КБ в каждом запросе
   MAX_HISTORY_IMAGES = 3;
+  // Вложения одного запроса вместе не больше 6 МБ в base64: Caddy на NAS режет тело запроса на 8 МБ
+  MAX_REQUEST_IMAGE_CHARS = 6 * 1024 * 1024;
   SEARCH_TOOL_NAME = 'web_search';
 
 resourcestring
@@ -445,6 +447,7 @@ var
   LUserMessage: TChatMessage;
   LIndex: Integer;
   LImageCount: Integer;
+  LImageBudget: Integer;
 begin
   if FActive <> nil then
   begin
@@ -490,16 +493,21 @@ begin
   LMessages := FHistory.ToArray;
   // Оставляем картинки только у последних сообщений
   LImageCount := 0;
+  LImageBudget := MAX_REQUEST_IMAGE_CHARS;
   for LIndex := High(LMessages) downto 0 do
     if LMessages[LIndex].ImageBase64 <> '' then
     begin
       Inc(LImageCount);
-      if LImageCount > MAX_HISTORY_IMAGES then
+      // Самое новое фото идёт в запрос всегда; старые — пока укладываются в число и в общий размер
+      if (LImageCount > 1) and
+        ((LImageCount > MAX_HISTORY_IMAGES) or (Length(LMessages[LIndex].ImageBase64) > LImageBudget)) then
       begin
         LMessages[LIndex].ImageBase64 := '';
-        LMessages[LIndex].Content := '[Предыдущее фото не включено: в запрос передаются только последние 3 фото.] ' +
+        LMessages[LIndex].Content := '[Предыдущее фото не включено в запрос: лимит числа и размера вложений.] ' +
           LMessages[LIndex].Content;
-      end;
+      end
+      else
+        Dec(LImageBudget, Length(LMessages[LIndex].ImageBase64));
     end;
   LSystemPrompt := Trim(FSettingsStore.Load.SystemPrompt);
   // Без явной подсказки модель по 3 раза перефразирует один и тот же запрос, а без даты ищет вслепую.
