@@ -12,6 +12,7 @@ uses
   {$IF DEFINED(ANDROID)}
   Androidapi.Helpers,
   Androidapi.JNI.GraphicsContentViewText,
+  Androidapi.JNI.JavaTypes,
   Androidapi.JNI.Net,
   {$ELSEIF DEFINED(MSWINDOWS)}
   Winapi.Windows,

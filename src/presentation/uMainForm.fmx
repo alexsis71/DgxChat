@@ -1,9 +1,9 @@
-﻿object frmMain: TfrmMain
+object frmMain: TfrmMain
   Left = 0
   Top = 0
   Caption = 'DGX Chat'
-  ClientHeight = 750
-  ClientWidth = 400
+  ClientHeight = 752
+  ClientWidth = 398
   FormFactor.Width = 320
   FormFactor.Height = 480
   FormFactor.Devices = [Desktop]
