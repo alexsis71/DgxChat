@@ -39,8 +39,11 @@ type
     FScroll: TVertScrollBox;
     FItems: TObjectList<TChatBubble>;
     FOnCopy: TProc<string>;
+    FLastCopyTick: UInt64;
     FLife: ILifetime;
-    procedure BubbleClick(Sender: TObject);
+    procedure CopyBubble(Sender: TObject);
+    procedure BubbleDblClick(Sender: TObject);
+    procedure BubbleGesture(Sender: TObject; const EventInfo: TGestureEventInfo; var Handled: Boolean);
     procedure LinkClick(Sender: TObject);
     procedure LayoutBubble(ABubble: TChatBubble);
     procedure MeasureText(const AText: string; AFont: TFont; AMaxWidth: Single;
@@ -57,7 +60,7 @@ type
     procedure Clear;
     procedure Relayout;
     procedure ScrollToEnd;
-    /// <summary>Тап по пузырю: передаёт его текст (для копирования в буфер).</summary>
+    /// <summary>Долгое нажатие или двойной тап (двойной клик на ПК) по пузырю: передаёт его текст для копирования.</summary>
     property OnCopy: TProc<string> read FOnCopy write FOnCopy;
   end;
 
@@ -204,12 +207,33 @@ begin
   ABubble.Row.Height := LBubbleH + 2 * BUBBLE_MARGIN_V;
 end;
 
-procedure TChatView.BubbleClick(Sender: TObject);
+procedure TChatView.BubbleDblClick(Sender: TObject);
+begin
+  CopyBubble(Sender);
+end;
+
+procedure TChatView.BubbleGesture(Sender: TObject; const EventInfo: TGestureEventInfo;
+  var Handled: Boolean);
+begin
+  if (EventInfo.GestureID = igiLongTap) or (EventInfo.GestureID = igiDoubleTap) then
+  begin
+    CopyBubble(Sender);
+    Handled := True;
+  end;
+end;
+
+procedure TChatView.CopyBubble(Sender: TObject);
 var
   LItem: TChatBubble;
+  LNow: UInt64;
 begin
   if not Assigned(FOnCopy) then
     Exit;
+  // Двойной тап приходит и как жест, и как двойной клик: не копируем дважды подряд
+  LNow := TThread.GetTickCount64;
+  if LNow - FLastCopyTick < 700 then
+    Exit;
+  FLastCopyTick := LNow;
   for LItem in FItems do
     if LItem.Box = Sender then
     begin
@@ -244,7 +268,10 @@ begin
   Result.Box.Margins.Top := BUBBLE_MARGIN_V;
   Result.Box.Margins.Bottom := BUBBLE_MARGIN_V;
   Result.Box.HitTest := True;
-  Result.Box.OnClick := BubbleClick;
+  // Копирование — долгим нажатием или двойным тапом, чтобы не срабатывало при прокрутке и случайных касаниях
+  Result.Box.Touch.InteractiveGestures := [TInteractiveGesture.LongTap, TInteractiveGesture.DoubleTap];
+  Result.Box.OnGesture := BubbleGesture;
+  Result.Box.OnDblClick := BubbleDblClick;
 
   Result.Txt := CreateText(Result.Box, AText, FONT_SIZE, clrText, TTextAlign.Leading);
   Result.Txt.Align := TAlignLayout.Client;
