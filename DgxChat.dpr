@@ -10,6 +10,7 @@ uses
   uChatExceptions in 'src\shared\uChatExceptions.pas',
   uChatAuth in 'src\shared\uChatAuth.pas',
   uChatModels in 'src\model\uChatModels.pas',
+  uChatVision in 'src\shared\uChatVision.pas',
   uChatInterfaces in 'src\interfaces\uChatInterfaces.pas',
   uChatSettingsStore in 'src\shared\uChatSettingsStore.pas',
   uOpenAiChatClient in 'src\repository\uOpenAiChatClient.pas',

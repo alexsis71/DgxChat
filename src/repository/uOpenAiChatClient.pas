@@ -13,7 +13,8 @@ uses
   uChatModels,
   uChatInterfaces,
   uChatExceptions,
-  uChatAuth;
+  uChatAuth,
+  uChatVision;
 
 type
   /// <summary>Приёмник тела ответа: режет поток на строки SSE по мере поступления байт.</summary>
@@ -296,7 +297,7 @@ begin
     begin
       LItem := TJSONObject.Create;
       LItem.AddPair('role', ChatRoleToStr(LMessage.Role));
-      LItem.AddPair('content', LMessage.Content);
+      LItem.AddPair('content', BuildMessageContent(LMessage));
       if LMessage.ToolCallsJson <> '' then
         LItem.AddPair('tool_calls', TJSONObject.ParseJSONValue(LMessage.ToolCallsJson));
       if LMessage.ToolCallId <> '' then
@@ -441,6 +442,12 @@ begin
 
     if LResponse.StatusCode = 401 then
       raise EChatHttpException.Create(401, 'Сервер отклонил логин/пароль (401). Проверьте настройки.');
+    if (LResponse.StatusCode = 400) or (LResponse.StatusCode = 415) or (LResponse.StatusCode = 422) then
+      for var LMessage in AMessages do
+        if LMessage.ImageBase64 <> '' then
+          raise EChatHttpException.Create(LResponse.StatusCode,
+            'Сервер не принял запрос с фото. Проверьте поддержку изображений выбранной моделью. ' +
+            Copy(LSink.RawText, 1, 300));
     if LResponse.StatusCode <> 200 then
       raise EChatHttpException.Create(LResponse.StatusCode,
         Format('Ошибка сервера %d: %s', [LResponse.StatusCode, Copy(LSink.RawText, 1, 300)]));

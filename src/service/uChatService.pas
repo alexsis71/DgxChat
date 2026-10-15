@@ -49,7 +49,7 @@ type
     FConversationId: Int64;
     FLife: ILifetime;
     FLastRun: TChatRunInfo;
-    procedure StartRequest(const AText: string; AAddUser: Boolean;
+    procedure StartRequest(const AText, AImage: string; AAddUser: Boolean;
       const AOnDelta, AOnReasoning, AOnStatus: TChatDeltaProc; const AOnDone: TChatDoneProc);
     function BuildTitle(const AText: string): string;
     function GetBusy: Boolean;
@@ -59,7 +59,8 @@ type
   public
     constructor Create(const ASettingsStore: ISettingsStore; const ARepository: IChatRepository);
     destructor Destroy; override;
-    procedure Send(const AText: string; const AOnDelta, AOnReasoning, AOnStatus: TChatDeltaProc;
+    /// <summary>AImage — JPEG в base64 или пустая строка, если фото нет.</summary>
+    procedure Send(const AText, AImage: string; const AOnDelta, AOnReasoning, AOnStatus: TChatDeltaProc;
       const AOnDone: TChatDoneProc);
     /// <summary>Можно ли повторить: последний вопрос уже в истории, а ответа на него нет (ошибка, обрыв, «Стоп» без текста).</summary>
     function CanRetry: Boolean;
@@ -89,12 +90,15 @@ implementation
 uses
   System.JSON,
   uOpenAiChatClient,
-  uSearxSearch;
+  uSearxSearch,
+  uChatVision;
 
 const
   TITLE_MAX_LENGTH = 40;
   MAX_TOOL_ROUNDS = 2;
   MAX_SEARCHES = 2;
+  // Старые фото в контексте не повторяем: каждый кадр — сотни КБ в каждом запросе
+  MAX_HISTORY_IMAGES = 3;
   SEARCH_TOOL_NAME = 'web_search';
 
 resourcestring
@@ -406,12 +410,14 @@ function TChatService.CanRetry: Boolean;
 begin
   Result := (FActive = nil) and (FConversationId <> 0) and (FHistory.Count > 0) and
     (FHistory.Last.Role = crUser);
+  if Result then
+    Result := not ((FHistory.Last.ImageBase64 = '') and FHistory.Last.Content.StartsWith(PHOTO_MARK));
 end;
 
-procedure TChatService.Send(const AText: string; const AOnDelta, AOnReasoning, AOnStatus: TChatDeltaProc;
+procedure TChatService.Send(const AText, AImage: string; const AOnDelta, AOnReasoning, AOnStatus: TChatDeltaProc;
   const AOnDone: TChatDoneProc);
 begin
-  StartRequest(AText, True, AOnDelta, AOnReasoning, AOnStatus, AOnDone);
+  StartRequest(AText, AImage, True, AOnDelta, AOnReasoning, AOnStatus, AOnDone);
 end;
 
 procedure TChatService.Retry(const AOnDelta, AOnReasoning, AOnStatus: TChatDeltaProc;
@@ -422,10 +428,10 @@ begin
     AOnDone(cfAborted, 'Нечего повторять.');
     Exit;
   end;
-  StartRequest(FHistory.Last.Content, False, AOnDelta, AOnReasoning, AOnStatus, AOnDone);
+  StartRequest(FHistory.Last.Content, '', False, AOnDelta, AOnReasoning, AOnStatus, AOnDone);
 end;
 
-procedure TChatService.StartRequest(const AText: string; AAddUser: Boolean;
+procedure TChatService.StartRequest(const AText, AImage: string; AAddUser: Boolean;
   const AOnDelta, AOnReasoning, AOnStatus: TChatDeltaProc; const AOnDone: TChatDoneProc);
 var
   LClient: IChatClient;
@@ -437,6 +443,8 @@ var
   LConversationId: Int64;
   LCreated: Boolean;
   LUserMessage: TChatMessage;
+  LIndex: Integer;
+  LImageCount: Integer;
 begin
   if FActive <> nil then
   begin
@@ -447,7 +455,9 @@ begin
   LConversationId := FConversationId;
   LCreated := False;
   LUserMessage := TChatMessage.Create(crUser, AText);
+  LUserMessage.ImageBase64 := AImage;
   try
+    ValidateChatImage(AImage);
     LClient := TOpenAiChatClient.Create(FSettingsStore.Load);
     LSearch := TSearxSearch.Create(FSettingsStore.Load);
     if AAddUser then
@@ -478,6 +488,19 @@ begin
     FHistory.Add(LUserMessage);
 
   LMessages := FHistory.ToArray;
+  // Оставляем картинки только у последних сообщений
+  LImageCount := 0;
+  for LIndex := High(LMessages) downto 0 do
+    if LMessages[LIndex].ImageBase64 <> '' then
+    begin
+      Inc(LImageCount);
+      if LImageCount > MAX_HISTORY_IMAGES then
+      begin
+        LMessages[LIndex].ImageBase64 := '';
+        LMessages[LIndex].Content := '[Предыдущее фото не включено: в запрос передаются только последние 3 фото.] ' +
+          LMessages[LIndex].Content;
+      end;
+    end;
   LSystemPrompt := Trim(FSettingsStore.Load.SystemPrompt);
   // Без явной подсказки модель по 3 раза перефразирует один и тот же запрос, а без даты ищет вслепую.
   if FSettingsStore.Load.SearchEnabled then

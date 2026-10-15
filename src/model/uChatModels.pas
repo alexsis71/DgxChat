@@ -12,6 +12,8 @@ type
     ToolCallsJson: string;
     /// <summary>Для сообщения роли tool: id вызова, на который это ответ.</summary>
     ToolCallId: string;
+    /// <summary>JPEG в base64 (без префикса data:), сохраняется вместе с сообщением.</summary>
+    ImageBase64: string;
     class function Create(ARole: TChatRole; const AContent: string): TChatMessage; static;
   end;
 
@@ -64,6 +66,8 @@ type
 const
   /// <summary>Заголовок блока источников в сохранённом тексте ответа (по нему блок находят при открытии истории).</summary>
   SOURCES_HEADER = 'Источники:';
+  /// <summary>Метка для отображения фото и чтения истории ранних версий без сохранённого JPEG.</summary>
+  PHOTO_MARK = '[Фото] ';
 
 function ChatRoleToStr(ARole: TChatRole): string;
 /// <summary>Блок «Источники: [n] заголовок — ссылка» — одинаков для базы, контекста модели и копирования.</summary>
@@ -105,6 +109,7 @@ begin
   Result.Content := AContent;
   Result.ToolCallsJson := '';
   Result.ToolCallId := '';
+  Result.ImageBase64 := '';
 end;
 
 end.

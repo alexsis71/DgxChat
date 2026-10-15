@@ -57,6 +57,8 @@
         <DCC_F>false</DCC_F>
         <DCC_K>false</DCC_K>
         <AUP_INTERNET>true</AUP_INTERNET>
+        <AUP_CAMERA>true</AUP_CAMERA>
+        <EL_SecureFileSharing>true</EL_SecureFileSharing>
         <Icon_MainIcon>$(BDS)\bin\delphi_PROJECTICON.ico</Icon_MainIcon>
     </PropertyGroup>
     <PropertyGroup Condition="'$(Base_Android64)'!=''">
@@ -131,6 +133,7 @@
         <DCCReference Include="src\shared\uChatExceptions.pas"/>
         <DCCReference Include="src\shared\uChatAuth.pas"/>
         <DCCReference Include="src\model\uChatModels.pas"/>
+        <DCCReference Include="src\shared\uChatVision.pas"/>
         <DCCReference Include="src\interfaces\uChatInterfaces.pas"/>
         <DCCReference Include="src\shared\uChatSettingsStore.pas"/>
         <DCCReference Include="src\repository\uOpenAiChatClient.pas"/>

@@ -1,0 +1,69 @@
+unit uChatVision;
+
+interface
+
+uses
+  System.JSON, uChatModels;
+
+const
+  MAX_PHOTO_SIDE = 1280;
+  MAX_PHOTO_BYTES = 2 * 1024 * 1024;
+  MAX_PHOTO_BASE64 = ((MAX_PHOTO_BYTES + 2) div 3) * 4;
+  PHOTO_JPEG_QUALITY = 85;
+
+procedure ValidateChatImage(const ABase64: string);
+function BuildMessageContent(const AMessage: TChatMessage): TJSONValue;
+
+implementation
+
+uses
+  System.SysUtils, System.NetEncoding, uChatExceptions;
+
+procedure ValidateChatImage(const ABase64: string);
+var
+  LBytes: TBytes;
+begin
+  if ABase64 = '' then
+    Exit;
+  if Length(ABase64) > MAX_PHOTO_BASE64 then
+    raise EChatConfigException.Create('Фото слишком большое. Максимальный размер JPEG — 2 МБ.');
+  try
+    LBytes := TNetEncoding.Base64String.DecodeStringToBytes(ABase64);
+  except
+    raise EChatConfigException.Create('Не удалось прочитать фото. Прикрепите его заново.');
+  end;
+  if (Length(LBytes) < 4) or (Length(LBytes) > MAX_PHOTO_BYTES) then
+    raise EChatConfigException.Create('Недопустимый размер фото. Прикрепите его заново.');
+  if (LBytes[0] <> $FF) or (LBytes[1] <> $D8) or
+    (LBytes[Length(LBytes) - 2] <> $FF) or (LBytes[Length(LBytes) - 1] <> $D9) then
+    raise EChatConfigException.Create('Ожидалось фото в формате JPEG. Прикрепите его заново.');
+end;
+
+function BuildMessageContent(const AMessage: TChatMessage): TJSONValue;
+var
+  LParts: TJSONArray;
+  LText, LImage, LUrl: TJSONObject;
+begin
+  if (AMessage.Role <> crUser) or (AMessage.ImageBase64 = '') then
+    Exit(TJSONString.Create(AMessage.Content));
+  ValidateChatImage(AMessage.ImageBase64);
+  LParts := TJSONArray.Create;
+  try
+    LText := TJSONObject.Create;
+    LParts.AddElement(LText);
+    LText.AddPair('type', 'text');
+    LText.AddPair('text', AMessage.Content);
+    LImage := TJSONObject.Create;
+    LParts.AddElement(LImage);
+    LImage.AddPair('type', 'image_url');
+    LUrl := TJSONObject.Create;
+    LImage.AddPair('image_url', LUrl);
+    LUrl.AddPair('url', 'data:image/jpeg;base64,' + AMessage.ImageBase64);
+    Result := LParts;
+  except
+    LParts.Free;
+    raise;
+  end;
+end;
+
+end.

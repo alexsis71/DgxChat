@@ -20,9 +20,18 @@ uses
   FMX.Layouts,
   FMX.Platform,
   FMX.VirtualKeyboard,
+  FMX.Graphics,
+  FMX.Surfaces,
+  FMX.MediaLibrary,
+  FMX.MediaLibrary.Actions,
+  System.NetEncoding,
+  {$IF DEFINED(ANDROID)}
+  System.Permissions,
+  {$ENDIF}
   uChatModels,
   uChatInterfaces,
   uChatService,
+  uLifetime,
   uChatView;
 
 type
@@ -44,6 +53,12 @@ type
     FInput: TMemo;
     FBusyUi: Boolean;
     FBtnSend: TRectangle;
+    FBtnPhoto: TRectangle;
+    FPendingImage: string;
+    FLife: ILifetime;
+    FPhotoBusy: Boolean;
+    FCameraAction: TTakePhotoFromCameraAction;
+    FLibraryAction: TTakePhotoFromLibraryAction;
     FBtnThink: TRectangle;
     FBtnSearch: TRectangle;
     FToast: TRectangle;
@@ -73,8 +88,18 @@ type
     procedure SetBusyUi(ABusy: Boolean);
     procedure UpdateSendCaption;
     procedure InputChanged(Sender: TObject);
-    procedure StartRequest(const AText: string; ARetry: Boolean);
+    procedure StartRequest(const AText: string; ARetry: Boolean; const AImage: string = '');
     procedure HideKeyboard;
+    procedure PhotoClick(Sender: TObject);
+    procedure TakeFromCamera;
+    procedure TakeFromLibrary;
+    procedure TakeFromFile;
+    procedure PhotoTaken(Image: TBitmap);
+    procedure PhotoFailed(AFailureCause: TTakingFailureCause);
+    procedure PhotoCancelled;
+    procedure SetPhotoBusy(AValue: Boolean);
+    procedure AttachBitmap(ABitmap: TBitmap);
+    procedure ClearPhoto;
     procedure AddHistoryMessage(const AMessage: TChatMessage);
     procedure ResetChatView;
     procedure ShowModalAndFree(AForm: TForm; const AOnClose: TProc<TModalResult>);
@@ -90,6 +115,7 @@ implementation
 uses
   uChatUi,
   uChatSettingsStore,
+  uChatVision,
   uSqliteChatRepository,
   uNullChatRepository,
   uSettingsForm,
@@ -100,12 +126,25 @@ const
   INPUT_BAR_HEIGHT = 112;
   INPUT_HEIGHT = 64;
   CHIP_HEIGHT = 26;
-  SEND_WIDTH = 96;
+  SEND_WIDTH = 88;
+  PHOTO_BUTTON = 44;
 
 resourcestring
   SSend = 'Отправить';
   SStop = 'Стоп';
   SRetry = 'Повторить';
+  SPhoto = 'Фото';
+  SPhotoTitle = 'Фото к вопросу';
+  SPhotoCamera = 'Сделать фото';
+  SPhotoCameraSub = 'Откроется камера';
+  SPhotoLibrary = 'Выбрать из галереи';
+  SPhotoFile = 'Выбрать файл…';
+  SPhotoRemove = 'Убрать фото';
+  SPhotoRemoveSub = 'Фото к вопросу уже прикреплено';
+  SPhotoQuestion = 'Что на этом изображении?';
+  SCameraDenied = 'Нет доступа к камере. Разрешите её в настройках приложения.';
+  SPhotoFailed = 'Не удалось получить снимок.';
+  SPhotoFilter = 'Изображения|*.jpg;*.jpeg;*.png;*.bmp';
   SFooterFirst = 'до текста %s с';
   SFooterTotal = 'всего %s с';
   SFooterSpeed = '~%d ток/с';
@@ -142,6 +181,7 @@ procedure TfrmMain.FormCreate(Sender: TObject);
 var
   LRepository: IChatRepository;
 begin
+  FLife := TLifetime.Create;
   FStore := TIniSettingsStore.Create;
   try
     LRepository := TSqliteChatRepository.Create;
@@ -176,6 +216,8 @@ end;
 
 procedure TfrmMain.FormDestroy(Sender: TObject);
 begin
+  if FLife <> nil then
+    FLife.Kill;
   FService.Free;
   FView.Free;
 end;
@@ -202,6 +244,8 @@ begin
   FInput.OnKeyDown := InputKeyDown;
   FInput.OnChangeTracking := InputChanged;
   FBtnSend := CreateButton(FBottom, SSend, clrAccent, clrBg, SendClick);
+  FBtnPhoto := CreateButton(FBottom, SPhoto, clrPanel2, clrAccent2, PhotoClick);
+  ButtonText(FBtnPhoto).Font.Size := 12;
   FBtnThink := CreateButton(FBottom, '', clrPanel2, clrAccent2, ThinkClick);
   ButtonText(FBtnThink).Font.Size := 12;
   FBtnSearch := CreateButton(FBottom, '', clrPanel2, clrAccent2, SearchClick);
@@ -216,6 +260,20 @@ begin
   FToast.Visible := False;
   FToast.HitTest := False;
   CreateText(FToast, '', 13, clrText, TTextAlign.Center).Align := TAlignLayout.Client;
+
+  FCameraAction := TTakePhotoFromCameraAction.Create(Self);
+  FCameraAction.MaxWidth := MAX_PHOTO_SIDE;
+  FCameraAction.MaxHeight := MAX_PHOTO_SIDE;
+  FCameraAction.OnDidFinishTaking := PhotoTaken;
+  FCameraAction.OnDidFailTaking := PhotoFailed;
+  FCameraAction.OnDidCancelTaking := PhotoCancelled;
+  FCameraAction.NeedSaveToAlbum := False;
+  FLibraryAction := TTakePhotoFromLibraryAction.Create(Self);
+  FLibraryAction.MaxWidth := MAX_PHOTO_SIDE;
+  FLibraryAction.MaxHeight := MAX_PHOTO_SIDE;
+  FLibraryAction.OnDidFinishTaking := PhotoTaken;
+  FLibraryAction.OnDidFailTaking := PhotoFailed;
+  FLibraryAction.OnDidCancelTaking := PhotoCancelled;
 
   FToastTimer := TTimer.Create(Self);
   FToastTimer.Enabled := False;
@@ -237,8 +295,10 @@ begin
 
   FBtnThink.SetBounds(8, 8, 150, CHIP_HEIGHT);
   FBtnSearch.SetBounds(166, 8, 110, CHIP_HEIGHT);
+  FBtnPhoto.SetBounds(8, 40 + INPUT_HEIGHT - PHOTO_BUTTON, PHOTO_BUTTON, PHOTO_BUTTON);
   FBtnSend.SetBounds(LWidth - SEND_WIDTH - 8, 40 + INPUT_HEIGHT - 44, SEND_WIDTH, 44);
-  FInputBox.SetBounds(8, 40, Max(LWidth - SEND_WIDTH - 24, 60), INPUT_HEIGHT);
+  FInputBox.SetBounds(8 + PHOTO_BUTTON + 6, 40,
+    Max(LWidth - SEND_WIDTH - PHOTO_BUTTON - 28, 60), INPUT_HEIGHT);
 end;
 
 procedure TfrmMain.FormResized(Sender: TObject);
@@ -367,6 +427,7 @@ end;
 procedure TfrmMain.SetBusyUi(ABusy: Boolean);
 begin
   FBusyUi := ABusy;
+  FBtnPhoto.Enabled := not (FBusyUi or FPhotoBusy);
   UpdateSendCaption;
 end;
 
@@ -375,7 +436,7 @@ begin
   if FBusyUi then
     ButtonText(FBtnSend).Text := SStop
   // «Повторить» вместо «Отправить», когда последний вопрос остался без ответа и поле пустое
-  else if (Trim(FInput.Text) = '') and (FService <> nil) and FService.CanRetry then
+  else if (Trim(FInput.Text) = '') and (FPendingImage = '') and (FService <> nil) and FService.CanRetry then
     ButtonText(FBtnSend).Text := SRetry
   else
     ButtonText(FBtnSend).Text := SSend;
@@ -388,6 +449,7 @@ end;
 
 procedure TfrmMain.ResetChatView;
 begin
+  ClearPhoto;
   FCurrentBubble := nil;
   FReply := '';
   FThought := '';
@@ -395,16 +457,25 @@ begin
 end;
 
 procedure TfrmMain.ShowModalAndFree(AForm: TForm; const AOnClose: TProc<TModalResult>);
+var
+  LLife: ILifetime;
 begin
+  LLife := FLife;
   AForm.ShowModal(
     procedure(AResult: TModalResult)
     begin
-      AOnClose(AResult);
-      TThread.ForceQueue(nil,
-        procedure
-        begin
-          AForm.Free;
-        end);
+      if not LLife.Alive then
+        Exit;
+      try
+        AOnClose(AResult);
+      finally
+        TThread.ForceQueue(nil,
+          procedure
+          begin
+            if LLife.Alive then
+              AForm.Free;
+          end);
+      end;
     end);
 end;
 
@@ -448,12 +519,17 @@ begin
     FView.SetSources(LBubble, LSources);
   end
   else
-    FView.Add(AMessage.Role, AMessage.Content);
+  begin
+    LBubble := FView.Add(AMessage.Role, AMessage.Content);
+    if AMessage.ImageBase64 <> '' then
+      FView.SetImage(LBubble, AMessage.ImageBase64);
+  end;
 end;
 
 procedure TfrmMain.SendClick(Sender: TObject);
 var
   LText: string;
+  LImage: string;
 begin
   if FService.Busy then
   begin
@@ -462,15 +538,238 @@ begin
   end;
 
   LText := Trim(FInput.Text);
-  if LText = '' then
+  if (LText = '') and (FPendingImage = '') then
   begin
     // пустое поле + «Повторить»
     if FService.CanRetry then
       StartRequest('', True);
     Exit;
   end;
+  if LText = '' then
+    LText := SPhotoQuestion;
+  LImage := FPendingImage;
   FInput.Text := '';
-  StartRequest(LText, False);
+  StartRequest(LText, False, LImage);
+  if FService.Busy then
+    ClearPhoto
+  else
+    // Ошибка до запуска запроса (настройки/SQLite): оставляем фото и вопрос для исправления.
+    FInput.Text := LText;
+end;
+
+procedure TfrmMain.ClearPhoto;
+begin
+  FPendingImage := '';
+  FBtnPhoto.Fill.Bitmap.Bitmap.SetSize(0, 0);
+  FBtnPhoto.Fill.Kind := TBrushKind.Solid;
+  FBtnPhoto.Fill.Color := clrPanel2;
+  ButtonText(FBtnPhoto).Text := SPhoto;
+  UpdateSendCaption;
+end;
+
+procedure TfrmMain.AttachBitmap(ABitmap: TBitmap);
+var
+  LSide: Integer;
+  LScale: Single;
+  LSurface: TBitmapSurface;
+  LStream: TMemoryStream;
+  LParams: TBitmapCodecSaveParams;
+  LBitmap: TBitmap;
+  LEncoded: string;
+begin
+  if (ABitmap = nil) or ABitmap.IsEmpty then
+    raise Exception.Create(SPhotoFailed);
+  LBitmap := TBitmap.Create;
+  try
+    LBitmap.Assign(ABitmap);
+    LSide := Max(LBitmap.Width, LBitmap.Height);
+    if LSide > MAX_PHOTO_SIDE then
+    begin
+      LScale := MAX_PHOTO_SIDE / LSide;
+      LBitmap.Resize(Max(1, Round(LBitmap.Width * LScale)), Max(1, Round(LBitmap.Height * LScale)));
+    end;
+
+    LSurface := TBitmapSurface.Create;
+    try
+      LStream := TMemoryStream.Create;
+      try
+        LSurface.Assign(LBitmap);
+        LParams.Quality := PHOTO_JPEG_QUALITY;
+        if not TBitmapCodecManager.SaveToStream(LStream, LSurface, '.jpg', @LParams) then
+          raise Exception.Create(SPhotoFailed);
+        LEncoded := TNetEncoding.Base64String.EncodeBytesToString(LStream.Memory, LStream.Size);
+        ValidateChatImage(LEncoded);
+      finally
+        LStream.Free;
+      end;
+    finally
+      LSurface.Free;
+    end;
+
+    // Миниатюра вместо подписи «Фото»; нажатие снова открывает меню с удалением вложения.
+    FBtnPhoto.Fill.Kind := TBrushKind.Bitmap;
+    FBtnPhoto.Fill.Bitmap.WrapMode := TWrapMode.TileStretch;
+    FBtnPhoto.Fill.Bitmap.Bitmap.Assign(LBitmap);
+    FPendingImage := LEncoded;
+    ButtonText(FBtnPhoto).Text := '';
+    UpdateSendCaption;
+  finally
+    LBitmap.Free;
+  end;
+end;
+
+procedure TfrmMain.PhotoTaken(Image: TBitmap);
+begin
+  SetPhotoBusy(False);
+  try
+    AttachBitmap(Image);
+  except
+    on E: Exception do
+      ShowMessage(E.Message);
+  end;
+end;
+
+procedure TfrmMain.PhotoFailed(AFailureCause: TTakingFailureCause);
+begin
+  SetPhotoBusy(False);
+  ShowMessage(SPhotoFailed);
+end;
+
+procedure TfrmMain.PhotoCancelled;
+begin
+  SetPhotoBusy(False);
+end;
+
+procedure TfrmMain.SetPhotoBusy(AValue: Boolean);
+begin
+  FPhotoBusy := AValue;
+  FBtnSend.Enabled := not AValue;
+  FBtnPhoto.Enabled := not (AValue or FBusyUi);
+  FBtnHistory.Enabled := not AValue;
+  FBtnNew.Enabled := not AValue;
+end;
+
+procedure TfrmMain.TakeFromCamera;
+{$IF DEFINED(ANDROID)}
+var
+  LLife: ILifetime;
+{$ENDIF}
+begin
+  SetPhotoBusy(True);
+  {$IF DEFINED(ANDROID)}
+  LLife := FLife;
+  PermissionsService.RequestPermissions(['android.permission.CAMERA'],
+    procedure(const APermissions: TClassicStringDynArray; const AGrantResults: TClassicPermissionStatusDynArray)
+    begin
+      if not LLife.Alive then
+        Exit;
+      if (Length(AGrantResults) = 1) and (AGrantResults[0] = TPermissionStatus.Granted) then
+      begin
+        try
+          if not FCameraAction.Execute then
+            PhotoFailed(TTakingFailureCause.UnknownError);
+        except
+          on E: Exception do
+          begin
+            SetPhotoBusy(False);
+            ShowMessage(SPhotoFailed + ' ' + E.Message);
+          end;
+        end;
+      end
+      else
+      begin
+        SetPhotoBusy(False);
+        ShowMessage(SCameraDenied);
+      end;
+    end);
+  {$ELSE}
+  if not FCameraAction.Execute then
+    PhotoFailed(TTakingFailureCause.UnknownError);
+  {$ENDIF}
+end;
+
+procedure TfrmMain.TakeFromLibrary;
+begin
+  SetPhotoBusy(True);
+  if not FLibraryAction.Execute then
+    PhotoFailed(TTakingFailureCause.UnknownError);
+end;
+
+procedure TfrmMain.TakeFromFile;
+var
+  LDialog: TOpenDialog;
+  LBitmap: TBitmap;
+begin
+  LDialog := TOpenDialog.Create(Self);
+  try
+    LDialog.Filter := SPhotoFilter;
+    if not LDialog.Execute then
+      Exit;
+    LBitmap := TBitmap.Create;
+    try
+      LBitmap.LoadThumbnailFromFile(LDialog.FileName, MAX_PHOTO_SIDE, MAX_PHOTO_SIDE, False);
+      PhotoTaken(LBitmap);
+    finally
+      LBitmap.Free;
+    end;
+  finally
+    LDialog.Free;
+  end;
+end;
+
+procedure TfrmMain.PhotoClick(Sender: TObject);
+var
+  LList: TfrmList;
+  LEntries: TArray<TListEntry>;
+  LLife: ILifetime;
+begin
+  if FBusyUi or FPhotoBusy then
+    Exit;
+  LLife := FLife;
+  LEntries := nil;
+  if FPendingImage <> '' then
+    LEntries := LEntries + [TListEntry.Create('remove', SPhotoRemove, SPhotoRemoveSub, False)];
+  {$IF DEFINED(ANDROID) OR DEFINED(IOS)}
+  LEntries := LEntries + [TListEntry.Create('camera', SPhotoCamera, SPhotoCameraSub, False),
+    TListEntry.Create('library', SPhotoLibrary, '', False)];
+  {$ELSE}
+  LEntries := LEntries + [TListEntry.Create('file', SPhotoFile, '', False)];
+  {$ENDIF}
+
+  LList := TfrmList.Create(Self);
+  LList.Setup(SPhotoTitle, LEntries, False, '', nil);
+  ShowModalAndFree(LList,
+    procedure(AResult: TModalResult)
+    var
+      LKey: string;
+    begin
+      if AResult <> mrOk then
+        Exit;
+      LKey := LList.SelectedKey;
+      // Системные экраны камеры и галереи открываем уже после закрытия нашего меню
+      TThread.ForceQueue(nil,
+        procedure
+        begin
+          if not LLife.Alive then
+            Exit;
+          try
+            if LKey = 'remove' then
+              ClearPhoto
+            else if LKey = 'camera' then
+              TakeFromCamera
+            else if LKey = 'library' then
+              TakeFromLibrary
+            else if LKey = 'file' then
+              TakeFromFile;
+          except
+            on E: Exception do
+            begin
+              SetPhotoBusy(False);
+              ShowMessage(E.Message);
+            end;
+          end;
+        end);
+    end);
 end;
 
 procedure TfrmMain.HideKeyboard;
@@ -488,7 +787,7 @@ begin
 end;
 {$ENDIF}
 
-procedure TfrmMain.StartRequest(const AText: string; ARetry: Boolean);
+procedure TfrmMain.StartRequest(const AText: string; ARetry: Boolean; const AImage: string);
 var
   LDelta: TChatDeltaProc;
   LReasoning: TChatDeltaProc;
@@ -499,7 +798,11 @@ begin
   if ARetry then
     FView.RemoveLastAssistant
   else
-    FView.Add(crUser, AText);
+  begin
+    var LUserBubble := FView.Add(crUser, AText);
+    if AImage <> '' then
+      FView.SetImage(LUserBubble, AImage);
+  end;
   FCurrentBubble := FView.Add(crAssistant, SThinking);
   FReply := '';
   FThought := '';
@@ -580,7 +883,7 @@ begin
   if ARetry then
     FService.Retry(LDelta, LReasoning, LStatus, LDone)
   else
-    FService.Send(AText, LDelta, LReasoning, LStatus, LDone);
+    FService.Send(AText, AImage, LDelta, LReasoning, LStatus, LDone);
 end;
 
 procedure TfrmMain.NewClick(Sender: TObject);

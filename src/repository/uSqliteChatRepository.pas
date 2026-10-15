@@ -37,7 +37,7 @@ type
     procedure EnsureSchema;
     function NowUnix: Int64;
   public
-    constructor Create;
+    constructor Create(const ADatabasePath: string = '');
     destructor Destroy; override;
     function ListConversations: TArray<TConversationInfo>;
     function CreateConversation(const ATitle: string): Int64;
@@ -50,13 +50,16 @@ implementation
 
 { TSqliteChatRepository }
 
-constructor TSqliteChatRepository.Create;
+constructor TSqliteChatRepository.Create(const ADatabasePath: string);
 begin
   inherited Create;
   FConnection := TFDConnection.Create(nil);
   FConnection.LoginPrompt := False;
   FConnection.DriverName := 'SQLite';
-  FConnection.Params.Values['Database'] := TPath.Combine(TPath.GetHomePath, 'dgxchat.db');
+  if ADatabasePath = '' then
+    FConnection.Params.Values['Database'] := TPath.Combine(TPath.GetHomePath, 'dgxchat.db')
+  else
+    FConnection.Params.Values['Database'] := ADatabasePath;
   FConnection.Connected := True;
   FConnection.ExecSQL('PRAGMA foreign_keys = ON');
   EnsureSchema;
@@ -114,6 +117,20 @@ begin
     FConnection.ExecSQL('PRAGMA user_version = 1');
   end;
 
+  // v2: фото хранится с сообщением; старые текстовые диалоги сохраняются без изменений.
+  if LVersion < 2 then
+  begin
+    FConnection.StartTransaction;
+    try
+      FConnection.ExecSQL('ALTER TABLE messages ADD COLUMN image_base64 TEXT NOT NULL DEFAULT ' + QuotedStr(''));
+      FConnection.ExecSQL('PRAGMA user_version = 2');
+      FConnection.Commit;
+    except
+      FConnection.Rollback;
+      raise;
+    end;
+  end;
+
   FConnection.ExecSQL(
     'CREATE INDEX IF NOT EXISTS ix_messages_conversation ON messages (conversation_id)');
 end;
@@ -165,19 +182,22 @@ function TSqliteChatRepository.LoadMessages(AConversationId: Int64): TArray<TCha
 var
   LQuery: TFDQuery;
   LList: TList<TChatMessage>;
+  LMessage: TChatMessage;
 begin
   LList := TList<TChatMessage>.Create;
   LQuery := TFDQuery.Create(nil);
   try
     LQuery.Connection := FConnection;
-    LQuery.SQL.Text := 'SELECT role, content FROM messages WHERE conversation_id = :id ORDER BY id';
+    LQuery.SQL.Text := 'SELECT role, content, image_base64 FROM messages WHERE conversation_id = :id ORDER BY id';
     LQuery.ParamByName('id').AsLargeInt := AConversationId;
     LQuery.Open;
     while not LQuery.Eof do
     begin
-      LList.Add(TChatMessage.Create(
+      LMessage := TChatMessage.Create(
         TChatRole(LQuery.FieldByName('role').AsInteger),
-        LQuery.FieldByName('content').AsString));
+        LQuery.FieldByName('content').AsString);
+      LMessage.ImageBase64 := LQuery.FieldByName('image_base64').AsString;
+      LList.Add(LMessage);
       LQuery.Next;
     end;
     Result := LList.ToArray;
@@ -192,11 +212,18 @@ var
   LNow: Int64;
 begin
   LNow := NowUnix;
-  FConnection.ExecSQL(
-    'INSERT INTO messages (conversation_id, role, content, created_at) VALUES (:c, :r, :t, :n)',
-    [AConversationId, Ord(AMessage.Role), AMessage.Content, LNow]);
-  FConnection.ExecSQL('UPDATE conversations SET updated_at = :u WHERE id = :id',
-    [LNow, AConversationId]);
+  FConnection.StartTransaction;
+  try
+    FConnection.ExecSQL(
+      'INSERT INTO messages (conversation_id, role, content, created_at, image_base64) VALUES (:c, :r, :t, :n, :i)',
+      [AConversationId, Ord(AMessage.Role), AMessage.Content, LNow, AMessage.ImageBase64]);
+    FConnection.ExecSQL('UPDATE conversations SET updated_at = :u WHERE id = :id',
+      [LNow, AConversationId]);
+    FConnection.Commit;
+  except
+    FConnection.Rollback;
+    raise;
+  end;
 end;
 
 procedure TSqliteChatRepository.DeleteConversation(AConversationId: Int64);

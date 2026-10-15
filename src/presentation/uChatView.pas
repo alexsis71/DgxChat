@@ -25,6 +25,7 @@ type
     Row: TLayout;
     Box: TRectangle;
     Txt: TText;
+    Photo: TImage;
     /// <summary>Нижняя часть пузыря: ссылки на источники и строка со временем ответа.</summary>
     Extra: TLayout;
     LinkBox: TLayout;
@@ -53,6 +54,7 @@ type
     destructor Destroy; override;
     function Add(ARole: TChatRole; const AText: string): TChatBubble;
     procedure SetText(ABubble: TChatBubble; const AText: string);
+    procedure SetImage(ABubble: TChatBubble; const ABase64: string);
     procedure SetFooter(ABubble: TChatBubble; const AText: string);
     procedure SetSources(ABubble: TChatBubble; const ASources: TArray<TSearchResult>);
     /// <summary>Убирает последний пузырь, если это ответ ассистента (для «Повторить»).</summary>
@@ -70,7 +72,9 @@ function SplitSources(const AText: string; out ABody: string; out ASources: TArr
 implementation
 
 uses
+  System.NetEncoding,
   uChatUi,
+  uChatVision,
   uOpenUrl;
 
 const
@@ -189,6 +193,11 @@ begin
     LTextW, LTextH);
   LBubbleW := Min(LBubbleMax, LTextW + 2 * BUBBLE_PADDING + 2);
   LBubbleH := LTextH + 2 * BUBBLE_PADDING + 2;
+  if ABubble.Photo <> nil then
+  begin
+    LBubbleW := Min(LBubbleMax, Max(LBubbleW, 240));
+    LBubbleH := LBubbleH + ABubble.Photo.Height + EXTRA_GAP;
+  end;
 
   LExtraH := ABubble.LinkCount * LINK_HEIGHT;
   if ABubble.Foot.Text <> '' then
@@ -310,6 +319,57 @@ end;
 procedure TChatView.SetText(ABubble: TChatBubble; const AText: string);
 begin
   ABubble.Txt.Text := AText;
+  LayoutBubble(ABubble);
+  ScrollToEnd;
+end;
+
+procedure TChatView.SetImage(ABubble: TChatBubble; const ABase64: string);
+var
+  LBytes: TBytes;
+  LStream: TBytesStream;
+  LBitmap, LThumbnail: TBitmap;
+begin
+  if ABase64 = '' then
+    Exit;
+  try
+    ValidateChatImage(ABase64);
+    LBytes := TNetEncoding.Base64String.DecodeStringToBytes(ABase64);
+    LStream := TBytesStream.Create(LBytes);
+    try
+      LBitmap := TBitmap.Create;
+      try
+        LBitmap.LoadFromStream(LStream);
+        LThumbnail := LBitmap.CreateThumbnail(320, 180);
+        try
+          if ABubble.Photo = nil then
+          begin
+            ABubble.Photo := TImage.Create(ABubble.Box);
+            ABubble.Photo.Parent := ABubble.Box;
+            ABubble.Photo.Align := TAlignLayout.Top;
+            ABubble.Photo.Height := 180;
+            ABubble.Photo.Margins.Rect := TRectF.Create(BUBBLE_PADDING, EXTRA_GAP, BUBBLE_PADDING, 0);
+            ABubble.Photo.WrapMode := TImageWrapMode.Fit;
+            ABubble.Photo.HitTest := False;
+          end;
+          ABubble.Photo.Bitmap.Assign(LThumbnail);
+        finally
+          LThumbnail.Free;
+        end;
+      finally
+        LBitmap.Free;
+      end;
+    finally
+      LStream.Free;
+    end;
+  except
+    // Повреждённое вложение в старой БД не должно блокировать открытие всего диалога.
+    on E: Exception do
+    begin
+      if ABubble.Photo <> nil then
+        FreeAndNil(ABubble.Photo);
+      ABubble.Txt.Text := ABubble.Txt.Text + sLineBreak + '[Фото недоступно: прикрепите его заново]';
+    end;
+  end;
   LayoutBubble(ABubble);
   ScrollToEnd;
 end;

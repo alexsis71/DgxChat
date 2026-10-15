@@ -40,3 +40,6 @@ build_log.txt
 *.keystore
 *.jks
 keys/
+
+# Локальный запрос, генерируемый тестами (может содержать фото)
+tests/vision-payload.json
