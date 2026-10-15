@@ -19,6 +19,7 @@ uses
   FMX.ScrollBox,
   FMX.Layouts,
   FMX.Platform,
+  FMX.VirtualKeyboard,
   uChatModels,
   uChatInterfaces,
   uChatService,
@@ -73,6 +74,7 @@ type
     procedure UpdateSendCaption;
     procedure InputChanged(Sender: TObject);
     procedure StartRequest(const AText: string; ARetry: Boolean);
+    procedure HideKeyboard;
     procedure AddHistoryMessage(const AMessage: TChatMessage);
     procedure ResetChatView;
     procedure ShowModalAndFree(AForm: TForm; const AOnClose: TProc<TModalResult>);
@@ -471,6 +473,21 @@ begin
   StartRequest(LText, False);
 end;
 
+procedure TfrmMain.HideKeyboard;
+{$IF DEFINED(ANDROID) OR DEFINED(IOS)}
+var
+  LKeyboard: IFMXVirtualKeyboardService;
+begin
+  // На телефоне после отправки клавиатура только закрывает ответ; на ПК фокус оставляем в поле
+  FInput.ResetFocus;
+  if TPlatformServices.Current.SupportsPlatformService(IFMXVirtualKeyboardService, LKeyboard) then
+    LKeyboard.HideVirtualKeyboard;
+end;
+{$ELSE}
+begin
+end;
+{$ENDIF}
+
 procedure TfrmMain.StartRequest(const AText: string; ARetry: Boolean);
 var
   LDelta: TChatDeltaProc;
@@ -478,6 +495,7 @@ var
   LStatus: TChatDeltaProc;
   LDone: TChatDoneProc;
 begin
+  HideKeyboard;
   if ARetry then
     FView.RemoveLastAssistant
   else
