@@ -1,0 +1,39 @@
+# Результаты сборки Delphi
+Win32/
+Win64/
+Android/
+Android64/
+iOSDevice64/
+OSX64/
+Linux64/
+*.dcu
+*.o
+*.exe
+*.apk
+*.aab
+*.idsig
+*.so
+*.res
+*.map
+*.drc
+*.rsm
+*.tds
+*.stat
+
+# Файлы IDE и локальные настройки
+__history/
+__recovery/
+*.local
+*.identcache
+*.dsk
+*.tvsconfig
+*.~*
+
+# Логи сборки
+build_log.txt
+
+# Секреты и настройки устройств никогда не коммитим
+*.ini
+*.pem
+*.key
+*.dpapi

@@ -1,0 +1,16 @@
+build_log.txt
+Win32/
+Win64/
+Android64/
+__history/
+__recovery/
+*.dcu
+*.exe
+*.apk
+*.aab
+*.so
+*.res
+*.local
+*.identcache
+*.stat
+*.dsk

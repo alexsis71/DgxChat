@@ -1,0 +1,41 @@
+﻿program DgxChat;
+
+uses
+  System.StartUpCopy,
+  System.SysUtils,
+  FMX.Forms,
+  FMX.Types,
+  uLifetime in 'src\shared\uLifetime.pas',
+  uOpenUrl in 'src\shared\uOpenUrl.pas',
+  uChatExceptions in 'src\shared\uChatExceptions.pas',
+  uChatAuth in 'src\shared\uChatAuth.pas',
+  uChatModels in 'src\model\uChatModels.pas',
+  uChatInterfaces in 'src\interfaces\uChatInterfaces.pas',
+  uChatSettingsStore in 'src\shared\uChatSettingsStore.pas',
+  uOpenAiChatClient in 'src\repository\uOpenAiChatClient.pas',
+  uSearxSearch in 'src\repository\uSearxSearch.pas',
+  uNullChatRepository in 'src\repository\uNullChatRepository.pas',
+  uSqliteChatRepository in 'src\repository\uSqliteChatRepository.pas',
+  uChatService in 'src\service\uChatService.pas',
+  uChatUi in 'src\presentation\uChatUi.pas',
+  uChatView in 'src\presentation\uChatView.pas',
+  uListForm in 'src\presentation\uListForm.pas' {frmList},
+  uSettingsForm in 'src\presentation\uSettingsForm.pas' {frmSettings},
+  uMainForm in 'src\presentation\uMainForm.pas' {frmMain};
+
+{$R *.res}
+
+begin
+  try
+    Application.Initialize;
+    Application.CreateForm(TfrmMain, frmMain);
+    Application.Run;
+  except
+    on E: Exception do
+    begin
+      // Без этого на Android необработанное исключение при старте убивает процесс молча
+      Log.d('DgxChat FATAL: ' + E.ClassName + ': ' + E.Message);
+      raise;
+    end;
+  end;
+end.

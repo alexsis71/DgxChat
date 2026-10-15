@@ -1,0 +1,18 @@
+# Минимальная конфигурация SearXNG для приватного использования приложением DGX Chat.
+use_default_settings: true
+
+general:
+  instance_name: "dgx-search"
+
+search:
+  safe_search: 0
+  default_lang: "ru"
+  formats:            # json нужен приложению, html — чтобы проверять в браузере
+    - html
+    - json
+
+server:
+  secret_key: "ЗАМЕНИТЕ_НА_СЛУЧАЙНУЮ_СТРОКУ"   # например: openssl rand -hex 32
+  limiter: false           # закрытый инстанс, наружу ходит только Caddy с проверкой ключа
+  public_instance: false
+  image_proxy: false

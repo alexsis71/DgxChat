@@ -1,0 +1,477 @@
+﻿unit uOpenAiChatClient;
+
+interface
+
+uses
+  System.SysUtils,
+  System.Classes,
+  System.SyncObjs,
+  System.JSON,
+  System.NetEncoding,
+  System.Net.HttpClient,
+  System.Net.URLClient,
+  uChatModels,
+  uChatInterfaces,
+  uChatExceptions,
+  uChatAuth;
+
+type
+  /// <summary>Приёмник тела ответа: режет поток на строки SSE по мере поступления байт.</summary>
+  TSseLineStream = class(TStream)
+  private
+    FBuffer: TBytes;
+    FRaw: TBytes;
+    FOnLine: TProc<string>;
+    procedure FlushLines;
+  public
+    constructor Create(const AOnLine: TProc<string>);
+    function Read(var Buffer; Count: Longint): Longint; override;
+    function Write(const Buffer; Count: Longint): Longint; override;
+    function Seek(const Offset: Int64; Origin: TSeekOrigin): Int64; override;
+    /// <summary>Начало тела ответа как текст — для сообщений об ошибках.</summary>
+    function RawText: string;
+  end;
+
+  /// <summary>Один экземпляр — один запрос: состояние потока (DONE, finish_reason, ошибка) хранится в нём.</summary>
+  TOpenAiChatClient = class(TInterfacedObject, IChatClient)
+  private
+    FSettings: TChatSettings;
+    FCancelFlag: Integer;
+    FDoneSeen: Boolean;
+    FFinishSeen: Boolean;
+    FFinish: TChatFinish;
+    FStreamError: string;
+    FUsageTokens: Integer;
+    FTotalTokens: Integer;
+    FToolIds: TArray<string>;
+    FToolNames: TArray<string>;
+    FToolArgs: TArray<string>;
+    function BuildUrl(const APath: string): string;
+    function BuildAuthHeader: string;
+    function BuildHeaders(AJsonBody: Boolean): TNetHeaders;
+    procedure HandleReceiveData(const Sender: TObject; AContentLength, AReadCount: Int64;
+      var AAbort: Boolean);
+    function CreateHttp: THTTPClient;
+    function ResolveModel: string;
+    function BuildRequestBody(const AModel: string; const AMessages: TArray<TChatMessage>;
+      AAllowTools: Boolean): string;
+    procedure HandleSseLine(const ALine: string; const ADelta, AReasoning: TChatDeltaProc);
+  public
+    constructor Create(const ASettings: TChatSettings);
+    function StreamChat(const AMessages: TArray<TChatMessage>; const ADelta, AReasoning: TChatDeltaProc;
+      AAllowTools: Boolean; out AToolCalls: TArray<TToolCall>): TChatFinish;
+    function ListModels: TArray<string>;
+    procedure Cancel;
+    function IsCancelled: Boolean;
+    function CompletionTokens: Integer;
+  end;
+
+implementation
+
+const
+  RAW_LIMIT = 4096;
+  SSE_DATA_PREFIX = 'data:';
+  SSE_DONE = '[DONE]';
+  TOOLS_JSON =
+    '[{"type":"function","function":{"name":"web_search",' +
+    '"description":"Поиск актуальной информации в интернете. Используй для новостей, текущих событий, ' +
+    'цен, погоды и всего, что могло устареть или неизвестно модели.",' +
+    '"parameters":{"type":"object","properties":{"query":{"type":"string",' +
+    '"description":"Поисковый запрос"}},"required":["query"]}}}]';
+
+{ TSseLineStream }
+
+constructor TSseLineStream.Create(const AOnLine: TProc<string>);
+begin
+  inherited Create;
+  FOnLine := AOnLine;
+end;
+
+function TSseLineStream.Read(var Buffer; Count: Longint): Longint;
+begin
+  Result := 0;
+end;
+
+function TSseLineStream.Seek(const Offset: Int64; Origin: TSeekOrigin): Int64;
+begin
+  Result := 0;
+end;
+
+function TSseLineStream.Write(const Buffer; Count: Longint): Longint;
+var
+  LOldLen: Integer;
+begin
+  Result := Count;
+  if Count <= 0 then
+    Exit;
+
+  LOldLen := Length(FBuffer);
+  SetLength(FBuffer, LOldLen + Count);
+  Move(Buffer, FBuffer[LOldLen], Count);
+
+  if Length(FRaw) < RAW_LIMIT then
+  begin
+    LOldLen := Length(FRaw);
+    SetLength(FRaw, LOldLen + Count);
+    Move(Buffer, FRaw[LOldLen], Count);
+  end;
+
+  FlushLines;
+end;
+
+procedure TSseLineStream.FlushLines;
+var
+  LStart: Integer;
+  LIndex: Integer;
+  LLine: string;
+begin
+  LStart := 0;
+  for LIndex := 0 to High(FBuffer) do
+    if FBuffer[LIndex] = 10 then
+    begin
+      LLine := TEncoding.UTF8.GetString(FBuffer, LStart, LIndex - LStart).TrimRight([#13]);
+      LStart := LIndex + 1;
+      if Assigned(FOnLine) then
+        FOnLine(LLine);
+    end;
+
+  if LStart > 0 then
+    FBuffer := Copy(FBuffer, LStart, Length(FBuffer) - LStart);
+end;
+
+function TSseLineStream.RawText: string;
+begin
+  Result := TEncoding.UTF8.GetString(FRaw);
+end;
+
+{ TOpenAiChatClient }
+
+constructor TOpenAiChatClient.Create(const ASettings: TChatSettings);
+begin
+  inherited Create;
+  FSettings := ASettings;
+  FFinish := cfComplete;
+  if Trim(FSettings.BaseUrl) = '' then
+    raise EChatConfigException.Create('Не указан адрес сервера. Откройте настройки.');
+end;
+
+procedure TOpenAiChatClient.Cancel;
+begin
+  TInterlocked.Exchange(FCancelFlag, 1);
+end;
+
+function TOpenAiChatClient.IsCancelled: Boolean;
+begin
+  Result := TInterlocked.CompareExchange(FCancelFlag, 0, 0) <> 0;
+end;
+
+function TOpenAiChatClient.CompletionTokens: Integer;
+begin
+  Result := FTotalTokens;
+end;
+
+function TOpenAiChatClient.BuildUrl(const APath: string): string;
+begin
+  Result := Trim(FSettings.BaseUrl).TrimRight(['/']) + APath;
+end;
+
+function TOpenAiChatClient.BuildAuthHeader: string;
+begin
+  Result := uChatAuth.BuildAuthHeader(FSettings);
+end;
+
+function TOpenAiChatClient.BuildHeaders(AJsonBody: Boolean): TNetHeaders;
+var
+  LAuth: string;
+begin
+  Result := nil;
+  if AJsonBody then
+    Result := Result + [TNetHeader.Create('Content-Type', 'application/json'),
+      TNetHeader.Create('Accept', 'text/event-stream')];
+  LAuth := BuildAuthHeader;
+  if LAuth <> '' then
+    Result := Result + [TNetHeader.Create('Authorization', LAuth)];
+end;
+
+procedure TOpenAiChatClient.HandleReceiveData(const Sender: TObject; AContentLength,
+  AReadCount: Int64; var AAbort: Boolean);
+begin
+  AAbort := IsCancelled;
+end;
+
+function TOpenAiChatClient.CreateHttp: THTTPClient;
+begin
+  Result := THTTPClient.Create;
+  Result.ConnectionTimeout := 15000;
+  Result.ResponseTimeout := 600000;
+  Result.OnReceiveData := HandleReceiveData;
+end;
+
+function TOpenAiChatClient.ListModels: TArray<string>;
+var
+  LHttp: THTTPClient;
+  LResponse: IHTTPResponse;
+  LJson: TJSONValue;
+  LData: TJSONArray;
+  LItem: TJSONValue;
+  LId: string;
+  LIds: TArray<string>;
+begin
+  LHttp := CreateHttp;
+  try
+    try
+      LResponse := LHttp.Get(BuildUrl('/v1/models'), nil, BuildHeaders(False));
+    except
+      on E: Exception do
+        raise EChatNetworkException.Create('Нет связи с сервером: ' + E.Message);
+    end;
+    if LResponse.StatusCode = 401 then
+      raise EChatHttpException.Create(401, 'Сервер отклонил логин/пароль или ключ (401). Проверьте настройки.');
+    if LResponse.StatusCode <> 200 then
+      raise EChatHttpException.Create(LResponse.StatusCode,
+        Format('Сервер вернул %d при запросе списка моделей', [LResponse.StatusCode]));
+
+    LJson := TJSONObject.ParseJSONValue(LResponse.ContentAsString(TEncoding.UTF8));
+    try
+      LIds := nil;
+      if (LJson <> nil) and LJson.TryGetValue<TJSONArray>('data', LData) then
+        for LItem in LData do
+          if LItem.TryGetValue<string>('id', LId) then
+            LIds := LIds + [LId];
+      Result := LIds;
+    finally
+      LJson.Free;
+    end;
+  finally
+    LHttp.Free;
+  end;
+end;
+
+function TOpenAiChatClient.ResolveModel: string;
+var
+  LModels: TArray<string>;
+begin
+  if FSettings.ModelName <> '' then
+    Exit(FSettings.ModelName);
+
+  LModels := ListModels;
+  if Length(LModels) = 0 then
+    raise EChatNetworkException.Create('Сервер не вернул ни одной модели. Выберите модель вручную.');
+  Result := LModels[0];
+end;
+
+function TOpenAiChatClient.BuildRequestBody(const AModel: string;
+  const AMessages: TArray<TChatMessage>; AAllowTools: Boolean): string;
+var
+  LBody: TJSONObject;
+  LKwargs: TJSONObject;
+  LStreamOptions: TJSONObject;
+  LMessages: TJSONArray;
+  LItem: TJSONObject;
+  LMessage: TChatMessage;
+begin
+  LBody := TJSONObject.Create;
+  try
+    LBody.AddPair('model', AModel);
+    LBody.AddPair('stream', TJSONBool.Create(True));
+    // Просим сервер прислать usage в конце потока (нужно для токенов/с)
+    LStreamOptions := TJSONObject.Create;
+    LStreamOptions.AddPair('include_usage', TJSONBool.Create(True));
+    LBody.AddPair('stream_options', LStreamOptions);
+    // qwen3.8-flash-next: уровни low | medium | xhigh (high -> xhigh); выключение — через
+    // chat_template_kwargs.enable_thinking=false.
+    if SameText(FSettings.ThinkingLevel, 'off') then
+    begin
+      LKwargs := TJSONObject.Create;
+      LKwargs.AddPair('enable_thinking', TJSONBool.Create(False));
+      LBody.AddPair('chat_template_kwargs', LKwargs);
+    end
+    else if FSettings.ThinkingLevel <> '' then
+      LBody.AddPair('reasoning_effort', FSettings.ThinkingLevel);
+    if AAllowTools and FSettings.SearchEnabled then
+      LBody.AddPair('tools', TJSONObject.ParseJSONValue(TOOLS_JSON));
+    LMessages := TJSONArray.Create;
+    LBody.AddPair('messages', LMessages);
+    for LMessage in AMessages do
+    begin
+      LItem := TJSONObject.Create;
+      LItem.AddPair('role', ChatRoleToStr(LMessage.Role));
+      LItem.AddPair('content', LMessage.Content);
+      if LMessage.ToolCallsJson <> '' then
+        LItem.AddPair('tool_calls', TJSONObject.ParseJSONValue(LMessage.ToolCallsJson));
+      if LMessage.ToolCallId <> '' then
+        LItem.AddPair('tool_call_id', LMessage.ToolCallId);
+      LMessages.AddElement(LItem);
+    end;
+    Result := LBody.ToJSON;
+  finally
+    LBody.Free;
+  end;
+end;
+
+procedure TOpenAiChatClient.HandleSseLine(const ALine: string; const ADelta, AReasoning: TChatDeltaProc);
+var
+  LPayload: string;
+  LJson: TJSONValue;
+  LText: string;
+  LReason: string;
+  LCalls: TJSONArray;
+  LCall: TJSONValue;
+  LIndex: Integer;
+  LTokens: Integer;
+begin
+  if not ALine.StartsWith(SSE_DATA_PREFIX) then
+    Exit;
+
+  LPayload := ALine.Substring(Length(SSE_DATA_PREFIX)).Trim;
+  if LPayload = SSE_DONE then
+  begin
+    FDoneSeen := True;
+    Exit;
+  end;
+  if LPayload = '' then
+    Exit;
+
+  LJson := TJSONObject.ParseJSONValue(LPayload);
+  if LJson = nil then
+    Exit;
+  try
+    // Ошибка прямо внутри потока: HTTP уже 200, но сервер сообщает о сбое событием.
+    if LJson.TryGetValue<string>('error.message', LText) then
+    begin
+      FStreamError := 'Сервер прервал ответ: ' + LText;
+      Exit;
+    end;
+
+    // Завершающий кусок с usage приходит с пустым choices
+    if LJson.TryGetValue<Integer>('usage.completion_tokens', LTokens) then
+      FUsageTokens := LTokens;
+
+    if (LJson.TryGetValue<string>('choices[0].delta.reasoning', LText) and (LText <> ''))
+      or (LJson.TryGetValue<string>('choices[0].delta.reasoning_content', LText) and (LText <> '')) then
+      AReasoning(LText);
+    if LJson.TryGetValue<string>('choices[0].delta.content', LText) and (LText <> '') then
+      ADelta(LText);
+
+    // Вызовы инструментов приходят кусками: имя и id — в первом, аргументы — по частям.
+    if LJson.TryGetValue<TJSONArray>('choices[0].delta.tool_calls', LCalls) then
+      for LCall in LCalls do
+      begin
+        LIndex := 0;
+        LCall.TryGetValue<Integer>('index', LIndex);
+        if LIndex >= Length(FToolIds) then
+        begin
+          SetLength(FToolIds, LIndex + 1);
+          SetLength(FToolNames, LIndex + 1);
+          SetLength(FToolArgs, LIndex + 1);
+        end;
+        if LCall.TryGetValue<string>('id', LText) and (LText <> '') then
+          FToolIds[LIndex] := LText;
+        if LCall.TryGetValue<string>('function.name', LText) and (LText <> '') then
+          FToolNames[LIndex] := LText;
+        if LCall.TryGetValue<string>('function.arguments', LText) then
+          FToolArgs[LIndex] := FToolArgs[LIndex] + LText;
+      end;
+
+    if LJson.TryGetValue<string>('choices[0].finish_reason', LReason) and (LReason <> '') then
+    begin
+      FFinishSeen := True;
+      if SameText(LReason, 'length') then
+        FFinish := cfLength
+      else if SameText(LReason, 'tool_calls') then
+        FFinish := cfToolCalls
+      else
+        FFinish := cfComplete;
+    end;
+  finally
+    LJson.Free;
+  end;
+end;
+
+function TOpenAiChatClient.StreamChat(const AMessages: TArray<TChatMessage>;
+  const ADelta, AReasoning: TChatDeltaProc; AAllowTools: Boolean;
+  out AToolCalls: TArray<TToolCall>): TChatFinish;
+var
+  LHttp: THTTPClient;
+  LResponse: IHTTPResponse;
+  LRequestBody: TStringStream;
+  LSink: TSseLineStream;
+  LModel: string;
+  LIndex: Integer;
+  LCall: TToolCall;
+begin
+  AToolCalls := nil;
+  // Клиент один на весь запрос и вызывается по кругам поиска: состояние прошлого круга сбрасываем.
+  FDoneSeen := False;
+  FFinishSeen := False;
+  FFinish := cfComplete;
+  FStreamError := '';
+  FUsageTokens := 0;
+  FToolIds := nil;
+  FToolNames := nil;
+  FToolArgs := nil;
+  if IsCancelled then
+    Exit(cfStopped);
+
+  LModel := ResolveModel;
+  if IsCancelled then
+    Exit(cfStopped);
+
+  LHttp := CreateHttp;
+  LRequestBody := TStringStream.Create(BuildRequestBody(LModel, AMessages, AAllowTools), TEncoding.UTF8);
+  LSink := TSseLineStream.Create(
+    procedure(ALine: string)
+    begin
+      HandleSseLine(ALine, ADelta, AReasoning);
+    end);
+  try
+    try
+      LResponse := LHttp.Post(BuildUrl('/v1/chat/completions'), LRequestBody, LSink,
+        BuildHeaders(True));
+    except
+      on E: Exception do
+        if IsCancelled then
+          Exit(cfStopped)
+        else
+          raise EChatNetworkException.Create('Нет связи с сервером: ' + E.Message);
+    end;
+
+    if IsCancelled then
+      Exit(cfStopped);
+
+    if LResponse.StatusCode = 401 then
+      raise EChatHttpException.Create(401, 'Сервер отклонил логин/пароль (401). Проверьте настройки.');
+    if LResponse.StatusCode <> 200 then
+      raise EChatHttpException.Create(LResponse.StatusCode,
+        Format('Ошибка сервера %d: %s', [LResponse.StatusCode, Copy(LSink.RawText, 1, 300)]));
+
+    if FStreamError <> '' then
+      raise EChatNetworkException.Create(FStreamError);
+    // Поток без [DONE] и без finish_reason — соединение оборвалось на полуслове.
+    if not (FDoneSeen or FFinishSeen) then
+      raise EChatNetworkException.Create('Соединение оборвалось до конца ответа');
+
+    if FFinish = cfToolCalls then
+    begin
+      for LIndex := 0 to High(FToolNames) do
+        if FToolNames[LIndex] <> '' then
+        begin
+          LCall.Id := FToolIds[LIndex];
+          LCall.Name := FToolNames[LIndex];
+          LCall.Arguments := FToolArgs[LIndex];
+          AToolCalls := AToolCalls + [LCall];
+        end;
+      if Length(AToolCalls) = 0 then
+        FFinish := cfComplete;
+    end;
+
+    Inc(FTotalTokens, FUsageTokens);
+    Result := FFinish;
+  finally
+    LSink.Free;
+    LRequestBody.Free;
+    LHttp.Free;
+  end;
+end;
+
+end.

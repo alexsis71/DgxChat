@@ -1,0 +1,13 @@
+# SearXNG для DGX (arm64 поддерживается официальным образом).
+# Запуск: docker compose up -d   (в папке, где лежат этот файл и settings.yml)
+services:
+  searxng:
+    image: searxng/searxng:latest
+    container_name: searxng
+    restart: unless-stopped
+    ports:
+      - "8888:8080"          # доступен по LAN: http://10.0.0.231:8888 ; наружу публикует только Caddy
+    volumes:
+      - ./settings.yml:/etc/searxng/settings.yml:ro
+    environment:
+      - SEARXNG_BASE_URL=http://10.0.0.231:8888/

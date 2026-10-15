@@ -1,0 +1,648 @@
+﻿unit uChatService;
+
+interface
+
+uses
+  System.SysUtils,
+  System.Classes,
+  System.Generics.Collections,
+  System.Threading,
+  System.Diagnostics,
+  uChatModels,
+  uChatInterfaces,
+  uLifetime;
+
+type
+  TModelsProc = reference to procedure(const AModels: TArray<string>; const AError: string);
+
+  /// <summary>Один запрос к модели. Живёт в главном потоке; рабочий поток только шлёт в него события через Queue.</summary>
+  TChatRequest = class
+  public
+    Client: IChatClient;
+    Search: IWebSearch;
+    ConversationId: Int64;
+    Reply: string;
+    /// <summary>Диалог сменился: интерфейс больше не получает событий этого запроса.</summary>
+    Detached: Boolean;
+    /// <summary>Не сохранять накопленный ответ (диалог удалён).</summary>
+    SkipSave: Boolean;
+    Finalized: Boolean;
+    Watch: TStopwatch;
+    /// <summary>Мс от старта до первого текста ответа (не размышлений); -1 — текста не было.</summary>
+    FirstTextMs: Int64;
+    SearchMs: Int64;
+    Sources: TArray<TSearchResult>;
+    OnDelta: TChatDeltaProc;
+    OnReasoning: TChatDeltaProc;
+    OnStatus: TChatDeltaProc;
+    OnDone: TChatDoneProc;
+  end;
+
+  /// <summary>Хранит текущий диалог, пишет его в репозиторий и гоняет запросы в фоне;
+  /// все колбэки приходят в главном потоке.</summary>
+  TChatService = class
+  private
+    FSettingsStore: ISettingsStore;
+    FRepository: IChatRepository;
+    FHistory: TList<TChatMessage>;
+    FActive: TChatRequest;
+    FConversationId: Int64;
+    FLife: ILifetime;
+    FLastRun: TChatRunInfo;
+    procedure StartRequest(const AText: string; AAddUser: Boolean;
+      const AOnDelta, AOnReasoning, AOnStatus: TChatDeltaProc; const AOnDone: TChatDoneProc);
+    function BuildTitle(const AText: string): string;
+    function GetBusy: Boolean;
+    /// <summary>Идемпотентно завершает запрос: сохраняет ответ, освобождает «занято», уведомляет интерфейс.</summary>
+    procedure CompleteRequest(ARequest: TChatRequest; AFinish: TChatFinish; const AError: string);
+    procedure Detach(ASkipSave: Boolean);
+  public
+    constructor Create(const ASettingsStore: ISettingsStore; const ARepository: IChatRepository);
+    destructor Destroy; override;
+    procedure Send(const AText: string; const AOnDelta, AOnReasoning, AOnStatus: TChatDeltaProc;
+      const AOnDone: TChatDoneProc);
+    /// <summary>Можно ли повторить: последний вопрос уже в истории, а ответа на него нет (ошибка, обрыв, «Стоп» без текста).</summary>
+    function CanRetry: Boolean;
+    /// <summary>Повторяет последний вопрос, не добавляя его в историю второй раз.</summary>
+    procedure Retry(const AOnDelta, AOnReasoning, AOnStatus: TChatDeltaProc; const AOnDone: TChatDoneProc);
+    /// <summary>«Стоп»: ответ завершается сразу, а недокачанный HTTP-запрос доживает в фоне.</summary>
+    procedure Cancel;
+    procedure NewConversation;
+    function OpenConversation(AId: Int64): TArray<TChatMessage>;
+    function Conversations: TArray<TConversationInfo>;
+    procedure DeleteConversation(AId: Int64);
+    procedure LoadModels(const ADone: TModelsProc);
+    function CurrentModel: string;
+    function SearchEnabled: Boolean;
+    procedure SetSearchEnabled(AValue: Boolean);
+    function ThinkingLevel: string;
+    procedure SetThinkingLevel(const ALevel: string);
+    procedure SelectModel(const AModel: string);
+    property Busy: Boolean read GetBusy;
+    /// <summary>Итоги последнего завершённого ответа; обновляется перед вызовом AOnDone.</summary>
+    property LastRun: TChatRunInfo read FLastRun;
+    property ConversationId: Int64 read FConversationId;
+  end;
+
+implementation
+
+uses
+  System.JSON,
+  uOpenAiChatClient,
+  uSearxSearch;
+
+const
+  TITLE_MAX_LENGTH = 40;
+  MAX_TOOL_ROUNDS = 2;
+  MAX_SEARCHES = 2;
+  SEARCH_TOOL_NAME = 'web_search';
+
+resourcestring
+  SSearching = 'Ищу: ';
+  SSearchError = 'Ошибка поиска: ';
+  SNoResults = 'Ничего не найдено.';
+  SBadQuery = 'Не указан поисковый запрос.';
+  SSearchLimit = 'Лимит поисковых запросов исчерпан. Ответь по уже найденному.';
+  SSearchGuide =
+    'Сегодня %s. У тебя есть инструмент web_search для поиска в интернете. ' +
+    'Делай не более двух поисковых запросов и не повторяй запросы схожего смысла. ' +
+    'Если в результатах нет точных данных, ответь по тому, что нашлось, и прямо скажи, чего не хватает. ' +
+    'Ссылки на источники не пиши — они добавляются автоматически.';
+
+const
+  MONTHS_GENITIVE: array[1..12] of string = (
+    'января', 'февраля', 'марта', 'апреля', 'мая', 'июня',
+    'июля', 'августа', 'сентября', 'октября', 'ноября', 'декабря');
+
+function TodayRussian: string;
+var
+  LYear, LMonth, LDay: Word;
+begin
+  DecodeDate(Date, LYear, LMonth, LDay);
+  Result := Format('%d %s %d года', [LDay, MONTHS_GENITIVE[LMonth], LYear]);
+end;
+
+function BuildToolCallsJson(const ACalls: TArray<TToolCall>): string;
+var
+  LArray: TJSONArray;
+  LItem: TJSONObject;
+  LFunction: TJSONObject;
+  LCall: TToolCall;
+begin
+  LArray := TJSONArray.Create;
+  try
+    for LCall in ACalls do
+    begin
+      LFunction := TJSONObject.Create;
+      LFunction.AddPair('name', LCall.Name);
+      LFunction.AddPair('arguments', LCall.Arguments);
+      LItem := TJSONObject.Create;
+      LItem.AddPair('id', LCall.Id);
+      LItem.AddPair('type', 'function');
+      LItem.AddPair('function', LFunction);
+      LArray.AddElement(LItem);
+    end;
+    Result := LArray.ToJSON;
+  finally
+    LArray.Free;
+  end;
+end;
+
+function ExtractQuery(const AArguments: string): string;
+var
+  LJson: TJSONValue;
+begin
+  Result := '';
+  LJson := TJSONObject.ParseJSONValue(AArguments);
+  try
+    if LJson <> nil then
+      LJson.TryGetValue<string>('query', Result);
+  finally
+    LJson.Free;
+  end;
+  Result := Trim(Result);
+end;
+
+function FormatSearchResults(const AResults: TArray<TSearchResult>): string;
+var
+  LIndex: Integer;
+begin
+  if Length(AResults) = 0 then
+    Exit(SNoResults);
+  Result := '';
+  for LIndex := 0 to High(AResults) do
+    Result := Result + Format('%d. %s'#10'%s'#10'%s'#10#10,
+      [LIndex + 1, AResults[LIndex].Title, AResults[LIndex].Url, AResults[LIndex].Snippet]);
+end;
+
+function FormatSources(const ASources: TArray<TSearchResult>): string;
+begin
+  Result := FormatSourcesBlock(ASources);
+end;
+
+procedure AddSource(var ASources: TArray<TSearchResult>; const AResult: TSearchResult);
+var
+  LExisting: TSearchResult;
+begin
+  for LExisting in ASources do
+    if SameText(LExisting.Url, AResult.Url) then
+      Exit;
+  ASources := ASources + [AResult];
+end;
+
+{ TChatService }
+
+constructor TChatService.Create(const ASettingsStore: ISettingsStore;
+  const ARepository: IChatRepository);
+begin
+  inherited Create;
+  FSettingsStore := ASettingsStore;
+  FRepository := ARepository;
+  FHistory := TList<TChatMessage>.Create;
+  FLife := TLifetime.Create;
+end;
+
+destructor TChatService.Destroy;
+begin
+  Detach(True);
+  FLife.Kill;
+  FHistory.Free;
+  inherited;
+end;
+
+function TChatService.GetBusy: Boolean;
+begin
+  Result := FActive <> nil;
+end;
+
+procedure TChatService.CompleteRequest(ARequest: TChatRequest; AFinish: TChatFinish; const AError: string);
+var
+  LError: string;
+  LMessage: TChatMessage;
+  LRun: TChatRunInfo;
+begin
+  if ARequest.Finalized then
+    Exit;
+  ARequest.Finalized := True;
+  if FActive = ARequest then
+    FActive := nil;
+
+  LRun.TotalMs := ARequest.Watch.ElapsedMilliseconds;
+  LRun.FirstTextMs := ARequest.FirstTextMs;
+  LRun.SearchMs := ARequest.SearchMs;
+  LRun.CompletionTokens := ARequest.Client.CompletionTokens;
+  LRun.Sources := ARequest.Sources;
+  FLastRun := LRun;
+
+  LError := AError;
+  if (ARequest.Reply <> '') and not ARequest.SkipSave then
+  begin
+    // Источники хранятся вместе с ответом и в контексте модели, и в базе: так следующий вопрос
+    // («что во втором источнике?») и переоткрытый диалог видят один и тот же контекст.
+    LMessage := TChatMessage.Create(crAssistant, ARequest.Reply);
+    if (AFinish = cfComplete) and (Length(ARequest.Sources) > 0) then
+      LMessage.Content := ARequest.Reply + FormatSources(ARequest.Sources);
+    try
+      if not ARequest.Detached then
+        FHistory.Add(LMessage);
+      FRepository.AddMessage(ARequest.ConversationId, LMessage);
+    except
+      on E: Exception do
+        if LError = '' then
+          LError := 'Не удалось сохранить ответ: ' + E.Message;
+    end;
+  end;
+
+  if not ARequest.Detached then
+    ARequest.OnDone(AFinish, LError);
+end;
+
+procedure TChatService.Detach(ASkipSave: Boolean);
+var
+  LRequest: TChatRequest;
+begin
+  LRequest := FActive;
+  if LRequest = nil then
+    Exit;
+  LRequest.Detached := True;
+  LRequest.SkipSave := ASkipSave;
+  LRequest.Client.Cancel;
+  LRequest.Search.Cancel;
+  CompleteRequest(LRequest, cfStopped, '');
+end;
+
+procedure TChatService.Cancel;
+var
+  LRequest: TChatRequest;
+begin
+  LRequest := FActive;
+  if LRequest = nil then
+    Exit;
+  LRequest.Client.Cancel;
+  LRequest.Search.Cancel;
+  CompleteRequest(LRequest, cfStopped, '');
+end;
+
+procedure TChatService.NewConversation;
+begin
+  Detach(False);
+  FHistory.Clear;
+  FConversationId := 0;
+end;
+
+function TChatService.OpenConversation(AId: Int64): TArray<TChatMessage>;
+begin
+  Detach(False);
+  Result := FRepository.LoadMessages(AId);
+  FHistory.Clear;
+  FHistory.AddRange(Result);
+  FConversationId := AId;
+end;
+
+function TChatService.Conversations: TArray<TConversationInfo>;
+begin
+  Result := FRepository.ListConversations;
+end;
+
+procedure TChatService.DeleteConversation(AId: Int64);
+begin
+  // Запрос, пишущий в удаляемый диалог, не должен ничего сохранять.
+  if (FActive <> nil) and (FActive.ConversationId = AId) then
+    Detach(True);
+  if AId = FConversationId then
+    NewConversation;
+  FRepository.DeleteConversation(AId);
+end;
+
+function TChatService.CurrentModel: string;
+begin
+  Result := FSettingsStore.Load.ModelName;
+end;
+
+function TChatService.SearchEnabled: Boolean;
+begin
+  Result := FSettingsStore.Load.SearchEnabled;
+end;
+
+procedure TChatService.SetSearchEnabled(AValue: Boolean);
+var
+  LSettings: TChatSettings;
+begin
+  LSettings := FSettingsStore.Load;
+  LSettings.SearchEnabled := AValue;
+  FSettingsStore.Save(LSettings);
+end;
+
+function TChatService.ThinkingLevel: string;
+begin
+  Result := FSettingsStore.Load.ThinkingLevel;
+end;
+
+procedure TChatService.SetThinkingLevel(const ALevel: string);
+var
+  LSettings: TChatSettings;
+begin
+  LSettings := FSettingsStore.Load;
+  LSettings.ThinkingLevel := ALevel;
+  FSettingsStore.Save(LSettings);
+end;
+
+procedure TChatService.SelectModel(const AModel: string);
+var
+  LSettings: TChatSettings;
+begin
+  LSettings := FSettingsStore.Load;
+  LSettings.ModelName := AModel;
+  FSettingsStore.Save(LSettings);
+end;
+
+procedure TChatService.LoadModels(const ADone: TModelsProc);
+var
+  LClient: IChatClient;
+  LLife: ILifetime;
+begin
+  try
+    LClient := TOpenAiChatClient.Create(FSettingsStore.Load);
+  except
+    on E: Exception do
+    begin
+      ADone(nil, E.Message);
+      Exit;
+    end;
+  end;
+
+  LLife := FLife;
+  TTask.Run(
+    procedure
+    var
+      LModels: TArray<string>;
+      LError: string;
+    begin
+      LModels := nil;
+      LError := '';
+      try
+        LModels := LClient.ListModels;
+      except
+        on E: Exception do
+          LError := E.Message;
+      end;
+      TThread.Queue(nil,
+        procedure
+        begin
+          if LLife.Alive then
+            ADone(LModels, LError);
+        end);
+    end);
+end;
+
+function TChatService.BuildTitle(const AText: string): string;
+begin
+  Result := Trim(AText).Replace(#13, ' ').Replace(#10, ' ');
+  if Result.Length > TITLE_MAX_LENGTH then
+    Result := Result.Substring(0, TITLE_MAX_LENGTH) + '…';
+end;
+
+function TChatService.CanRetry: Boolean;
+begin
+  Result := (FActive = nil) and (FConversationId <> 0) and (FHistory.Count > 0) and
+    (FHistory.Last.Role = crUser);
+end;
+
+procedure TChatService.Send(const AText: string; const AOnDelta, AOnReasoning, AOnStatus: TChatDeltaProc;
+  const AOnDone: TChatDoneProc);
+begin
+  StartRequest(AText, True, AOnDelta, AOnReasoning, AOnStatus, AOnDone);
+end;
+
+procedure TChatService.Retry(const AOnDelta, AOnReasoning, AOnStatus: TChatDeltaProc;
+  const AOnDone: TChatDoneProc);
+begin
+  if not CanRetry then
+  begin
+    AOnDone(cfAborted, 'Нечего повторять.');
+    Exit;
+  end;
+  StartRequest(FHistory.Last.Content, False, AOnDelta, AOnReasoning, AOnStatus, AOnDone);
+end;
+
+procedure TChatService.StartRequest(const AText: string; AAddUser: Boolean;
+  const AOnDelta, AOnReasoning, AOnStatus: TChatDeltaProc; const AOnDone: TChatDoneProc);
+var
+  LClient: IChatClient;
+  LSearch: IWebSearch;
+  LRequest: TChatRequest;
+  LMessages: TArray<TChatMessage>;
+  LSystemPrompt: string;
+  LLife: ILifetime;
+  LConversationId: Int64;
+  LCreated: Boolean;
+  LUserMessage: TChatMessage;
+begin
+  if FActive <> nil then
+  begin
+    AOnDone(cfAborted, 'Предыдущий ответ ещё идёт.');
+    Exit;
+  end;
+
+  LConversationId := FConversationId;
+  LCreated := False;
+  LUserMessage := TChatMessage.Create(crUser, AText);
+  try
+    LClient := TOpenAiChatClient.Create(FSettingsStore.Load);
+    LSearch := TSearxSearch.Create(FSettingsStore.Load);
+    if AAddUser then
+    begin
+      if LConversationId = 0 then
+      begin
+        LConversationId := FRepository.CreateConversation(BuildTitle(AText));
+        LCreated := True;
+      end;
+      FRepository.AddMessage(LConversationId, LUserMessage);
+    end;
+  except
+    on E: Exception do
+    begin
+      // Ничего не меняем в памяти: неотправленный вопрос не должен попасть в контекст следующих запросов
+      if LCreated then
+        try
+          FRepository.DeleteConversation(LConversationId);
+        except
+          // пустой диалог без сообщений — не страшно
+        end;
+      AOnDone(cfAborted, E.Message);
+      Exit;
+    end;
+  end;
+  FConversationId := LConversationId;
+  if AAddUser then
+    FHistory.Add(LUserMessage);
+
+  LMessages := FHistory.ToArray;
+  LSystemPrompt := Trim(FSettingsStore.Load.SystemPrompt);
+  // Без явной подсказки модель по 3 раза перефразирует один и тот же запрос, а без даты ищет вслепую.
+  if FSettingsStore.Load.SearchEnabled then
+    LSystemPrompt := Trim(LSystemPrompt + sLineBreak + sLineBreak + Format(SSearchGuide, [TodayRussian]));
+  if LSystemPrompt <> '' then
+    LMessages := [TChatMessage.Create(crSystem, LSystemPrompt)] + LMessages;
+
+  LRequest := TChatRequest.Create;
+  LRequest.Client := LClient;
+  LRequest.Search := LSearch;
+  LRequest.Watch := TStopwatch.StartNew;
+  LRequest.FirstTextMs := -1;
+  LRequest.ConversationId := FConversationId;
+  LRequest.OnDelta := AOnDelta;
+  LRequest.OnReasoning := AOnReasoning;
+  LRequest.OnStatus := AOnStatus;
+  LRequest.OnDone := AOnDone;
+  FActive := LRequest;
+  LLife := FLife;
+
+  // LRequest освобождается в последнем Queue-замыкании рабочего потока: оно идёт после всех дельт.
+  TTask.Run(
+    procedure
+    var
+      LFinish: TChatFinish;
+      LError: string;
+      LCalls: TArray<TToolCall>;
+      LCall: TToolCall;
+      LResults: TArray<TSearchResult>;
+      LResult: TSearchResult;
+      LSources: TArray<TSearchResult>;
+      LQuery: string;
+      LToolText: string;
+      LToolMessage: TChatMessage;
+      LAssistantMessage: TChatMessage;
+      LRound: Integer;
+      LSearchCount: Integer;
+      LSearchMs: Int64;
+      LSearchWatch: TStopwatch;
+      LDelta: TChatDeltaProc;
+      LReasoning: TChatDeltaProc;
+    begin
+      LFinish := cfAborted;
+      LError := '';
+
+      LDelta :=
+        procedure(const ADelta: string)
+        begin
+          TThread.Queue(nil,
+            procedure
+            begin
+              if (not LLife.Alive) or LRequest.Finalized then
+                Exit;
+              if LRequest.FirstTextMs < 0 then
+                LRequest.FirstTextMs := LRequest.Watch.ElapsedMilliseconds;
+              LRequest.Reply := LRequest.Reply + ADelta;
+              if not LRequest.Detached then
+                LRequest.OnDelta(ADelta);
+            end);
+        end;
+      LReasoning :=
+        procedure(const AThought: string)
+        begin
+          TThread.Queue(nil,
+            procedure
+            begin
+              if (not LLife.Alive) or LRequest.Finalized or LRequest.Detached then
+                Exit;
+              LRequest.OnReasoning(AThought);
+            end);
+        end;
+
+      try
+        LRound := 0;
+        LSearchCount := 0;
+        LSearchMs := 0;
+        while True do
+        begin
+          // После MAX_TOOL_ROUNDS кругов поиска инструменты больше не объявляются — модель обязана ответить.
+          LFinish := LClient.StreamChat(LMessages, LDelta, LReasoning, LRound < MAX_TOOL_ROUNDS, LCalls);
+          // Когда инструменты уже не объявлялись, вызовы игнорируем: цикл обязан закончиться.
+          if (LFinish <> cfToolCalls) or (Length(LCalls) = 0) or (LRound >= MAX_TOOL_ROUNDS) then
+          begin
+            if LFinish = cfToolCalls then
+              LFinish := cfComplete;
+            Break;
+          end;
+          Inc(LRound);
+
+          LAssistantMessage := TChatMessage.Create(crAssistant, '');
+          LAssistantMessage.ToolCallsJson := BuildToolCallsJson(LCalls);
+          LMessages := LMessages + [LAssistantMessage];
+
+          for LCall in LCalls do
+          begin
+            LToolText := '';
+            if LClient.IsCancelled then
+              Break;
+            if SameText(LCall.Name, SEARCH_TOOL_NAME) then
+            begin
+              LQuery := ExtractQuery(LCall.Arguments);
+              if LQuery = '' then
+                LToolText := SBadQuery
+              else if LSearchCount >= MAX_SEARCHES then
+                // Лимит считаем по реально выполненным поискам, а не по кругам: в одном ответе может быть несколько вызовов
+                LToolText := SSearchLimit
+              else
+              begin
+                Inc(LSearchCount);
+                TThread.Queue(nil,
+                  procedure
+                  begin
+                    if (not LLife.Alive) or LRequest.Finalized or LRequest.Detached then
+                      Exit;
+                    LRequest.OnStatus(SSearching + LQuery);
+                  end);
+                LSearchWatch := TStopwatch.StartNew;
+                try
+                  LResults := LSearch.Search(LQuery);
+                  LToolText := FormatSearchResults(LResults);
+                  for LResult in LResults do
+                    AddSource(LSources, LResult);
+                except
+                  on E: Exception do
+                    LToolText := SSearchError + E.Message;
+                end;
+                Inc(LSearchMs, LSearchWatch.ElapsedMilliseconds);
+              end;
+            end
+            else
+              LToolText := 'Неизвестный инструмент: ' + LCall.Name;
+
+            LToolMessage := TChatMessage.Create(crTool, LToolText);
+            LToolMessage.ToolCallId := LCall.Id;
+            LMessages := LMessages + [LToolMessage];
+          end;
+
+          if LClient.IsCancelled then
+          begin
+            LFinish := cfStopped;
+            Break;
+          end;
+        end;
+
+      except
+        on E: Exception do
+          LError := E.Message;
+      end;
+
+      TThread.Queue(nil,
+        procedure
+        begin
+          try
+            if LLife.Alive then
+            begin
+              LRequest.SearchMs := LSearchMs;
+              LRequest.Sources := LSources;
+              CompleteRequest(LRequest, LFinish, LError);
+            end;
+          finally
+            // освобождаем всегда: токен жизни защищает только сервис, но не сам объект запроса
+            LRequest.Free;
+          end;
+        end);
+    end);
+end;
+
+end.

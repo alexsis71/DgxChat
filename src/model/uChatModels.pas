@@ -1,0 +1,110 @@
+﻿unit uChatModels;
+
+interface
+
+type
+  TChatRole = (crSystem, crUser, crAssistant, crTool);
+
+  TChatMessage = record
+    Role: TChatRole;
+    Content: string;
+    /// <summary>Для сообщения ассистента с вызовами инструментов: JSON-массив tool_calls.</summary>
+    ToolCallsJson: string;
+    /// <summary>Для сообщения роли tool: id вызова, на который это ответ.</summary>
+    ToolCallId: string;
+    class function Create(ARole: TChatRole; const AContent: string): TChatMessage; static;
+  end;
+
+  /// <summary>Чем закончилась генерация.</summary>
+  TChatFinish = (
+    cfComplete,  // модель дошла до конца ответа
+    cfStopped,   // остановлено пользователем или сменой диалога
+    cfLength,    // ответ обрезан лимитом токенов
+    cfAborted,   // ошибка до завершения
+    cfToolCalls); // модель просит вызвать инструмент (поиск)
+
+  TChatSettings = record
+    BaseUrl: string;
+    UserName: string;
+    Password: string;
+    ModelName: string;
+    /// <summary>off | low | medium | xhigh (по умолчанию на сервере — xhigh)</summary>
+    ThinkingLevel: string;
+    SystemPrompt: string;
+    SearchEnabled: Boolean;
+  end;
+
+  TToolCall = record
+    Id: string;
+    Name: string;
+    Arguments: string;
+  end;
+
+  TSearchResult = record
+    Title: string;
+    Url: string;
+    Snippet: string;
+  end;
+
+  /// <summary>Итоги последнего ответа: время до первого текста, общее время, токены, найденные источники.</summary>
+  TChatRunInfo = record
+    FirstTextMs: Int64;      // -1, если текста не было
+    TotalMs: Int64;
+    SearchMs: Int64;         // сколько из TotalMs ушло на поиск
+    CompletionTokens: Integer; // 0, если сервер не сообщил usage
+    Sources: TArray<TSearchResult>;
+  end;
+
+  TConversationInfo = record
+    Id: Int64;
+    Title: string;
+    UpdatedAt: TDateTime;
+  end;
+
+const
+  /// <summary>Заголовок блока источников в сохранённом тексте ответа (по нему блок находят при открытии истории).</summary>
+  SOURCES_HEADER = 'Источники:';
+
+function ChatRoleToStr(ARole: TChatRole): string;
+/// <summary>Блок «Источники: [n] заголовок — ссылка» — одинаков для базы, контекста модели и копирования.</summary>
+function FormatSourcesBlock(const ASources: TArray<TSearchResult>): string;
+
+implementation
+
+uses
+  System.SysUtils;
+
+function ChatRoleToStr(ARole: TChatRole): string;
+begin
+  case ARole of
+    crSystem:    Result := 'system';
+    crAssistant: Result := 'assistant';
+    crTool:      Result := 'tool';
+  else
+    Result := 'user';
+  end;
+end;
+
+function FormatSourcesBlock(const ASources: TArray<TSearchResult>): string;
+var
+  LIndex: Integer;
+begin
+  if Length(ASources) = 0 then
+    Exit('');
+  Result := sLineBreak + sLineBreak + SOURCES_HEADER;
+  for LIndex := 0 to High(ASources) do
+    Result := Result + sLineBreak + Format('[%d] %s — %s',
+      [LIndex + 1, ASources[LIndex].Title, ASources[LIndex].Url]);
+end;
+
+{ TChatMessage }
+
+class function TChatMessage.Create(ARole: TChatRole; const AContent: string): TChatMessage;
+begin
+  Result.Role := ARole;
+  Result.Content := AContent;
+  Result.ToolCallsJson := '';
+  Result.ToolCallId := '';
+end;
+
+end.

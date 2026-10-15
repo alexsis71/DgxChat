@@ -1,0 +1,28 @@
+# Вставить в блок https://{$AI_BALANCES_DOMAIN}:8787 { ... } ПЕРЕД "handle_path /llm/*",
+# рядом с "handle /llm/v1/* { ... }". Авторизация — тот же Bearer API-ключ.
+# Разрешён только GET /llm/search (внутри сайт получает /search).
+
+    handle /llm/search {
+        @authorized header Authorization "Bearer {$DGX_MODEL_API_KEY}"
+        handle @authorized {
+            @get method GET
+            handle @get {
+                uri strip_prefix /llm
+                reverse_proxy 10.0.0.231:8888 {
+                    header_up -Authorization
+                    transport http {
+                        dial_timeout 10s
+                        response_header_timeout 30s
+                    }
+                }
+            }
+            handle {
+                respond "Method not allowed" 405
+            }
+        }
+        handle {
+            header Content-Type application/json
+            header WWW-Authenticate Bearer
+            respond `{"error":{"message":"Invalid or missing API key","type":"authentication_error"}}` 401
+        }
+    }
