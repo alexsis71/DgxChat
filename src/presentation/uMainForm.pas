@@ -68,6 +68,8 @@ type
     FStatus: string;
     FQuickMode: Boolean;
     FThinkingOff: Boolean;
+    FImageRequest: Boolean;
+    FImageFinal: Boolean;
     /// <summary>Уровень размышлений активного запроса (с учётом «Ответить быстрее»), а не сохранённая настройка.</summary>
     FRequestLevel: string;
     FShown: Integer;
@@ -107,6 +109,7 @@ type
     procedure StartRequest(const AText: string; ARetry: Boolean; const AImage: string = '';
       const AThinkingOverride: string = '');
     procedure HideKeyboard;
+    procedure OpenImage(const ABase64: string);
     procedure PhotoClick(Sender: TObject);
     procedure TakeFromCamera;
     procedure TakeFromLibrary;
@@ -133,6 +136,8 @@ uses
   uChatUi,
   uChatSettingsStore,
   uChatVision,
+  uImageGeneration,
+  uImagePreview,
   uSqliteChatRepository,
   uNullChatRepository,
   uSettingsForm,
@@ -225,6 +230,11 @@ begin
   FService := TChatService.Create(FStore, LRepository);
   BuildUi;
   FView := TChatView.Create(FScroll);
+  FView.OnOpenImage :=
+    procedure(ABase64: string)
+    begin
+      OpenImage(ABase64);
+    end;
   FView.OnCopy :=
     procedure(AText: string)
     begin
@@ -267,7 +277,7 @@ begin
   FBottom := CreateRect(Self, clrSidebar, TAlphaColorRec.Null, 0);
   FBottom.Align := TAlignLayout.Bottom;
   FBottom.Height := INPUT_BAR_HEIGHT;
-  FInput := CreateMemo(FBottom, SInputHint);
+  FInput := CreateMemo(FBottom, SInputHint + ' · /image описание — создать картинку');
   FInputBox := FInput.Parent as TRectangle;
   FInput.OnKeyDown := InputKeyDown;
   FInput.OnChangeTracking := InputChanged;
@@ -401,7 +411,7 @@ var
 begin
   // Кнопка скрывается по таймеру с задержкой кадра, поэтому условия проверяем заново: если ответ уже пошёл
   // или идёт поиск, отмена только оборвала бы начатое
-  if (not FService.Busy) or (FReply <> '') or (FStatus <> '') or FThinkingOff then
+  if (not FService.Busy) or (FReply <> '') or (FStatus <> '') or FThinkingOff or FImageRequest then
     Exit;
   // Ступенями вниз от уровня именно этого запроса: «Максимальный»/«Средний» -> «Низкий» -> «Выкл»
   if SameText(FRequestLevel, 'low') then
@@ -529,7 +539,7 @@ begin
 
   // «Ответить быстрее» — пока идёт размышление дольше нескольких секунд и ответа нет
   LSeconds := FRequestWatch.ElapsedMilliseconds div 1000;
-  FBtnQuick.Visible := (FReply = '') and (LSeconds >= 8) and (FStatus = '') and not FThinkingOff;
+  FBtnQuick.Visible := (FReply = '') and (LSeconds >= 8) and (FStatus = '') and not FThinkingOff and not FImageRequest;
   FBtnSearch.Visible := not FBtnQuick.Visible;
 end;
 
@@ -652,6 +662,7 @@ begin
   begin
     LBubble := FView.Add(AMessage.Role, LBody);
     FView.SetSources(LBubble, LSources);
+    if AMessage.ImageBase64 <> '' then FView.SetImage(LBubble, AMessage.ImageBase64);
   end
   else
   begin
@@ -907,6 +918,17 @@ begin
     end);
 end;
 
+procedure TfrmMain.OpenImage(const ABase64: string);
+var Preview: TfrmImagePreview;
+begin
+  try
+    Preview := TfrmImagePreview.CreateImage(Self, ABase64);
+    ShowModalAndFree(Preview, procedure(AResult: TModalResult) begin end);
+  except
+    on E: Exception do ShowMessage('Не удалось открыть изображение: ' + E.Message);
+  end;
+end;
+
 procedure TfrmMain.HideKeyboard;
 {$IF DEFINED(ANDROID) OR DEFINED(IOS)}
 var
@@ -929,6 +951,8 @@ var
   LReasoning: TChatDeltaProc;
   LStatus: TChatDeltaProc;
   LDone: TChatDoneProc;
+  LImageReceived: TGeneratedImageProc;
+  LImageProgress: TImageProgressProc;
 begin
   HideKeyboard;
   if ARetry then
@@ -942,6 +966,8 @@ begin
   FCurrentBubble := FView.Add(crAssistant, SThinking);
   FReply := '';
   FThought := '';
+  FImageRequest := IsImageCommand(AText);
+  FImageFinal := False;
   FCurrentBubble.Txt.Color := clrText;
   FRenderDirty := False;
   FShown := 0;
@@ -989,6 +1015,8 @@ begin
       // «Ищу: …» — размышления следующего круга начинаются заново, а не дописываются к прошлым
       FThought := '';
       FStatus := AStatus;
+      if AStatus.StartsWith('Изображение') or AStatus.StartsWith('Рисую:') then
+        FImageRequest := True;
       FRenderDirty := True;
     end;
   LDone :=
@@ -1002,6 +1030,8 @@ begin
       begin
         FView.SetThinking(FCurrentBubble, False);
         FView.SetStreaming(FCurrentBubble, False);
+        if not FImageFinal then FView.ClearImage(FCurrentBubble);
+        FView.SetImageProgress(FCurrentBubble, 0, 0);
       end;
       FBtnQuick.Visible := False;
       FBtnSearch.Visible := True;
@@ -1022,7 +1052,9 @@ begin
           FView.SetText(FCurrentBubble, FReply + sLineBreak + sLineBreak + SLengthNote)
         else if FReply = '' then
         begin
-          if AFinish = cfStopped then
+          if FImageFinal then
+            FView.SetText(FCurrentBubble, 'Изображение создано.')
+          else if AFinish = cfStopped then
             FView.SetText(FCurrentBubble, SStopped)
           else
             FView.SetText(FCurrentBubble, SThinking);
@@ -1044,10 +1076,29 @@ begin
       SetBusyUi(False);
     end;
 
+  LImageReceived :=
+    procedure(const ABase64: string; AFinal: Boolean)
+    begin
+      if FCurrentBubble = nil then Exit;
+      FImageRequest := True;
+      FImageFinal := AFinal;
+      FView.SetImage(FCurrentBubble, ABase64);
+      if AFinal then FView.SetImageProgress(FCurrentBubble, 0, 0);
+      FBtnQuick.Visible := False;
+      FBtnSearch.Visible := True;
+    end;
+
+  LImageProgress :=
+    procedure(const AStatus: string; AStep, ATotal: Integer)
+    begin
+      FImageRequest := True;
+      if FCurrentBubble <> nil then FView.SetImageProgress(FCurrentBubble, AStep, ATotal);
+    end;
+
   if ARetry then
-    FService.Retry(LDelta, LReasoning, LStatus, LDone, AThinkingOverride)
+    FService.Retry(LDelta, LReasoning, LStatus, LDone, AThinkingOverride, LImageReceived, LImageProgress)
   else
-    FService.Send(AText, AImage, LDelta, LReasoning, LStatus, LDone);
+    FService.Send(AText, AImage, LDelta, LReasoning, LStatus, LDone, LImageReceived, LImageProgress);
 end;
 
 procedure TfrmMain.NewClick(Sender: TObject);

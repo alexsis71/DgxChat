@@ -12,7 +12,7 @@ type
     ToolCallsJson: string;
     /// <summary>Для сообщения роли tool: id вызова, на который это ответ.</summary>
     ToolCallId: string;
-    /// <summary>JPEG в base64 (без префикса data:), сохраняется вместе с сообщением.</summary>
+    /// <summary>Вложение в base64: JPEG у пользователя, JPEG/PNG у ассистента. Сохраняется вместе с сообщением.</summary>
     ImageBase64: string;
     class function Create(ARole: TChatRole; const AContent: string): TChatMessage; static;
   end;
@@ -27,6 +27,10 @@ type
 
   TChatSettings = record
     BaseUrl: string;
+    /// <summary>Пусто = BaseUrl + /images; для LAN: http://10.0.0.231:8010.</summary>
+    ImageBaseUrl: string;
+    /// <summary>Размер картинки по умолчанию WIDTHxHEIGHT; пусто = 1024x1024. Для правки фото берётся размер фото.</summary>
+    ImageSize: string;
     UserName: string;
     Password: string;
     ModelName: string;

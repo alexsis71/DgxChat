@@ -43,6 +43,8 @@ begin
   LIni := TIniFile.Create(FFileName);
   try
     Result.BaseUrl := LIni.ReadString(SECTION_SERVER, 'BaseUrl', DEFAULT_BASE_URL);
+    Result.ImageBaseUrl := LIni.ReadString(SECTION_SERVER, 'ImageBaseUrl', '');
+    Result.ImageSize := LIni.ReadString(SECTION_SERVER, 'ImageSize', '');
     Result.UserName := LIni.ReadString(SECTION_SERVER, 'UserName', '');
     Result.Password := LIni.ReadString(SECTION_SERVER, 'Password', '');
     Result.ModelName := LIni.ReadString(SECTION_SERVER, 'Model', '');
@@ -61,6 +63,8 @@ begin
   LIni := TIniFile.Create(FFileName);
   try
     LIni.WriteString(SECTION_SERVER, 'BaseUrl', ASettings.BaseUrl);
+    LIni.WriteString(SECTION_SERVER, 'ImageBaseUrl', ASettings.ImageBaseUrl);
+    LIni.WriteString(SECTION_SERVER, 'ImageSize', ASettings.ImageSize);
     LIni.WriteString(SECTION_SERVER, 'UserName', ASettings.UserName);
     LIni.WriteString(SECTION_SERVER, 'Password', ASettings.Password);
     LIni.WriteString(SECTION_SERVER, 'Model', ASettings.ModelName);

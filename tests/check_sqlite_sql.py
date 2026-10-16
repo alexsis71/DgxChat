@@ -65,9 +65,13 @@ class MigrationTests(unittest.TestCase):
                 method = SOURCE.split('procedure TSqliteChatRepository.AddMessage(', 1)[1]
                 insert = re.search(r"'INSERT INTO messages.*?'", method).group(0)[1:-1]
                 db.execute(insert, {'c': cid, 'r': 1, 't': 'describe', 'n': 1, 'i': image})
+                png = base64.b64encode((ROOT / 'tests/fixtures/generated-transparent.png').read_bytes()).decode('ascii')
+                db.execute(insert, {'c': cid, 'r': 2, 't': 'generated JPEG', 'n': 2, 'i': image})
+                db.execute(insert, {'c': cid, 'r': 2, 't': 'generated PNG', 'n': 3, 'i': png})
                 db.commit()
                 migrate(db)
                 self.assertEqual(db.execute('SELECT image_base64 FROM messages WHERE conversation_id=?', (cid,)).fetchone()[0], image)
+                self.assertEqual(db.execute('SELECT role, image_base64 FROM messages WHERE conversation_id=? AND role=2 ORDER BY id', (cid,)).fetchall(), [(2, image), (2, png)])
                 db.execute('DELETE FROM conversations WHERE id=?', (cid,))
                 self.assertEqual(db.execute('SELECT COUNT(*) FROM messages WHERE conversation_id=?', (cid,)).fetchone()[0], 0)
                 with self.assertRaises(sqlite3.IntegrityError):

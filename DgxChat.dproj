@@ -134,6 +134,8 @@
         <DCCReference Include="src\shared\uChatAuth.pas"/>
         <DCCReference Include="src\model\uChatModels.pas"/>
         <DCCReference Include="src\shared\uChatVision.pas"/>
+        <DCCReference Include="src\shared\uImageGeneration.pas"/>
+        <DCCReference Include="src\repository\uSdImageClient.pas"/>
         <DCCReference Include="src\shared\uMarkdown.pas"/>
         <DCCReference Include="src\interfaces\uChatInterfaces.pas"/>
         <DCCReference Include="src\shared\uChatSettingsStore.pas"/>
@@ -145,6 +147,7 @@
         <DCCReference Include="src\presentation\uChatUi.pas"/>
         <DCCReference Include="src\presentation\uMdText.pas"/>
         <DCCReference Include="src\presentation\uChatView.pas"/>
+        <DCCReference Include="src\presentation\uImagePreview.pas"/>
         <DCCReference Include="src\presentation\uListForm.pas">
             <Form>frmList</Form>
             <FormType>fmx</FormType>
@@ -187,6 +190,19 @@
                 <Platform value="Win32">True</Platform>
             </Platforms>
             <Deployment Version="5">
+                <DeployFile LocalName="resources\android\network_security_config.xml" Class="DgxNetworkSecurity">
+                    <Platform Name="Android64">
+                        <RemoteDir>res\xml</RemoteDir>
+                        <RemoteName>network_security_config.xml</RemoteName>
+                        <Overwrite>true</Overwrite>
+                    </Platform>
+                </DeployFile>
+                <DeployClass Name="DgxNetworkSecurity">
+                    <Platform Name="Android64">
+                        <RemoteDir>res\xml</RemoteDir>
+                        <Operation>1</Operation>
+                    </Platform>
+                </DeployClass>
                 <DeployFile LocalName="$(BDS)\Redist\iossimulator\libcgunwind.1.0.dylib" Class="DependencyModule">
                     <Platform Name="iOSSimulator">
                         <Overwrite>true</Overwrite>

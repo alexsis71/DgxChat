@@ -46,3 +46,8 @@ tests/vision-payload.json
 
 # Наборы параметров IDE
 *.optset
+
+# Source resource under a directory named android (not a build output).
+!resources/android/
+!resources/android/network_security_config.xml
+__pycache__/

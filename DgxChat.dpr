@@ -11,6 +11,8 @@ uses
   uChatAuth in 'src\shared\uChatAuth.pas',
   uChatModels in 'src\model\uChatModels.pas',
   uChatVision in 'src\shared\uChatVision.pas',
+  uImageGeneration in 'src\shared\uImageGeneration.pas',
+  uSdImageClient in 'src\repository\uSdImageClient.pas',
   uMarkdown in 'src\shared\uMarkdown.pas',
   uChatInterfaces in 'src\interfaces\uChatInterfaces.pas',
   uChatSettingsStore in 'src\shared\uChatSettingsStore.pas',
@@ -22,6 +24,7 @@ uses
   uChatUi in 'src\presentation\uChatUi.pas',
   uMdText in 'src\presentation\uMdText.pas',
   uChatView in 'src\presentation\uChatView.pas',
+  uImagePreview in 'src\presentation\uImagePreview.pas',
   uListForm in 'src\presentation\uListForm.pas' {frmList},
   uSettingsForm in 'src\presentation\uSettingsForm.pas' {frmSettings},
   uMainForm in 'src\presentation\uMainForm.pas' {frmMain};

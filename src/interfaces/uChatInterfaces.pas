@@ -4,11 +4,23 @@ interface
 
 uses
   System.SysUtils,
-  uChatModels;
+  uChatModels, uImageGeneration;
 
 type
   TChatDeltaProc = reference to procedure(const ADelta: string);
   TChatDoneProc = reference to procedure(AFinish: TChatFinish; const AError: string);
+
+  TGeneratedImageProc = reference to procedure(const ABase64: string; AFinal: Boolean);
+
+  TImageProgressProc = reference to procedure(const AStatus: string; AStep, ATotal: Integer);
+
+  IImageGenerator = interface
+    ['{C6E39C3C-7000-4A31-8A89-9AE1A8813C35}']
+    function Generate(const AOptions: TImageGenerationOptions;
+      const AProgress: TImageProgressProc; const AImage: TGeneratedImageProc): string;
+    procedure Cancel;
+    function IsCancelled: Boolean;
+  end;
 
   IChatClient = interface
     ['{6E0B2C1A-7D44-4B8E-9A52-3C1F5D7A9E01}']

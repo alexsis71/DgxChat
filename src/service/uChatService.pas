@@ -20,6 +20,10 @@ type
   public
     Client: IChatClient;
     Search: IWebSearch;
+    Images: IImageGenerator;
+    ImageBase64: string;
+    OnImage: TGeneratedImageProc;
+    OnImageProgress: TImageProgressProc;
     ConversationId: Int64;
     Reply: string;
     /// <summary>Диалог сменился: интерфейс больше не получает событий этого запроса.</summary>
@@ -50,7 +54,8 @@ type
     FLife: ILifetime;
     FLastRun: TChatRunInfo;
     procedure StartRequest(const AText, AImage, AThinkingOverride: string; AAddUser: Boolean;
-      const AOnDelta, AOnReasoning, AOnStatus: TChatDeltaProc; const AOnDone: TChatDoneProc);
+      const AOnDelta, AOnReasoning, AOnStatus: TChatDeltaProc; const AOnDone: TChatDoneProc;
+      const AOnImage: TGeneratedImageProc; const AOnProgress: TImageProgressProc);
     function BuildTitle(const AText: string): string;
     function GetBusy: Boolean;
     /// <summary>Идемпотентно завершает запрос: сохраняет ответ, освобождает «занято», уведомляет интерфейс.</summary>
@@ -61,13 +66,15 @@ type
     destructor Destroy; override;
     /// <summary>AImage — JPEG в base64 или пустая строка, если фото нет.</summary>
     procedure Send(const AText, AImage: string; const AOnDelta, AOnReasoning, AOnStatus: TChatDeltaProc;
-      const AOnDone: TChatDoneProc);
+      const AOnDone: TChatDoneProc; const AOnImage: TGeneratedImageProc = nil;
+      const AOnProgress: TImageProgressProc = nil);
     /// <summary>Можно ли повторить: последний вопрос уже в истории, а ответа на него нет (ошибка, обрыв, «Стоп» без текста).</summary>
     function CanRetry: Boolean;
     /// <summary>Повторяет последний вопрос, не добавляя его в историю второй раз.</summary>
     /// <summary>AThinkingOverride — уровень размышлений только для этого повтора (пусто — из настроек).</summary>
     procedure Retry(const AOnDelta, AOnReasoning, AOnStatus: TChatDeltaProc; const AOnDone: TChatDoneProc;
-      const AThinkingOverride: string = '');
+      const AThinkingOverride: string = ''; const AOnImage: TGeneratedImageProc = nil;
+      const AOnProgress: TImageProgressProc = nil);
     /// <summary>«Стоп»: ответ завершается сразу, а недокачанный HTTP-запрос доживает в фоне.</summary>
     procedure Cancel;
     procedure NewConversation;
@@ -93,7 +100,9 @@ uses
   System.JSON,
   uOpenAiChatClient,
   uSearxSearch,
-  uChatVision;
+  uChatVision,
+  uImageGeneration,
+  uSdImageClient;
 
 const
   TITLE_MAX_LENGTH = 40;
@@ -241,13 +250,15 @@ begin
   FLastRun := LRun;
 
   LError := AError;
-  if (ARequest.Reply <> '') and not ARequest.SkipSave then
+  if ((ARequest.Reply <> '') or (ARequest.ImageBase64 <> '')) and not ARequest.SkipSave then
   begin
     // Источники хранятся вместе с ответом и в контексте модели, и в базе: так следующий вопрос
     // («что во втором источнике?») и переоткрытый диалог видят один и тот же контекст.
     LMessage := TChatMessage.Create(crAssistant, ARequest.Reply);
+    LMessage.ImageBase64 := ARequest.ImageBase64;
+    if LMessage.Content = '' then LMessage.Content := 'Изображение создано.';
     if (AFinish = cfComplete) and (Length(ARequest.Sources) > 0) then
-      LMessage.Content := ARequest.Reply + FormatSources(ARequest.Sources);
+      LMessage.Content := LMessage.Content + FormatSources(ARequest.Sources);
     try
       if not ARequest.Detached then
         FHistory.Add(LMessage);
@@ -274,6 +285,7 @@ begin
   LRequest.SkipSave := ASkipSave;
   LRequest.Client.Cancel;
   LRequest.Search.Cancel;
+  LRequest.Images.Cancel;
   CompleteRequest(LRequest, cfStopped, '');
 end;
 
@@ -286,6 +298,7 @@ begin
     Exit;
   LRequest.Client.Cancel;
   LRequest.Search.Cancel;
+  LRequest.Images.Cancel;
   CompleteRequest(LRequest, cfStopped, '');
 end;
 
@@ -417,27 +430,32 @@ begin
 end;
 
 procedure TChatService.Send(const AText, AImage: string; const AOnDelta, AOnReasoning, AOnStatus: TChatDeltaProc;
-  const AOnDone: TChatDoneProc);
+  const AOnDone: TChatDoneProc; const AOnImage: TGeneratedImageProc; const AOnProgress: TImageProgressProc);
 begin
-  StartRequest(AText, AImage, '', True, AOnDelta, AOnReasoning, AOnStatus, AOnDone);
+  StartRequest(AText, AImage, '', True, AOnDelta, AOnReasoning, AOnStatus, AOnDone, AOnImage, AOnProgress);
 end;
 
 procedure TChatService.Retry(const AOnDelta, AOnReasoning, AOnStatus: TChatDeltaProc;
-  const AOnDone: TChatDoneProc; const AThinkingOverride: string);
+  const AOnDone: TChatDoneProc; const AThinkingOverride: string; const AOnImage: TGeneratedImageProc; const AOnProgress: TImageProgressProc);
 begin
   if not CanRetry then
   begin
     AOnDone(cfAborted, 'Нечего повторять.');
     Exit;
   end;
-  StartRequest(FHistory.Last.Content, '', AThinkingOverride, False, AOnDelta, AOnReasoning, AOnStatus, AOnDone);
+  StartRequest(FHistory.Last.Content, '', AThinkingOverride, False, AOnDelta, AOnReasoning, AOnStatus, AOnDone, AOnImage, AOnProgress);
 end;
 
 procedure TChatService.StartRequest(const AText, AImage, AThinkingOverride: string; AAddUser: Boolean;
-  const AOnDelta, AOnReasoning, AOnStatus: TChatDeltaProc; const AOnDone: TChatDoneProc);
+  const AOnDelta, AOnReasoning, AOnStatus: TChatDeltaProc; const AOnDone: TChatDoneProc;
+      const AOnImage: TGeneratedImageProc; const AOnProgress: TImageProgressProc);
 var
   LClient: IChatClient;
   LSearch: IWebSearch;
+  LImages: IImageGenerator;
+  LReference: string;
+  LDirectPrompt: string;
+  LDefaultSize: string;
   LRequest: TChatRequest;
   LMessages: TArray<TChatMessage>;
   LSystemPrompt: string;
@@ -467,6 +485,10 @@ begin
       LSettings.ThinkingLevel := AThinkingOverride;
     LClient := TOpenAiChatClient.Create(LSettings);
     LSearch := TSearxSearch.Create(LSettings);
+    LImages := TSdImageClient.Create(LSettings);
+    LDefaultSize := LSettings.ImageSize;
+    LDirectPrompt := '';
+    if IsImageCommand(AText) then LDirectPrompt := ImageCommandPrompt(AText);
     if AAddUser then
     begin
       if LConversationId = 0 then
@@ -494,11 +516,12 @@ begin
   if AAddUser then
     FHistory.Add(LUserMessage);
 
+  LReference := FHistory.Last.ImageBase64;
   LMessages := FHistory.ToArray;
   // Оставляем картинки только у последних сообщений
   LImageCount := 0;
   for LIndex := High(LMessages) downto 0 do
-    if LMessages[LIndex].ImageBase64 <> '' then
+    if (LMessages[LIndex].Role = crUser) and (LMessages[LIndex].ImageBase64 <> '') then
     begin
       Inc(LImageCount);
       // В запрос идёт только самое новое фото: одного достаточно, а каждый кадр — сотни КБ в каждом запросе
@@ -519,6 +542,9 @@ begin
   LRequest := TChatRequest.Create;
   LRequest.Client := LClient;
   LRequest.Search := LSearch;
+  LRequest.Images := LImages;
+  LRequest.OnImage := AOnImage;
+  LRequest.OnImageProgress := AOnProgress;
   LRequest.Watch := TStopwatch.StartNew;
   LRequest.FirstTextMs := -1;
   LRequest.ConversationId := FConversationId;
@@ -550,9 +576,15 @@ begin
       LSearchWatch: TStopwatch;
       LDelta: TChatDeltaProc;
       LReasoning: TChatDeltaProc;
+      LProgress: TImageProgressProc;
+      LImage: TGeneratedImageProc;
+      LImageOptions: TImageGenerationOptions;
+      LGenerated: string;
+      LImageCount: Integer;
     begin
       LFinish := cfAborted;
       LError := '';
+      LSearchMs := 0;
 
       LDelta :=
         procedure(const ADelta: string)
@@ -581,75 +613,137 @@ begin
             end);
         end;
 
-      try
-        LRound := 0;
-        LSearchCount := 0;
-        LSearchMs := 0;
-        while True do
+      LProgress :=
+        procedure(const AStatus: string; AStep, ATotal: Integer)
         begin
-          // После MAX_TOOL_ROUNDS кругов поиска инструменты больше не объявляются — модель обязана ответить.
-          LFinish := LClient.StreamChat(LMessages, LDelta, LReasoning, LRound < MAX_TOOL_ROUNDS, LCalls);
-          // Когда инструменты уже не объявлялись, вызовы игнорируем: цикл обязан закончиться.
-          if (LFinish <> cfToolCalls) or (Length(LCalls) = 0) or (LRound >= MAX_TOOL_ROUNDS) then
-          begin
-            if LFinish = cfToolCalls then
-              LFinish := cfComplete;
-            Break;
-          end;
-          Inc(LRound);
-
-          LAssistantMessage := TChatMessage.Create(crAssistant, '');
-          LAssistantMessage.ToolCallsJson := BuildToolCallsJson(LCalls);
-          LMessages := LMessages + [LAssistantMessage];
-
-          for LCall in LCalls do
-          begin
-            LToolText := '';
-            if LClient.IsCancelled then
-              Break;
-            if SameText(LCall.Name, SEARCH_TOOL_NAME) then
+          TThread.Queue(nil,
+            procedure
             begin
-              LQuery := ExtractQuery(LCall.Arguments);
-              if LQuery = '' then
-                LToolText := SBadQuery
-              else if LSearchCount >= MAX_SEARCHES then
-                // Лимит считаем по реально выполненным поискам, а не по кругам: в одном ответе может быть несколько вызовов
-                LToolText := SSearchLimit
-              else
-              begin
-                Inc(LSearchCount);
-                TThread.Queue(nil,
-                  procedure
-                  begin
-                    if (not LLife.Alive) or LRequest.Finalized or LRequest.Detached then
-                      Exit;
-                    LRequest.OnStatus(SSearching + LQuery);
-                  end);
-                LSearchWatch := TStopwatch.StartNew;
-                try
-                  LResults := LSearch.Search(LQuery);
-                  LToolText := FormatSearchResults(LResults);
-                  for LResult in LResults do
-                    AddSource(LSources, LResult);
-                except
-                  on E: Exception do
-                    LToolText := SSearchError + E.Message;
-                end;
-                Inc(LSearchMs, LSearchWatch.ElapsedMilliseconds);
-              end;
-            end
-            else
-              LToolText := 'Неизвестный инструмент: ' + LCall.Name;
+              if (not LLife.Alive) or LRequest.Finalized or LRequest.Detached then Exit;
+              LRequest.OnStatus(AStatus);
+              if Assigned(LRequest.OnImageProgress) then LRequest.OnImageProgress(AStatus, AStep, ATotal);
+            end);
+        end;
+      LImage :=
+        procedure(const ABase64: string; AFinal: Boolean)
+        begin
+          TThread.Queue(nil,
+            procedure
+            begin
+              if (not LLife.Alive) or LRequest.Finalized or LRequest.Detached then Exit;
+              if AFinal then LRequest.ImageBase64 := ABase64;
+              if Assigned(LRequest.OnImage) then LRequest.OnImage(ABase64, AFinal);
+            end);
+        end;
 
-            LToolMessage := TChatMessage.Create(crTool, LToolText);
-            LToolMessage.ToolCallId := LCall.Id;
-            LMessages := LMessages + [LToolMessage];
-          end;
-
-          if LClient.IsCancelled then
+      try
+        LImageCount := 0;
+        if LDirectPrompt <> '' then
+        begin
+          LImageOptions := ParseImageCommand(AText, LReference);
+          // Размер из настроек — когда он не указан в команде и нет фото-образца (у правки размер берётся с фото)
+          if (LImageOptions.Size = '') and (LImageOptions.ReferenceImage = '') then
+            LImageOptions.Size := LDefaultSize;
+          LGenerated := LImages.Generate(LImageOptions, LProgress, LImage);
+          if LImages.IsCancelled then LFinish := cfStopped
+          else
           begin
-            LFinish := cfStopped;
-            Break;
+            LDelta('Изображение создано.');
+            LFinish := cfComplete;
+          end;
+        end
+        else
+        begin
+          LRound := 0;
+          LSearchCount := 0;
+          LSearchMs := 0;
+          while True do
+          begin
+            // После MAX_TOOL_ROUNDS кругов поиска инструменты больше не объявляются — модель обязана ответить.
+            LFinish := LClient.StreamChat(LMessages, LDelta, LReasoning, LRound < MAX_TOOL_ROUNDS, LCalls);
+            // Когда инструменты уже не объявлялись, вызовы игнорируем: цикл обязан закончиться.
+            if (LFinish <> cfToolCalls) or (Length(LCalls) = 0) or (LRound >= MAX_TOOL_ROUNDS) then
+            begin
+              if LFinish = cfToolCalls then
+                LFinish := cfComplete;
+              Break;
+            end;
+            Inc(LRound);
+
+            LAssistantMessage := TChatMessage.Create(crAssistant, '');
+            LAssistantMessage.ToolCallsJson := BuildToolCallsJson(LCalls);
+            LMessages := LMessages + [LAssistantMessage];
+
+            for LCall in LCalls do
+            begin
+              LToolText := '';
+              if LClient.IsCancelled then
+                Break;
+              if SameText(LCall.Name, SEARCH_TOOL_NAME) then
+              begin
+                LQuery := ExtractQuery(LCall.Arguments);
+                if LQuery = '' then
+                  LToolText := SBadQuery
+                else if LSearchCount >= MAX_SEARCHES then
+                  // Лимит считаем по реально выполненным поискам, а не по кругам: в одном ответе может быть несколько вызовов
+                  LToolText := SSearchLimit
+                else
+                begin
+                  Inc(LSearchCount);
+                  TThread.Queue(nil,
+                    procedure
+                    begin
+                      if (not LLife.Alive) or LRequest.Finalized or LRequest.Detached then
+                        Exit;
+                      LRequest.OnStatus(SSearching + LQuery);
+                    end);
+                  LSearchWatch := TStopwatch.StartNew;
+                  try
+                    LResults := LSearch.Search(LQuery);
+                    LToolText := FormatSearchResults(LResults);
+                    for LResult in LResults do
+                      AddSource(LSources, LResult);
+                  except
+                    on E: Exception do
+                      LToolText := SSearchError + E.Message;
+                  end;
+                  Inc(LSearchMs, LSearchWatch.ElapsedMilliseconds);
+                end;
+              end
+              else if SameText(LCall.Name, 'generate_image') then
+              begin
+                if LImageCount >= 1 then
+                  LToolText := 'Изображение уже создано в этом запросе. Не вызывай инструмент повторно.'
+                else
+                begin
+                  Inc(LImageCount);
+                  try
+                    LImageOptions := ParseImageTool(LCall.Arguments, LReference);
+                    if (LImageOptions.Size = '') and (LImageOptions.ReferenceImage = '') then
+                      LImageOptions.Size := LDefaultSize;
+                    LGenerated := LImages.Generate(LImageOptions, LProgress, LImage);
+                    if LGenerated <> '' then
+                      LToolText := 'Изображение создано и показано пользователю в чате. Кратко подтверди результат; не придумывай URL.'
+                    else
+                      LToolText := 'Генерация остановлена.';
+                  except
+                    on E: Exception do LToolText := 'Ошибка генерации изображения: ' + E.Message;
+                  end;
+                end;
+              end
+              else
+                LToolText := 'Неизвестный инструмент: ' + LCall.Name;
+
+              LToolMessage := TChatMessage.Create(crTool, LToolText);
+              LToolMessage.ToolCallId := LCall.Id;
+              LMessages := LMessages + [LToolMessage];
+            end;
+
+            if LClient.IsCancelled then
+            begin
+              LFinish := cfStopped;
+              Break;
+            end;
           end;
         end;
 

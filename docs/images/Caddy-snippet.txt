@@ -1,0 +1,75 @@
+# Import INSIDE the existing site block, beside /llm/search, before handle_path /llm/*.
+# Use the same non-empty DGX_MODEL_API_KEY environment variable as /llm/v1/*.
+# Client ImageBaseUrl stays empty => {BaseUrl}/images.
+
+handle /llm/images/* {
+    @images_authorized header Authorization "Bearer {$DGX_MODEL_API_KEY}"
+    handle @images_authorized {
+        route {
+            uri strip_prefix /llm/images
+            @image_read {
+                method GET
+                path /sdcpp/v1/capabilities
+            }
+            @image_job_read {
+                method GET
+                path_regexp image_job_read ^/sdcpp/v1/jobs/[A-Za-z0-9_-]+$
+            }
+            @image_submit {
+                method POST
+                path /sdcpp/v1/img_gen
+            }
+            @image_cancel {
+                method POST
+                path_regexp image_cancel ^/sdcpp/v1/jobs/[A-Za-z0-9_-]+/cancel$
+            }
+            handle @image_read {
+                reverse_proxy 10.0.0.231:8010 {
+                    header_up -Authorization
+                    transport http {
+                        dial_timeout 5s
+                        response_header_timeout 10s
+                    }
+                }
+            }
+            handle @image_job_read {
+                reverse_proxy 10.0.0.231:8010 {
+                    header_up -Authorization
+                    transport http {
+                        dial_timeout 5s
+                        response_header_timeout 10s
+                    }
+                }
+            }
+            handle @image_submit {
+                request_body {
+                    max_size 4MB
+                }
+                reverse_proxy 10.0.0.231:8010 {
+                    header_up -Authorization
+                    transport http {
+                        dial_timeout 5s
+                        response_header_timeout 10s
+                    }
+                }
+            }
+            handle @image_cancel {
+                reverse_proxy 10.0.0.231:8010 {
+                    header_up -Authorization
+                    transport http {
+                        dial_timeout 5s
+                        response_header_timeout 10s
+                    }
+                }
+            }
+            handle {
+                respond "Not found" 404
+            }
+        }
+    }
+    handle {
+        header Content-Type application/json
+        header WWW-Authenticate Bearer
+        respond `{"error":{"message":"Invalid or missing API key","type":"authentication_error"}}` 401
+    }
+}

@@ -23,6 +23,8 @@ type
     FBack: TRectangle;
     FTitle: TText;
     FUrl: TEdit;
+    FImageUrl: TEdit;
+    FImageSize: TEdit;
     FUser: TEdit;
     FPassword: TEdit;
     FModel: TEdit;
@@ -47,7 +49,9 @@ implementation
 {$R *.fmx}
 
 uses
-  uChatUi;
+  FMX.Dialogs,
+  uChatUi,
+  uImageGeneration;
 
 resourcestring
   SCaption = 'Настройки сервера';
@@ -57,6 +61,7 @@ resourcestring
   SModelHint = 'Модель (пусто = первая с сервера)';
   SSystemHint = 'Системный промпт (необязательно)';
   SSave = 'Сохранить';
+  SBadImageSize = 'Размер картинки: ширина и высота кратны 32, от 64 до 4096, например 1024x768.';
 
 { TfrmSettings }
 
@@ -80,6 +85,8 @@ begin
   FScroll.Align := TAlignLayout.Client;
 
   FUrl := AddField(SUrlHint, False);
+  FImageUrl := AddField('Сервер картинок (пусто = адрес выше + /images)', False);
+  FImageSize := AddField('Размер картинки по умолчанию, например 1024x768 (пусто = 1024x1024)', False);
   FUser := AddField(SUserHint, False);
   FPassword := AddField(SPasswordHint, True);
   FModel := AddField(SModelHint, False);
@@ -115,7 +122,16 @@ begin
 end;
 
 procedure TfrmSettings.SaveClick(Sender: TObject);
+var
+  LSize: string;
 begin
+  // Размер проверяем до закрытия окна: ошибку иначе увидели бы только при первой генерации
+  if not TryNormalizeImageSize(FImageSize.Text, LSize) then
+  begin
+    ShowMessage(SBadImageSize);
+    FImageSize.SetFocus;
+    Exit;
+  end;
   ModalResult := mrOk;
 end;
 
@@ -123,6 +139,8 @@ function TfrmSettings.GetSettings: TChatSettings;
 begin
   Result := FOriginal; // поля, которых нет на форме (уровень thinking), не теряем
   Result.BaseUrl := Trim(FUrl.Text);
+  Result.ImageBaseUrl := Trim(FImageUrl.Text);
+  TryNormalizeImageSize(FImageSize.Text, Result.ImageSize);
   Result.UserName := Trim(FUser.Text);
   Result.Password := FPassword.Text;
   Result.ModelName := Trim(FModel.Text);
@@ -133,6 +151,8 @@ procedure TfrmSettings.SetSettings(const AValue: TChatSettings);
 begin
   FOriginal := AValue;
   FUrl.Text := AValue.BaseUrl;
+  FImageUrl.Text := AValue.ImageBaseUrl;
+  FImageSize.Text := AValue.ImageSize;
   FUser.Text := AValue.UserName;
   FPassword.Text := AValue.Password;
   FModel.Text := AValue.ModelName;

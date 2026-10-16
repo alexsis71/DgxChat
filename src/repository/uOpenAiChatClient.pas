@@ -73,12 +73,22 @@ const
   RAW_LIMIT = 4096;
   SSE_DATA_PREFIX = 'data:';
   SSE_DONE = '[DONE]';
-  TOOLS_JSON =
+  SEARCH_TOOLS_JSON =
     '[{"type":"function","function":{"name":"web_search",' +
     '"description":"Поиск актуальной информации в интернете. Используй для новостей, текущих событий, ' +
     'цен, погоды и всего, что могло устареть или неизвестно модели.",' +
     '"parameters":{"type":"object","properties":{"query":{"type":"string",' +
     '"description":"Поисковый запрос"}},"required":["query"]}}}]';
+
+const
+  IMAGE_TOOL_JSON =
+    '{"type":"function","function":{"name":"generate_image",' +
+    '"description":"Create an image or edit the photo attached to the current user message. ' +
+    'Use only when the user asks to create or edit an image. Write a detailed prompt in English or Chinese; ' +
+    'put exact text to appear in the picture in quotation marks. One image per user request.",' +
+    '"parameters":{"type":"object","properties":{' +
+    '"prompt":{"type":"string"},"size":{"type":"string","description":"Optional WIDTHxHEIGHT, multiples of 32; default 1024x1024, or reference dimensions for editing"},' +
+    '"transparent":{"type":"boolean","description":"True for transparent PNG background"}},"required":["prompt"]}}}';
 
 { TSseLineStream }
 
@@ -268,6 +278,7 @@ var
   LKwargs: TJSONObject;
   LStreamOptions: TJSONObject;
   LMessages: TJSONArray;
+  LTools: TJSONArray;
   LItem: TJSONObject;
   LMessage: TChatMessage;
 begin
@@ -289,8 +300,15 @@ begin
     end
     else if FSettings.ThinkingLevel <> '' then
       LBody.AddPair('reasoning_effort', FSettings.ThinkingLevel);
-    if AAllowTools and FSettings.SearchEnabled then
-      LBody.AddPair('tools', TJSONObject.ParseJSONValue(TOOLS_JSON));
+    if AAllowTools then
+    begin
+      if FSettings.SearchEnabled then
+        LTools := TJSONObject.ParseJSONValue(SEARCH_TOOLS_JSON) as TJSONArray
+      else
+        LTools := TJSONArray.Create;
+      LBody.AddPair('tools', LTools);
+      LTools.AddElement(TJSONObject.ParseJSONValue(IMAGE_TOOL_JSON));
+    end;
     LMessages := TJSONArray.Create;
     LBody.AddPair('messages', LMessages);
     for LMessage in AMessages do

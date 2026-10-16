@@ -10,6 +10,7 @@ uses
   System.Math,
   System.Generics.Collections,
   FMX.Types,
+  FMX.StdCtrls,
   FMX.Controls,
   FMX.Objects,
   FMX.Ani,
@@ -28,6 +29,8 @@ type
     Box: TRectangle;
     Txt: TMdText;
     Photo: TImage;
+    ImageBase64: string;
+    Progress: TProgressBar;
     /// <summary>Крутилка «модель думает»: слева от заголовка, пока ответа нет.</summary>
     Spinner: TArc;
     SpinnerAnimation: TFloatAnimation;
@@ -49,10 +52,12 @@ type
     FScroll: TVertScrollBox;
     FItems: TObjectList<TChatBubble>;
     FOnCopy: TProc<string>;
+    FOnOpenImage: TProc<string>;
     FLastCopyTick: UInt64;
     FLife: ILifetime;
     FScrollPending: Boolean;
     FTapPoint: TPointF;
+    procedure ImageClick(Sender: TObject);
     procedure CopyBubble(Sender: TObject);
     procedure BubbleDblClick(Sender: TObject);
     procedure BubbleGesture(Sender: TObject; const EventInfo: TGestureEventInfo; var Handled: Boolean);
@@ -69,6 +74,8 @@ type
     procedure SetThinking(ABubble: TChatBubble; AActive: Boolean);
     /// <summary>Режим потокового ответа: плавное изменение высоты пузыря.</summary>
     procedure SetStreaming(ABubble: TChatBubble; AActive: Boolean);
+    procedure SetImageProgress(ABubble: TChatBubble; AStep, ATotal: Integer);
+    procedure ClearImage(ABubble: TChatBubble);
     procedure SetImage(ABubble: TChatBubble; const ABase64: string);
     procedure SetFooter(ABubble: TChatBubble; const AText: string);
     procedure SetSources(ABubble: TChatBubble; const ASources: TArray<TSearchResult>);
@@ -77,6 +84,8 @@ type
     procedure Clear;
     procedure Relayout;
     procedure ScrollToEnd;
+    /// <summary>Нажатие на миниатюру: открыть исходное изображение.</summary>
+    property OnOpenImage: TProc<string> read FOnOpenImage write FOnOpenImage;
     /// <summary>Долгое нажатие или двойной тап (двойной клик на ПК) по пузырю: передаёт его текст для копирования.</summary>
     property OnCopy: TProc<string> read FOnCopy write FOnCopy;
   end;
@@ -89,7 +98,7 @@ implementation
 uses
   System.NetEncoding,
   uChatUi,
-  uChatVision,
+  uChatVision, uImageGeneration,
   uOpenUrl;
 
 const
@@ -187,6 +196,9 @@ begin
     LBubbleW := Min(LBubbleMax, Max(LBubbleW, 240));
     LBubbleH := LBubbleH + ABubble.Photo.Height + EXTRA_GAP;
   end;
+
+  if (ABubble.Progress <> nil) and ABubble.Progress.Visible then
+    LBubbleH := LBubbleH + ABubble.Progress.Height + EXTRA_GAP;
 
   LExtraH := ABubble.LinkCount * LINK_HEIGHT;
   if ABubble.Foot.Text <> '' then
@@ -339,6 +351,42 @@ begin
   ScrollToEnd;
 end;
 
+procedure TChatView.ImageClick(Sender: TObject);
+begin
+  if Assigned(FOnOpenImage) then
+    FOnOpenImage(TChatBubble((Sender as TImage).TagObject).ImageBase64);
+end;
+
+procedure TChatView.SetImageProgress(ABubble: TChatBubble; AStep, ATotal: Integer);
+begin
+  if (ATotal > 0) and (ABubble.Progress = nil) then
+  begin
+    ABubble.Progress := TProgressBar.Create(ABubble.Box);
+    ABubble.Progress.Parent := ABubble.Box;
+    ABubble.Progress.Align := TAlignLayout.Bottom;
+    ABubble.Progress.Height := 8;
+    ABubble.Progress.Margins.Rect := TRectF.Create(BUBBLE_PADDING, 0, BUBBLE_PADDING, EXTRA_GAP);
+    ABubble.Progress.HitTest := False;
+  end;
+  if ABubble.Progress <> nil then
+  begin
+    ABubble.Progress.Visible := ATotal > 0;
+    if ATotal > 0 then
+    begin
+      ABubble.Progress.Max := ATotal;
+      ABubble.Progress.Value := EnsureRange(AStep, 0, ATotal);
+    end;
+    LayoutBubble(ABubble);
+  end;
+end;
+
+procedure TChatView.ClearImage(ABubble: TChatBubble);
+begin
+  FreeAndNil(ABubble.Photo);
+  ABubble.ImageBase64 := '';
+  LayoutBubble(ABubble);
+end;
+
 procedure TChatView.BubbleMouseDown(Sender: TObject; Button: TMouseButton; Shift: TShiftState; X, Y: Single);
 begin
   FTapPoint := TPointF.Create(X, Y);
@@ -369,7 +417,8 @@ begin
   if ABase64 = '' then
     Exit;
   try
-    ValidateChatImage(ABase64);
+    if ABubble.Role = crAssistant then ValidateGeneratedImage(ABase64)
+    else ValidateChatImage(ABase64);
     LBytes := TNetEncoding.Base64String.DecodeStringToBytes(ABase64);
     LStream := TBytesStream.Create(LBytes);
     try
@@ -386,9 +435,12 @@ begin
             ABubble.Photo.Height := 180;
             ABubble.Photo.Margins.Rect := TRectF.Create(BUBBLE_PADDING, EXTRA_GAP, BUBBLE_PADDING, 0);
             ABubble.Photo.WrapMode := TImageWrapMode.Fit;
-            ABubble.Photo.HitTest := False;
+            ABubble.Photo.HitTest := True;
+            ABubble.Photo.TagObject := ABubble;
+            ABubble.Photo.OnClick := ImageClick;
           end;
           ABubble.Photo.Bitmap.Assign(LThumbnail);
+          ABubble.ImageBase64 := ABase64;
         finally
           LThumbnail.Free;
         end;

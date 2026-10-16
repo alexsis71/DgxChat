@@ -7,6 +7,7 @@ uses
   FireDAC.Comp.Client,
   uChatModels in '..\src\model\uChatModels.pas',
   uChatInterfaces in '..\src\interfaces\uChatInterfaces.pas',
+  uImageGeneration in '..\src\shared\uImageGeneration.pas',
   uChatExceptions in '..\src\shared\uChatExceptions.pas',
   uChatVision in '..\src\shared\uChatVision.pas',
   uSqliteChatRepository in '..\src\repository\uSqliteChatRepository.pas';
