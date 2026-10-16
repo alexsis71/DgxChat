@@ -46,7 +46,7 @@ begin
     Result.UserName := LIni.ReadString(SECTION_SERVER, 'UserName', '');
     Result.Password := LIni.ReadString(SECTION_SERVER, 'Password', '');
     Result.ModelName := LIni.ReadString(SECTION_SERVER, 'Model', '');
-    Result.ThinkingLevel := LIni.ReadString(SECTION_SERVER, 'ThinkingLevel', 'xhigh');
+    Result.ThinkingLevel := LIni.ReadString(SECTION_SERVER, 'ThinkingLevel', 'medium');
     Result.SystemPrompt := LIni.ReadString(SECTION_SERVER, 'SystemPrompt', '');
     Result.SearchEnabled := LIni.ReadBool(SECTION_SERVER, 'Search', False);
   finally

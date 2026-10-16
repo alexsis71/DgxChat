@@ -12,6 +12,7 @@ uses
   FMX.Types,
   FMX.Controls,
   FMX.Objects,
+  FMX.Ani,
   FMX.Layouts,
   FMX.Graphics,
   FMX.TextLayout,
@@ -26,6 +27,13 @@ type
     Box: TRectangle;
     Txt: TText;
     Photo: TImage;
+    /// <summary>Крутилка «модель думает»: слева от заголовка, пока ответа нет.</summary>
+    Spinner: TArc;
+    SpinnerAnimation: TFloatAnimation;
+    TextLeftExtra: Single;
+    /// <summary>Идёт потоковый ответ: высота пузыря меняется плавно, а не скачком на строку.</summary>
+    Streaming: Boolean;
+    TargetHeight: Single;
     /// <summary>Нижняя часть пузыря: ссылки на источники и строка со временем ответа.</summary>
     Extra: TLayout;
     LinkBox: TLayout;
@@ -42,6 +50,7 @@ type
     FOnCopy: TProc<string>;
     FLastCopyTick: UInt64;
     FLife: ILifetime;
+    FScrollPending: Boolean;
     procedure CopyBubble(Sender: TObject);
     procedure BubbleDblClick(Sender: TObject);
     procedure BubbleGesture(Sender: TObject; const EventInfo: TGestureEventInfo; var Handled: Boolean);
@@ -54,6 +63,10 @@ type
     destructor Destroy; override;
     function Add(ARole: TChatRole; const AText: string): TChatBubble;
     procedure SetText(ABubble: TChatBubble; const AText: string);
+    /// <summary>Включает или выключает крутилку «модель думает» в пузыре.</summary>
+    procedure SetThinking(ABubble: TChatBubble; AActive: Boolean);
+    /// <summary>Режим потокового ответа: плавное изменение высоты пузыря.</summary>
+    procedure SetStreaming(ABubble: TChatBubble; AActive: Boolean);
     procedure SetImage(ABubble: TChatBubble; const ABase64: string);
     procedure SetFooter(ABubble: TChatBubble; const AText: string);
     procedure SetSources(ABubble: TChatBubble; const ASources: TArray<TSearchResult>);
@@ -83,6 +96,8 @@ const
   BUBBLE_MARGIN_V = 4;
   USER_WIDTH_RATIO = 0.85;
   FONT_SIZE = 15;
+  SPINNER_SIZE = 20;
+  SPINNER_GAP = 10;
   LINK_HEIGHT = 26;
   FOOT_HEIGHT = 18;
   EXTRA_GAP = 8;
@@ -180,6 +195,7 @@ var
   LBubbleW: Single;
   LBubbleH: Single;
   LExtraH: Single;
+  LRowH: Single;
 begin
   LAvailable := FScroll.Width - 2 * BUBBLE_MARGIN_H;
   if LAvailable < 120 then
@@ -189,9 +205,9 @@ begin
   else
     LBubbleMax := LAvailable;
 
-  MeasureText(ABubble.Txt.Text, ABubble.Txt.Font, LBubbleMax - 2 * BUBBLE_PADDING,
-    LTextW, LTextH);
-  LBubbleW := Min(LBubbleMax, LTextW + 2 * BUBBLE_PADDING + 2);
+  MeasureText(ABubble.Txt.Text, ABubble.Txt.Font,
+    LBubbleMax - 2 * BUBBLE_PADDING - ABubble.TextLeftExtra, LTextW, LTextH);
+  LBubbleW := Min(LBubbleMax, LTextW + 2 * BUBBLE_PADDING + ABubble.TextLeftExtra + 2);
   LBubbleH := LTextH + 2 * BUBBLE_PADDING + 2;
   if ABubble.Photo <> nil then
   begin
@@ -212,8 +228,27 @@ begin
       LBubbleW := Min(LBubbleMax, Max(LBubbleW, 240));
   end;
 
+  // Ответ ассистента всегда во всю ширину: иначе пузырь растёт вбок вместе с текстом и «дышит»
+  if ABubble.Role = crAssistant then
+    LBubbleW := LBubbleMax;
   ABubble.Box.Width := LBubbleW;
-  ABubble.Row.Height := LBubbleH + 2 * BUBBLE_MARGIN_V;
+
+  LRowH := LBubbleH + 2 * BUBBLE_MARGIN_V;
+  if ABubble.Streaming and (Abs(LRowH - ABubble.Row.Height) > 0.5) then
+  begin
+    if Abs(LRowH - ABubble.TargetHeight) > 0.5 then
+    begin
+      ABubble.TargetHeight := LRowH;
+      TAnimator.AnimateFloat(ABubble.Row, 'Height', LRowH, 0.16, TAnimationType.Out,
+        TInterpolationType.Quadratic);
+    end;
+  end
+  else
+  begin
+    TAnimator.StopPropertyAnimation(ABubble.Row, 'Height');
+    ABubble.TargetHeight := LRowH;
+    ABubble.Row.Height := LRowH;
+  end;
 end;
 
 procedure TChatView.BubbleDblClick(Sender: TObject);
@@ -318,6 +353,8 @@ end;
 
 procedure TChatView.SetText(ABubble: TChatBubble; const AText: string);
 begin
+  if ABubble.Txt.Text = AText then
+    Exit;
   ABubble.Txt.Text := AText;
   LayoutBubble(ABubble);
   ScrollToEnd;
@@ -372,6 +409,67 @@ begin
   end;
   LayoutBubble(ABubble);
   ScrollToEnd;
+end;
+
+procedure TChatView.SetThinking(ABubble: TChatBubble; AActive: Boolean);
+begin
+  // Вызывается таймером перерисовки: если крутилка уже включена, ничего не пересчитываем
+  if AActive and (ABubble.Spinner <> nil) and ABubble.Spinner.Visible then
+    Exit;
+  if AActive then
+  begin
+    if ABubble.Spinner = nil then
+    begin
+      ABubble.Spinner := TArc.Create(ABubble.Box);
+      ABubble.Spinner.Parent := ABubble.Box;
+      ABubble.Spinner.Align := TAlignLayout.None;
+      ABubble.Spinner.SetBounds(BUBBLE_PADDING, BUBBLE_PADDING + 1, SPINNER_SIZE, SPINNER_SIZE);
+      ABubble.Spinner.HitTest := False;
+      ABubble.Spinner.Fill.Kind := TBrushKind.None;
+      ABubble.Spinner.Stroke.Kind := TBrushKind.Solid;
+      ABubble.Spinner.Stroke.Color := clrAccent2;
+      ABubble.Spinner.Stroke.Thickness := 2.5;
+      ABubble.Spinner.Stroke.Cap := TStrokeCap.Round;
+      ABubble.Spinner.StartAngle := 0;
+      ABubble.Spinner.EndAngle := 270;
+      ABubble.SpinnerAnimation := TFloatAnimation.Create(ABubble.Spinner);
+      ABubble.SpinnerAnimation.Parent := ABubble.Spinner;
+      ABubble.SpinnerAnimation.PropertyName := 'RotationAngle';
+      ABubble.SpinnerAnimation.StartValue := 0;
+      ABubble.SpinnerAnimation.StopValue := 360;
+      ABubble.SpinnerAnimation.Duration := 0.9;
+      ABubble.SpinnerAnimation.Loop := True;
+      ABubble.SpinnerAnimation.Interpolation := TInterpolationType.Linear;
+    end;
+    if ABubble.TextLeftExtra = 0 then
+    begin
+      ABubble.TextLeftExtra := SPINNER_SIZE + SPINNER_GAP;
+      ABubble.Txt.Margins.Left := BUBBLE_PADDING + ABubble.TextLeftExtra;
+    end;
+    ABubble.Spinner.Visible := True;
+    ABubble.SpinnerAnimation.Enabled := True;
+  end
+  else if ABubble.Spinner <> nil then
+  begin
+    ABubble.SpinnerAnimation.Enabled := False;
+    ABubble.Spinner.Visible := False;
+    if ABubble.TextLeftExtra <> 0 then
+    begin
+      ABubble.TextLeftExtra := 0;
+      ABubble.Txt.Margins.Left := BUBBLE_PADDING;
+    end;
+  end
+  else
+    Exit;
+  LayoutBubble(ABubble);
+end;
+
+procedure TChatView.SetStreaming(ABubble: TChatBubble; AActive: Boolean);
+begin
+  ABubble.Streaming := AActive;
+  // На выходе из режима сразу ставим точную высоту
+  if not AActive then
+    LayoutBubble(ABubble);
 end;
 
 procedure TChatView.SetFooter(ABubble: TChatBubble; const AText: string);
@@ -450,12 +548,17 @@ procedure TChatView.ScrollToEnd;
 var
   LLife: ILifetime;
 begin
+  // Одна задача прокрутки в очереди: при потоковом ответе их иначе накапливались сотни
+  if FScrollPending then
+    Exit;
+  FScrollPending := True;
   LLife := FLife;
   TThread.ForceQueue(nil,
     procedure
     begin
       if not LLife.Alive then
         Exit;
+      FScrollPending := False;
       FScroll.ViewportPosition := TPointF.Create(0,
         Max(0, FScroll.ContentBounds.Height - FScroll.Height));
     end);

@@ -58,6 +58,8 @@ uses
 
 const
   ROW_HEIGHT = 60;
+  ROW_HEIGHT_WRAP = 82;
+  SUB_WRAP_CHARS = 34;
   DELETE_WIDTH = 48;
 
 resourcestring
@@ -154,7 +156,11 @@ begin
     LRow := CreateRect(FScroll, clrPanel, clrLine, 10);
   LRow.Align := TAlignLayout.Top;
   LRow.Position.Y := FRowCount;
-  LRow.Height := ROW_HEIGHT;
+  // Длинное пояснение переносится на вторую строку: строке нужна высота побольше
+  if Length(AEntry.Sub) > SUB_WRAP_CHARS then
+    LRow.Height := ROW_HEIGHT_WRAP
+  else
+    LRow.Height := ROW_HEIGHT;
   LRow.Margins.Rect := TRectF.Create(12, 8, 12, 0);
   LRow.Cursor := crHandPoint;
   LRow.TagString := AEntry.Key;
@@ -175,6 +181,7 @@ begin
 
   LSub := CreateText(LColumn, AEntry.Sub, 12, clrMuted, TTextAlign.Leading);
   LSub.Align := TAlignLayout.Client;
+  LSub.WordWrap := True;
   LSub.Trimming := TTextTrimming.Character;
 
   if FCanDelete then

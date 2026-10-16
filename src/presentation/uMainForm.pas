@@ -25,6 +25,8 @@ uses
   FMX.MediaLibrary,
   FMX.MediaLibrary.Actions,
   System.NetEncoding,
+  System.Diagnostics,
+  System.Character,
   {$IF DEFINED(ANDROID)}
   System.Permissions,
   {$ENDIF}
@@ -61,8 +63,18 @@ type
     FLibraryAction: TTakePhotoFromLibraryAction;
     FBtnThink: TRectangle;
     FBtnSearch: TRectangle;
+    FBtnQuick: TRectangle;
+    FRequestWatch: TStopwatch;
+    FStatus: string;
+    FQuickMode: Boolean;
+    FThinkingOff: Boolean;
+    /// <summary>Уровень размышлений активного запроса (с учётом «Ответить быстрее»), а не сохранённая настройка.</summary>
+    FRequestLevel: string;
+    FShown: Integer;
     FToast: TRectangle;
     FToastTimer: TTimer;
+    FRenderTimer: TTimer;
+    FRenderDirty: Boolean;
     FCurrentBubble: TChatBubble;
     FReply: string;
     FThought: string;
@@ -79,16 +91,21 @@ type
     procedure SettingsClick(Sender: TObject);
     procedure ThinkClick(Sender: TObject);
     procedure SearchClick(Sender: TObject);
+    procedure QuickClick(Sender: TObject);
+    function ThinkingHeader: string;
     procedure UpdateSearchCaption;
     procedure UpdateThinkCaption;
     procedure CopyText(const AText: string);
     procedure ShowToast(const AText: string);
     procedure ToastTimerTick(Sender: TObject);
+    procedure RenderTick(Sender: TObject);
+    procedure RenderStreaming(AFlush: Boolean = False);
     procedure UpdateModelCaption;
     procedure SetBusyUi(ABusy: Boolean);
     procedure UpdateSendCaption;
     procedure InputChanged(Sender: TObject);
-    procedure StartRequest(const AText: string; ARetry: Boolean; const AImage: string = '');
+    procedure StartRequest(const AText: string; ARetry: Boolean; const AImage: string = '';
+      const AThinkingOverride: string = '');
     procedure HideKeyboard;
     procedure PhotoClick(Sender: TObject);
     procedure TakeFromCamera;
@@ -127,6 +144,12 @@ const
   INPUT_HEIGHT = 64;
   CHIP_HEIGHT = 26;
   SEND_WIDTH = 88;
+  // Пузырь обновляется по кадрам (~30 в секунду); текст размышлений не показываем
+  RENDER_INTERVAL_MS = 33;
+  // Доля ещё не показанного текста, раскрываемая за кадр: ответ «печатается» плавно и догоняет сервер за ~0,3 с
+  REVEAL_FRACTION = 0.2;
+  // Токены размышлений на лету неизвестны (usage приходит в конце), оцениваем по длине: в среднем ~2,5 символа на токен
+  CHARS_PER_TOKEN = 2.5;
   PHOTO_BUTTON = 44;
 
 resourcestring
@@ -164,8 +187,13 @@ resourcestring
   SThinkHigh = 'Максимальный';
   SThinkSubOff = 'Отвечает сразу; на многошаговых расчётах может ошибаться';
   SThinkSubLow = 'Думает кратко';
-  SThinkSubMedium = 'Обычный режим';
-  SThinkSubHigh = 'Тщательно, проверяет допущения (по умолчанию на сервере)';
+  SThinkSubMedium = 'Обычный режим (по умолчанию)';
+  SThinkSubHigh = 'Тщательно, проверяет допущения; на сложных вопросах может думать минутами';
+  SThinkingNow = 'Размышляю';
+  SWaitingNow = 'Жду ответ';
+  SQuickAnswer = 'Ответить быстрее';
+  SFooterQuick = 'без долгих размышлений';
+  STokensApprox = '~%s ток.';
   SThinkChip = 'Думать: ';
   SCopied = 'Скопировано';
   SHistoryUnavailable = 'История диалогов недоступна: ';
@@ -250,6 +278,9 @@ begin
   ButtonText(FBtnThink).Font.Size := 12;
   FBtnSearch := CreateButton(FBottom, '', clrPanel2, clrAccent2, SearchClick);
   ButtonText(FBtnSearch).Font.Size := 12;
+  FBtnQuick := CreateButton(FBottom, SQuickAnswer, clrAccent, clrBg, QuickClick);
+  ButtonText(FBtnQuick).Font.Size := 12;
+  FBtnQuick.Visible := False;
 
   FScroll := TVertScrollBox.Create(Self);
   FScroll.Parent := Self;
@@ -275,6 +306,11 @@ begin
   FLibraryAction.OnDidFailTaking := PhotoFailed;
   FLibraryAction.OnDidCancelTaking := PhotoCancelled;
 
+  FRenderTimer := TTimer.Create(Self);
+  FRenderTimer.Enabled := False;
+  FRenderTimer.Interval := RENDER_INTERVAL_MS;
+  FRenderTimer.OnTimer := RenderTick;
+
   FToastTimer := TTimer.Create(Self);
   FToastTimer.Enabled := False;
   FToastTimer.Interval := 1200;
@@ -295,6 +331,7 @@ begin
 
   FBtnThink.SetBounds(8, 8, 150, CHIP_HEIGHT);
   FBtnSearch.SetBounds(166, 8, 110, CHIP_HEIGHT);
+  FBtnQuick.SetBounds(166, 8, 146, CHIP_HEIGHT);
   FBtnPhoto.SetBounds(8, 40 + INPUT_HEIGHT - PHOTO_BUTTON, PHOTO_BUTTON, PHOTO_BUTTON);
   FBtnSend.SetBounds(LWidth - SEND_WIDTH - 8, 40 + INPUT_HEIGHT - 44, SEND_WIDTH, 44);
   FInputBox.SetBounds(8 + PHOTO_BUTTON + 6, 40,
@@ -358,6 +395,24 @@ begin
   end;
 end;
 
+procedure TfrmMain.QuickClick(Sender: TObject);
+var
+  LOverride: string;
+begin
+  // Кнопка скрывается по таймеру с задержкой кадра, поэтому условия проверяем заново: если ответ уже пошёл
+  // или идёт поиск, отмена только оборвала бы начатое
+  if (not FService.Busy) or (FReply <> '') or (FStatus <> '') or FThinkingOff then
+    Exit;
+  // Ступенями вниз от уровня именно этого запроса: «Максимальный»/«Средний» -> «Низкий» -> «Выкл»
+  if SameText(FRequestLevel, 'low') then
+    LOverride := 'off'
+  else
+    LOverride := 'low';
+  FService.Cancel;
+  if FService.CanRetry then
+    StartRequest('', True, '', LOverride);
+end;
+
 procedure TfrmMain.SearchClick(Sender: TObject);
 begin
   FService.SetSearchEnabled(not FService.SearchEnabled);
@@ -418,6 +473,78 @@ begin
   FToastTimer.Enabled := True;
 end;
 
+function TfrmMain.ThinkingHeader: string;
+var
+  LSeconds: Integer;
+  LHead: string;
+  LTokens: Integer;
+begin
+  LSeconds := FRequestWatch.ElapsedMilliseconds div 1000;
+  if FStatus <> '' then
+    LHead := FStatus
+  else if FThought <> '' then
+    LHead := SThinkingNow
+  else
+    LHead := SWaitingNow;
+  Result := Format('%s %d:%.2d', [LHead, LSeconds div 60, LSeconds mod 60]);
+  // Объём размышлений показывает, что модель работает, а не зависла; округляем, чтобы число не мелькало
+  if (FStatus = '') and (Length(FThought) > 0) then
+  begin
+    LTokens := Round(Length(FThought) / CHARS_PER_TOKEN);
+    if LTokens >= 1000 then
+      LTokens := Round(LTokens / 100) * 100
+    else
+      LTokens := Round(LTokens / 10) * 10;
+    Result := Result + ' · ' + Format(STokensApprox, [FormatFloat('#,##0', LTokens)]);
+  end;
+end;
+
+procedure TfrmMain.RenderStreaming(AFlush: Boolean);
+var
+  LSeconds: Integer;
+begin
+  FRenderDirty := False;
+  if FCurrentBubble = nil then
+    Exit;
+  if FReply <> '' then
+  begin
+    FView.SetThinking(FCurrentBubble, False);
+    FCurrentBubble.Txt.Color := clrText;
+    if AFlush then
+      FShown := Length(FReply)
+    else
+      FShown := Min(Length(FReply), FShown + Max(1, Round((Length(FReply) - FShown) * REVEAL_FRACTION)));
+    // не разрываем суррогатную пару (эмодзи) посреди кадра
+    if (FShown > 0) and (FShown < Length(FReply)) and FReply[FShown].IsHighSurrogate then
+      Inc(FShown);
+    FView.SetText(FCurrentBubble, Copy(FReply, 1, FShown));
+  end
+  else
+  begin
+    // Пока ответа нет: крутилка и строка «Размышляю 2:15 · ~3 400 ток.» — без самого текста размышлений
+    FCurrentBubble.Txt.Color := clrMuted;
+    FView.SetThinking(FCurrentBubble, True);
+    FView.SetText(FCurrentBubble, ThinkingHeader);
+  end;
+
+  // «Ответить быстрее» — пока идёт размышление дольше нескольких секунд и ответа нет
+  LSeconds := FRequestWatch.ElapsedMilliseconds div 1000;
+  FBtnQuick.Visible := (FReply = '') and (LSeconds >= 8) and (FStatus = '') and not FThinkingOff;
+  FBtnSearch.Visible := not FBtnQuick.Visible;
+end;
+
+procedure TfrmMain.RenderTick(Sender: TObject);
+begin
+  if FCurrentBubble = nil then
+  begin
+    FRenderTimer.Enabled := False;
+    FRenderDirty := False;
+    Exit;
+  end;
+  if FRenderDirty or (FReply = '') or (FShown < Length(FReply)) then
+    RenderStreaming;
+end;
+
 procedure TfrmMain.ToastTimerTick(Sender: TObject);
 begin
   FToastTimer.Enabled := False;
@@ -450,6 +577,14 @@ end;
 procedure TfrmMain.ResetChatView;
 begin
   ClearPhoto;
+  // Запрос отсоединён (Detach), его завершение интерфейсу уже не придёт: всё, что оно возвращало, сбрасываем здесь
+  FRenderTimer.Enabled := False;
+  FRenderDirty := False;
+  FShown := 0;
+  FStatus := '';
+  FQuickMode := False;
+  FBtnQuick.Visible := False;
+  FBtnSearch.Visible := True;
   FCurrentBubble := nil;
   FReply := '';
   FThought := '';
@@ -787,7 +922,8 @@ begin
 end;
 {$ENDIF}
 
-procedure TfrmMain.StartRequest(const AText: string; ARetry: Boolean; const AImage: string);
+procedure TfrmMain.StartRequest(const AText: string; ARetry: Boolean; const AImage: string;
+  const AThinkingOverride: string);
 var
   LDelta: TChatDeltaProc;
   LReasoning: TChatDeltaProc;
@@ -807,16 +943,35 @@ begin
   FReply := '';
   FThought := '';
   FCurrentBubble.Txt.Color := clrText;
+  FRenderDirty := False;
+  FShown := 0;
+  FStatus := '';
+  FQuickMode := AThinkingOverride <> '';
+  // Читаем настройку один раз на запрос: таймер перерисовки не должен ходить за ней в файл
+  if AThinkingOverride <> '' then
+    FRequestLevel := AThinkingOverride
+  else
+    FRequestLevel := FService.ThinkingLevel;
+  FThinkingOff := SameText(FRequestLevel, 'off');
+  FRequestWatch := TStopwatch.StartNew;
+  FBtnQuick.Visible := False;
+  FBtnSearch.Visible := True;
+  FRenderTimer.Enabled := True;
+  FView.SetStreaming(FCurrentBubble, True);
   SetBusyUi(True);
+  RenderStreaming;
 
   LDelta :=
     procedure(const ADelta: string)
     begin
       FReply := FReply + ADelta;
-      if FCurrentBubble <> nil then
+      FStatus := '';
+      FRenderDirty := True;
+      // Ответ пошёл: «Ответить быстрее» больше не нужна, не ждём следующего кадра таймера
+      if FBtnQuick.Visible then
       begin
-        FCurrentBubble.Txt.Color := clrText;
-        FView.SetText(FCurrentBubble, FReply);
+        FBtnQuick.Visible := False;
+        FBtnSearch.Visible := True;
       end;
     end;
   LReasoning :=
@@ -824,29 +979,35 @@ begin
     begin
       // Размышления показываем приглушённо, пока не пошёл сам ответ; в историю они не пишутся.
       FThought := FThought + AThought;
-      if (FCurrentBubble <> nil) and (FReply = '') then
-      begin
-        FCurrentBubble.Txt.Color := clrMuted;
-        FView.SetText(FCurrentBubble, FThought);
-      end;
+      FStatus := '';
+      if FReply = '' then
+        FRenderDirty := True;
     end;
   LStatus :=
     procedure(const AStatus: string)
     begin
-      // «Ищу: …» — пока идёт поиск, пузырь показывает статус приглушённо;
-      // размышления следующего круга начинаются заново, а не дописываются к прошлым
+      // «Ищу: …» — размышления следующего круга начинаются заново, а не дописываются к прошлым
       FThought := '';
-      if (FCurrentBubble <> nil) and (FReply = '') then
-      begin
-        FCurrentBubble.Txt.Color := clrMuted;
-        FView.SetText(FCurrentBubble, AStatus);
-      end;
+      FStatus := AStatus;
+      FRenderDirty := True;
     end;
   LDone :=
     procedure(AFinish: TChatFinish; const AError: string)
     var
       LRun: TChatRunInfo;
     begin
+      FRenderTimer.Enabled := False;
+      FStatus := '';
+      if FCurrentBubble <> nil then
+      begin
+        FView.SetThinking(FCurrentBubble, False);
+        FView.SetStreaming(FCurrentBubble, False);
+      end;
+      FBtnQuick.Visible := False;
+      FBtnSearch.Visible := True;
+      // Дорисовываем то, что ещё не раскрыто
+      if FReply <> '' then
+        RenderStreaming(True);
       if FCurrentBubble <> nil then
       begin
         if AError <> '' then
@@ -871,7 +1032,10 @@ begin
         if (AError = '') and (FReply <> '') and (AFinish in [cfComplete, cfLength]) then
         begin
           LRun := FService.LastRun;
-          FView.SetFooter(FCurrentBubble, FooterText(LRun));
+          if FQuickMode then
+            FView.SetFooter(FCurrentBubble, FooterText(LRun) + ' · ' + SFooterQuick)
+          else
+            FView.SetFooter(FCurrentBubble, FooterText(LRun));
           if Length(LRun.Sources) > 0 then
             FView.SetSources(FCurrentBubble, LRun.Sources);
         end;
@@ -881,7 +1045,7 @@ begin
     end;
 
   if ARetry then
-    FService.Retry(LDelta, LReasoning, LStatus, LDone)
+    FService.Retry(LDelta, LReasoning, LStatus, LDone, AThinkingOverride)
   else
     FService.Send(AText, AImage, LDelta, LReasoning, LStatus, LDone);
 end;

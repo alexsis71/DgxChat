@@ -30,7 +30,7 @@ type
     UserName: string;
     Password: string;
     ModelName: string;
-    /// <summary>off | low | medium | xhigh (по умолчанию на сервере — xhigh)</summary>
+    /// <summary>off | low | medium | xhigh (на сервере по умолчанию xhigh, в приложении — medium)</summary>
     ThinkingLevel: string;
     SystemPrompt: string;
     SearchEnabled: Boolean;

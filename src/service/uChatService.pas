@@ -49,7 +49,7 @@ type
     FConversationId: Int64;
     FLife: ILifetime;
     FLastRun: TChatRunInfo;
-    procedure StartRequest(const AText, AImage: string; AAddUser: Boolean;
+    procedure StartRequest(const AText, AImage, AThinkingOverride: string; AAddUser: Boolean;
       const AOnDelta, AOnReasoning, AOnStatus: TChatDeltaProc; const AOnDone: TChatDoneProc);
     function BuildTitle(const AText: string): string;
     function GetBusy: Boolean;
@@ -65,7 +65,9 @@ type
     /// <summary>Можно ли повторить: последний вопрос уже в истории, а ответа на него нет (ошибка, обрыв, «Стоп» без текста).</summary>
     function CanRetry: Boolean;
     /// <summary>Повторяет последний вопрос, не добавляя его в историю второй раз.</summary>
-    procedure Retry(const AOnDelta, AOnReasoning, AOnStatus: TChatDeltaProc; const AOnDone: TChatDoneProc);
+    /// <summary>AThinkingOverride — уровень размышлений только для этого повтора (пусто — из настроек).</summary>
+    procedure Retry(const AOnDelta, AOnReasoning, AOnStatus: TChatDeltaProc; const AOnDone: TChatDoneProc;
+      const AThinkingOverride: string = '');
     /// <summary>«Стоп»: ответ завершается сразу, а недокачанный HTTP-запрос доживает в фоне.</summary>
     procedure Cancel;
     procedure NewConversation;
@@ -98,9 +100,7 @@ const
   MAX_TOOL_ROUNDS = 2;
   MAX_SEARCHES = 2;
   // Старые фото в контексте не повторяем: каждый кадр — сотни КБ в каждом запросе
-  MAX_HISTORY_IMAGES = 3;
-  // Вложения одного запроса вместе не больше 6 МБ в base64: Caddy на NAS режет тело запроса на 8 МБ
-  MAX_REQUEST_IMAGE_CHARS = 6 * 1024 * 1024;
+  MAX_HISTORY_IMAGES = 1;
   SEARCH_TOOL_NAME = 'web_search';
 
 resourcestring
@@ -419,21 +419,21 @@ end;
 procedure TChatService.Send(const AText, AImage: string; const AOnDelta, AOnReasoning, AOnStatus: TChatDeltaProc;
   const AOnDone: TChatDoneProc);
 begin
-  StartRequest(AText, AImage, True, AOnDelta, AOnReasoning, AOnStatus, AOnDone);
+  StartRequest(AText, AImage, '', True, AOnDelta, AOnReasoning, AOnStatus, AOnDone);
 end;
 
 procedure TChatService.Retry(const AOnDelta, AOnReasoning, AOnStatus: TChatDeltaProc;
-  const AOnDone: TChatDoneProc);
+  const AOnDone: TChatDoneProc; const AThinkingOverride: string);
 begin
   if not CanRetry then
   begin
     AOnDone(cfAborted, 'Нечего повторять.');
     Exit;
   end;
-  StartRequest(FHistory.Last.Content, '', False, AOnDelta, AOnReasoning, AOnStatus, AOnDone);
+  StartRequest(FHistory.Last.Content, '', AThinkingOverride, False, AOnDelta, AOnReasoning, AOnStatus, AOnDone);
 end;
 
-procedure TChatService.StartRequest(const AText, AImage: string; AAddUser: Boolean;
+procedure TChatService.StartRequest(const AText, AImage, AThinkingOverride: string; AAddUser: Boolean;
   const AOnDelta, AOnReasoning, AOnStatus: TChatDeltaProc; const AOnDone: TChatDoneProc);
 var
   LClient: IChatClient;
@@ -447,7 +447,7 @@ var
   LUserMessage: TChatMessage;
   LIndex: Integer;
   LImageCount: Integer;
-  LImageBudget: Integer;
+  LSettings: TChatSettings;
 begin
   if FActive <> nil then
   begin
@@ -461,8 +461,12 @@ begin
   LUserMessage.ImageBase64 := AImage;
   try
     ValidateChatImage(AImage);
-    LClient := TOpenAiChatClient.Create(FSettingsStore.Load);
-    LSearch := TSearxSearch.Create(FSettingsStore.Load);
+    LSettings := FSettingsStore.Load;
+    // Уровень размышлений только для этого запроса; сохранённая настройка не меняется
+    if AThinkingOverride <> '' then
+      LSettings.ThinkingLevel := AThinkingOverride;
+    LClient := TOpenAiChatClient.Create(LSettings);
+    LSearch := TSearxSearch.Create(LSettings);
     if AAddUser then
     begin
       if LConversationId = 0 then
@@ -493,21 +497,17 @@ begin
   LMessages := FHistory.ToArray;
   // Оставляем картинки только у последних сообщений
   LImageCount := 0;
-  LImageBudget := MAX_REQUEST_IMAGE_CHARS;
   for LIndex := High(LMessages) downto 0 do
     if LMessages[LIndex].ImageBase64 <> '' then
     begin
       Inc(LImageCount);
-      // Самое новое фото идёт в запрос всегда; старые — пока укладываются в число и в общий размер
-      if (LImageCount > 1) and
-        ((LImageCount > MAX_HISTORY_IMAGES) or (Length(LMessages[LIndex].ImageBase64) > LImageBudget)) then
+      // В запрос идёт только самое новое фото: одного достаточно, а каждый кадр — сотни КБ в каждом запросе
+      if LImageCount > MAX_HISTORY_IMAGES then
       begin
         LMessages[LIndex].ImageBase64 := '';
-        LMessages[LIndex].Content := '[Предыдущее фото не включено в запрос: лимит числа и размера вложений.] ' +
+        LMessages[LIndex].Content := '[Предыдущее фото не включено в запрос: передаётся только последнее.] ' +
           LMessages[LIndex].Content;
-      end
-      else
-        Dec(LImageBudget, Length(LMessages[LIndex].ImageBase64));
+      end;
     end;
   LSystemPrompt := Trim(FSettingsStore.Load.SystemPrompt);
   // Без явной подсказки модель по 3 раза перефразирует один и тот же запрос, а без даты ищет вслепую.
