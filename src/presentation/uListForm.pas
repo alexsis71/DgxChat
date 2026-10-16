@@ -177,6 +177,8 @@ begin
   LCaption := CreateText(LColumn, AEntry.Caption, 15, clrText, TTextAlign.Leading);
   LCaption.Align := TAlignLayout.Top;
   LCaption.Height := 24;
+  // Заголовок в одну строку: длинное название обрезается многоточием, а не переносится под подпись
+  LCaption.WordWrap := False;
   LCaption.Trimming := TTextTrimming.Character;
 
   LSub := CreateText(LColumn, AEntry.Sub, 12, clrMuted, TTextAlign.Leading);

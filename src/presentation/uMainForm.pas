@@ -1094,7 +1094,12 @@ begin
       LMessages: TArray<TChatMessage>;
     begin
       if AResult = mrYes then
-        NewClick(nil)
+      begin
+        // Фокус в поле ввода не ставим: окно истории ещё закрывается, а фокус на поле другой формы в этот момент небезопасен
+        FService.NewConversation;
+        ResetChatView;
+        SetBusyUi(False);
+      end
       else if AResult = mrOk then
       begin
         LMessages := FService.OpenConversation(StrToInt64(LList.SelectedKey));

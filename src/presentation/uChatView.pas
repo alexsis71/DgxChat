@@ -17,7 +17,8 @@ uses
   FMX.Graphics,
   FMX.TextLayout,
   uChatModels,
-  uLifetime;
+  uLifetime,
+  uMdText;
 
 type
   TChatBubble = class
@@ -25,7 +26,7 @@ type
     Role: TChatRole;
     Row: TLayout;
     Box: TRectangle;
-    Txt: TText;
+    Txt: TMdText;
     Photo: TImage;
     /// <summary>Крутилка «модель думает»: слева от заголовка, пока ответа нет.</summary>
     Spinner: TArc;
@@ -51,13 +52,14 @@ type
     FLastCopyTick: UInt64;
     FLife: ILifetime;
     FScrollPending: Boolean;
+    FTapPoint: TPointF;
     procedure CopyBubble(Sender: TObject);
     procedure BubbleDblClick(Sender: TObject);
     procedure BubbleGesture(Sender: TObject; const EventInfo: TGestureEventInfo; var Handled: Boolean);
     procedure LinkClick(Sender: TObject);
+    procedure BubbleMouseDown(Sender: TObject; Button: TMouseButton; Shift: TShiftState; X, Y: Single);
+    procedure BubbleClick(Sender: TObject);
     procedure LayoutBubble(ABubble: TChatBubble);
-    procedure MeasureText(const AText: string; AFont: TFont; AMaxWidth: Single;
-      out AWidth, AHeight: Single);
   public
     constructor Create(AScroll: TVertScrollBox);
     destructor Destroy; override;
@@ -158,34 +160,6 @@ begin
   inherited;
 end;
 
-procedure TChatView.MeasureText(const AText: string; AFont: TFont; AMaxWidth: Single;
-  out AWidth, AHeight: Single);
-var
-  LLayout: TTextLayout;
-  LText: string;
-begin
-  LText := AText;
-  if LText = '' then
-    LText := ' ';
-  LLayout := TTextLayoutManager.DefaultTextLayout.Create;
-  try
-    LLayout.BeginUpdate;
-    try
-      LLayout.Text := LText;
-      LLayout.Font.Assign(AFont);
-      LLayout.WordWrap := True;
-      LLayout.HorizontalAlign := TTextAlign.Leading;
-      LLayout.MaxSize := TPointF.Create(Max(AMaxWidth, 20), 100000);
-    finally
-      LLayout.EndUpdate;
-    end;
-    AWidth := LLayout.TextRect.Width;
-    AHeight := LLayout.TextRect.Height;
-  finally
-    LLayout.Free;
-  end;
-end;
-
 procedure TChatView.LayoutBubble(ABubble: TChatBubble);
 var
   LAvailable: Single;
@@ -205,8 +179,7 @@ begin
   else
     LBubbleMax := LAvailable;
 
-  MeasureText(ABubble.Txt.Text, ABubble.Txt.Font,
-    LBubbleMax - 2 * BUBBLE_PADDING - ABubble.TextLeftExtra, LTextW, LTextH);
+  ABubble.Txt.Measure(LBubbleMax - 2 * BUBBLE_PADDING - ABubble.TextLeftExtra, LTextW, LTextH);
   LBubbleW := Min(LBubbleMax, LTextW + 2 * BUBBLE_PADDING + ABubble.TextLeftExtra + 2);
   LBubbleH := LTextH + 2 * BUBBLE_PADDING + 2;
   if ABubble.Photo <> nil then
@@ -316,13 +289,19 @@ begin
   Result.Box.Touch.InteractiveGestures := [TInteractiveGesture.LongTap, TInteractiveGesture.DoubleTap];
   Result.Box.OnGesture := BubbleGesture;
   Result.Box.OnDblClick := BubbleDblClick;
+  Result.Box.OnMouseDown := BubbleMouseDown;
+  Result.Box.OnClick := BubbleClick;
 
-  Result.Txt := CreateText(Result.Box, AText, FONT_SIZE, clrText, TTextAlign.Leading);
+  Result.Txt := TMdText.Create(Result.Box);
+  Result.Txt.Parent := Result.Box;
+  Result.Txt.Font.Size := FONT_SIZE;
+  Result.Txt.Color := clrText;
+  // Ответы модели — markdown, сообщения пользователя показываем как набраны
+  Result.Txt.Markdown := ARole = crAssistant;
+  Result.Txt.Text := AText;
   Result.Txt.Align := TAlignLayout.Client;
   Result.Txt.Margins.Rect := TRectF.Create(BUBBLE_PADDING, BUBBLE_PADDING,
     BUBBLE_PADDING, BUBBLE_PADDING);
-  Result.Txt.WordWrap := True;
-  Result.Txt.VertTextAlign := TTextAlign.Leading;
 
   Result.Extra := TLayout.Create(Result.Box);
   Result.Extra.Parent := Result.Box;
@@ -358,6 +337,27 @@ begin
   ABubble.Txt.Text := AText;
   LayoutBubble(ABubble);
   ScrollToEnd;
+end;
+
+procedure TChatView.BubbleMouseDown(Sender: TObject; Button: TMouseButton; Shift: TShiftState; X, Y: Single);
+begin
+  FTapPoint := TPointF.Create(X, Y);
+end;
+
+procedure TChatView.BubbleClick(Sender: TObject);
+var
+  LItem: TChatBubble;
+  LUrl: string;
+begin
+  for LItem in FItems do
+    if LItem.Box = Sender then
+    begin
+      // Ссылка в тексте ответа: точку нажатия переводим из координат пузыря в координаты текста
+      LUrl := LItem.Txt.LinkAt(LItem.Txt.AbsoluteToLocal(LItem.Box.LocalToAbsolute(FTapPoint)));
+      if LUrl <> '' then
+        OpenUrl(LUrl);
+      Exit;
+    end;
 end;
 
 procedure TChatView.SetImage(ABubble: TChatBubble; const ABase64: string);

@@ -22,6 +22,7 @@
     </queries>
 
     <application
+        android:allowNativeHeapPointerTagging="false"
         android:debuggable="%debuggable%"
         android:hardwareAccelerated="%hardwareAccelerated%"
         android:icon="%icon%"

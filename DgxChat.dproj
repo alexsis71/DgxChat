@@ -134,6 +134,7 @@
         <DCCReference Include="src\shared\uChatAuth.pas"/>
         <DCCReference Include="src\model\uChatModels.pas"/>
         <DCCReference Include="src\shared\uChatVision.pas"/>
+        <DCCReference Include="src\shared\uMarkdown.pas"/>
         <DCCReference Include="src\interfaces\uChatInterfaces.pas"/>
         <DCCReference Include="src\shared\uChatSettingsStore.pas"/>
         <DCCReference Include="src\repository\uOpenAiChatClient.pas"/>
@@ -142,6 +143,7 @@
         <DCCReference Include="src\repository\uSqliteChatRepository.pas"/>
         <DCCReference Include="src\service\uChatService.pas"/>
         <DCCReference Include="src\presentation\uChatUi.pas"/>
+        <DCCReference Include="src\presentation\uMdText.pas"/>
         <DCCReference Include="src\presentation\uChatView.pas"/>
         <DCCReference Include="src\presentation\uListForm.pas">
             <Form>frmList</Form>
