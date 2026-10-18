@@ -22,6 +22,24 @@ type
     function IsCancelled: Boolean;
   end;
 
+  /// <summary>Результат выполнения кода в песочнице.</summary>
+  TSandboxResult = record
+    StdOut: string;
+    StdErr: string;
+    ExitCode: Integer;
+    TimedOut: Boolean;
+    DurationMs: Integer;
+    /// <summary>Выполнение отменено пользователем: результата нет.</summary>
+    Cancelled: Boolean;
+  end;
+
+  ICodeSandbox = interface
+    ['{3F1D8A52-9C47-4B0E-A6D1-7E2B5C90F418}']
+    /// <summary>Выполняет Python-код на сервере (вызывается из рабочего потока).</summary>
+    function Run(const ACode: string): TSandboxResult;
+    procedure Cancel;
+  end;
+
   IChatClient = interface
     ['{6E0B2C1A-7D44-4B8E-9A52-3C1F5D7A9E01}']
     /// <summary>Отправляет историю и стримит ответ кусками через ADelta (вызывается из рабочего потока).</summary>

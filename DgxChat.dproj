@@ -141,6 +141,7 @@
         <DCCReference Include="src\shared\uChatSettingsStore.pas"/>
         <DCCReference Include="src\repository\uOpenAiChatClient.pas"/>
         <DCCReference Include="src\repository\uSearxSearch.pas"/>
+        <DCCReference Include="src\repository\uSandboxClient.pas"/>
         <DCCReference Include="src\repository\uNullChatRepository.pas"/>
         <DCCReference Include="src\repository\uSqliteChatRepository.pas"/>
         <DCCReference Include="src\service\uChatService.pas"/>

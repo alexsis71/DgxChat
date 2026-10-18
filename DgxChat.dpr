@@ -18,6 +18,7 @@ uses
   uChatSettingsStore in 'src\shared\uChatSettingsStore.pas',
   uOpenAiChatClient in 'src\repository\uOpenAiChatClient.pas',
   uSearxSearch in 'src\repository\uSearxSearch.pas',
+  uSandboxClient in 'src\repository\uSandboxClient.pas',
   uNullChatRepository in 'src\repository\uNullChatRepository.pas',
   uSqliteChatRepository in 'src\repository\uSqliteChatRepository.pas',
   uChatService in 'src\service\uChatService.pas',

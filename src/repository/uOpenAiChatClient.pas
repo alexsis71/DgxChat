@@ -81,6 +81,15 @@ const
     '"description":"Поисковый запрос"}},"required":["query"]}}}]';
 
 const
+  SANDBOX_TOOL_JSON =
+    '{"type":"function","function":{"name":"run_python",' +
+    '"description":"Execute Python 3 code in an isolated sandbox (no network, ~15 s limit, 256 MB, ' +
+    'standard library plus numpy, pandas, sympy, scipy, matplotlib) and get its stdout/stderr. ' +
+    'Use for calculations, data processing, algorithms and checking code instead of computing in your head. ' +
+    'The script must print() what it wants to show; files do not persist between runs.",' +
+    '"parameters":{"type":"object","properties":{' +
+    '"code":{"type":"string","description":"Complete Python script"}},"required":["code"]}}}';
+
   IMAGE_TOOL_JSON =
     '{"type":"function","function":{"name":"generate_image",' +
     '"description":"Create an image or edit the photo attached to the current user message. ' +
@@ -308,6 +317,7 @@ begin
         LTools := TJSONArray.Create;
       LBody.AddPair('tools', LTools);
       LTools.AddElement(TJSONObject.ParseJSONValue(IMAGE_TOOL_JSON));
+      LTools.AddElement(TJSONObject.ParseJSONValue(SANDBOX_TOOL_JSON));
     end;
     LMessages := TJSONArray.Create;
     LBody.AddPair('messages', LMessages);

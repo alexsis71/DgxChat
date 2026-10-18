@@ -21,6 +21,7 @@ type
     Client: IChatClient;
     Search: IWebSearch;
     Images: IImageGenerator;
+    Sandbox: ICodeSandbox;
     ImageBase64: string;
     OnImage: TGeneratedImageProc;
     OnImageProgress: TImageProgressProc;
@@ -102,11 +103,13 @@ uses
   uSearxSearch,
   uChatVision,
   uImageGeneration,
-  uSdImageClient;
+  uSdImageClient,
+  uSandboxClient;
 
 const
   TITLE_MAX_LENGTH = 40;
-  MAX_TOOL_ROUNDS = 2;
+  MAX_TOOL_ROUNDS = 3;
+  MAX_CODE_RUNS = 3;
   MAX_SEARCHES = 2;
   // Старые фото в контексте не повторяем: каждый кадр — сотни КБ в каждом запросе
   MAX_HISTORY_IMAGES = 1;
@@ -117,6 +120,10 @@ resourcestring
   SSearchError = 'Ошибка поиска: ';
   SNoResults = 'Ничего не найдено.';
   SBadQuery = 'Не указан поисковый запрос.';
+  SRunning = 'Выполняю код…';
+  SCodeBad = 'Не указан код.';
+  SCodeLimit = 'Лимит запусков кода исчерпан. Ответь по уже полученным результатам.';
+  SCodeError = 'Ошибка песочницы: ';
   SSearchLimit = 'Лимит поисковых запросов исчерпан. Ответь по уже найденному.';
   SSearchGuide =
     'Сегодня %s. У тебя есть инструмент web_search для поиска в интернете. ' +
@@ -286,6 +293,7 @@ begin
   LRequest.Client.Cancel;
   LRequest.Search.Cancel;
   LRequest.Images.Cancel;
+  LRequest.Sandbox.Cancel;
   CompleteRequest(LRequest, cfStopped, '');
 end;
 
@@ -299,6 +307,7 @@ begin
   LRequest.Client.Cancel;
   LRequest.Search.Cancel;
   LRequest.Images.Cancel;
+  LRequest.Sandbox.Cancel;
   CompleteRequest(LRequest, cfStopped, '');
 end;
 
@@ -453,6 +462,7 @@ var
   LClient: IChatClient;
   LSearch: IWebSearch;
   LImages: IImageGenerator;
+  LSandbox: ICodeSandbox;
   LReference: string;
   LDirectPrompt: string;
   LDefaultSize: string;
@@ -486,6 +496,7 @@ begin
     LClient := TOpenAiChatClient.Create(LSettings);
     LSearch := TSearxSearch.Create(LSettings);
     LImages := TSdImageClient.Create(LSettings);
+    LSandbox := TSandboxClient.Create(LSettings);
     LDefaultSize := LSettings.ImageSize;
     LDirectPrompt := '';
     if IsImageCommand(AText) then LDirectPrompt := ImageCommandPrompt(AText);
@@ -543,6 +554,7 @@ begin
   LRequest.Client := LClient;
   LRequest.Search := LSearch;
   LRequest.Images := LImages;
+  LRequest.Sandbox := LSandbox;
   LRequest.OnImage := AOnImage;
   LRequest.OnImageProgress := AOnProgress;
   LRequest.Watch := TStopwatch.StartNew;
@@ -581,6 +593,9 @@ begin
       LImageOptions: TImageGenerationOptions;
       LGenerated: string;
       LImageCount: Integer;
+      LCode: string;
+      LCodeCount: Integer;
+      LCodeResult: TSandboxResult;
     begin
       LFinish := cfAborted;
       LError := '';
@@ -638,6 +653,7 @@ begin
 
       try
         LImageCount := 0;
+        LCodeCount := 0;
         if LDirectPrompt <> '' then
         begin
           LImageOptions := ParseImageCommand(AText, LReference);
@@ -708,6 +724,39 @@ begin
                       LToolText := SSearchError + E.Message;
                   end;
                   Inc(LSearchMs, LSearchWatch.ElapsedMilliseconds);
+                end;
+              end
+              else if SameText(LCall.Name, 'run_python') then
+              begin
+                LCode := ExtractSandboxCode(LCall.Arguments);
+                if LCode = '' then
+                  LToolText := SCodeBad
+                else if LCodeCount >= MAX_CODE_RUNS then
+                  LToolText := SCodeLimit
+                else
+                begin
+                  Inc(LCodeCount);
+                  TThread.Queue(nil,
+                    procedure
+                    begin
+                      if (not LLife.Alive) or LRequest.Finalized or LRequest.Detached then
+                        Exit;
+                      LRequest.OnStatus(SRunning);
+                    end);
+                  try
+                    LCodeResult := LSandbox.Run(LCode);
+                    if LCodeResult.Cancelled then
+                      LToolText := 'Выполнение отменено.'
+                    else
+                    begin
+                      LToolText := FormatSandboxResult(LCodeResult);
+                      // Код и вывод показываются в чате и сохраняются вместе с ответом
+                      LDelta(FormatSandboxBlock(LCode, LCodeResult));
+                    end;
+                  except
+                    on E: Exception do
+                      LToolText := SCodeError + E.Message;
+                  end;
                 end;
               end
               else if SameText(LCall.Name, 'generate_image') then
