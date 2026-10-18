@@ -324,6 +324,8 @@ begin
   FCameraAction := TTakePhotoFromCameraAction.Create(Self);
   FCameraAction.MaxWidth := MAX_PHOTO_SIDE;
   FCameraAction.MaxHeight := MAX_PHOTO_SIDE;
+  // Снимок остаётся и в галерее телефона, а не только во вложении
+  FCameraAction.NeedSaveToAlbum := True;
   FCameraAction.OnDidFinishTaking := PhotoTaken;
   FCameraAction.OnDidFailTaking := PhotoFailed;
   FCameraAction.OnDidCancelTaking := PhotoCancelled;
