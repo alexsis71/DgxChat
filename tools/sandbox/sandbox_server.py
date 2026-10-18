@@ -2,7 +2,9 @@
 """HTTP-песочница для DGX Chat: POST /run {"code": "..."} -> результат выполнения Python.
 
 Код выполняется в одноразовом Docker-контейнере: без сети, с лимитами памяти/CPU/процессов,
-read-only корнем и маленьким tmpfs. Режим --unsafe-local (без Docker) нужен только для
+read-only корнем и маленьким tmpfs. Флаг --allow-network (по умолчанию выключен) даёт контейнерам исходящий интернет через
+отдельную docker-сеть, LAN и localhost для которой закрывает setup_network.sh.
+Режим --unsafe-local (без Docker) нужен только для
 отладки: там НЕТ изоляции.
 
 Сервер слушает только то, что указано в --host (по умолчанию 127.0.0.1); публикуется через Caddy
@@ -84,8 +86,9 @@ class Runner:
     def _run_docker(self, code, timeout):
         a = self.args
         name = "dgxsbx-" + uuid.uuid4().hex[:12]
+        network = a.network_name if a.allow_network else "none"
         cmd = ["docker", "run", "--rm", "-i", "--name", name,
-               "--network", "none", "--memory", a.memory, "--memory-swap", a.memory,
+               "--network", network, "--memory", a.memory, "--memory-swap", a.memory,
                "--cpus", str(a.cpus), "--pids-limit", "64", "--read-only",
                "--tmpfs", "/work:rw,size=64m,mode=1777", "--workdir", "/work",
                "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
@@ -115,6 +118,7 @@ def make_handler(runner: Runner):
         def do_GET(self):
             if self.path == "/health":
                 self._send(200, {"ok": True, "isolated": not runner.args.unsafe_local,
+                                 "network": runner.args.allow_network,
                                  "timeout_s": runner.args.timeout})
             else:
                 self._send(404, {"error": "not found"})
@@ -153,11 +157,21 @@ def main():
     p.add_argument("--memory", default="512m")
     p.add_argument("--cpus", type=float, default=1.0)
     p.add_argument("--concurrency", type=int, default=2)
+    p.add_argument("--allow-network", action="store_true",
+                   help="дать контейнерам исходящий интернет через сеть --network-name "
+                        "(сначала выполните setup_network.sh: он закрывает LAN и localhost)")
+    p.add_argument("--network-name", default="dgx-sandbox-net")
     p.add_argument("--unsafe-local", action="store_true",
                    help="выполнять без Docker (только для отладки, НЕТ изоляции)")
     args = p.parse_args()
+    if args.allow_network and not args.unsafe_local:
+        found = subprocess.run(["docker", "network", "inspect", args.network_name],
+                               capture_output=True)
+        if found.returncode != 0:
+            sys.exit(f"сеть {args.network_name} не найдена: выполните sudo tools/sandbox/setup_network.sh")
     server = ThreadingHTTPServer((args.host, args.port), make_handler(Runner(args)))
-    print(f"sandbox on {args.host}:{args.port} isolated={not args.unsafe_local}", flush=True)
+    print(f"sandbox on {args.host}:{args.port} isolated={not args.unsafe_local} "
+          f"network={args.allow_network}", flush=True)
     server.serve_forever()
 
 

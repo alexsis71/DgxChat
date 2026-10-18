@@ -12,10 +12,10 @@
 
     приложение --POST {BaseUrl}/sandbox/run--> Caddy (Bearer) --> sandbox_server.py :8020 --> docker run ...
 
-Контейнер на каждый запуск: `--network none`, `--read-only`, tmpfs 64 МБ в `/work`, 512 МБ памяти
+Контейнер на каждый запуск (по умолчанию): `--network none`, `--read-only`, tmpfs 64 МБ в `/work`, 512 МБ памяти
 без swap, 1 CPU, `--pids-limit 64`, `--cap-drop ALL`, `no-new-privileges`, пользователь `nobody`.
 Таймаут 20 с (затем `docker kill`), вывод обрезается до 16 КБ, код до 64 КБ, не более 2 запусков
-одновременно (остальные получают 429). Python: stdlib, numpy, pandas, sympy, scipy, matplotlib.
+одновременно (остальные получают 429). Python: stdlib, numpy, pandas, sympy, scipy, matplotlib, requests, beautifulsoup4, lxml.
 
 ## Установка на DGX
 
@@ -35,6 +35,27 @@ curl 127.0.0.1:8020/health                                   # {"ok": true, "iso
 Параметры сервера: `--timeout`, `--memory`, `--cpus`, `--concurrency`, `--image`.
 Флаг `--unsafe-local` выполняет код без Docker и **без изоляции** — только для отладки.
 
+## Доступ в интернет (по умолчанию выключен)
+
+Для задач вроде «напиши парсер сайта и запусти» сервер можно запустить с `--allow-network`.
+Решение принимает владелец сервера, а не модель или приложение. Контейнеры тогда подключаются
+к отдельной docker-сети `dgx-sandbox-net`, из которой закрыты LAN, localhost, link-local/metadata
+и CGNAT (Tailscale), а также сам хост; число соединений на контейнер ограничено:
+
+```bash
+sudo tools/sandbox/setup_network.sh                      # сеть + правила iptables (DOCKER-USER, INPUT)
+python3 tools/sandbox/sandbox_server.py --allow-network
+python3 tests/check_sandbox_network.py                   # интернет есть, LAN/хост недоступны
+sudo tools/sandbox/setup_network.sh remove               # откат
+```
+
+Правила iptables не переживают перезагрузку — запускайте `setup_network.sh` при старте перед сервером.
+`/health` показывает `"network": true/false`. Образ нужно пересобрать (добавлены `requests`, `beautifulsoup4`, `lxml`).
+Остаточные риски при включённой сети: код может отправлять данные наружу (в том числе по инструкциям из
+недоверенного контента), нагружать чужие сайты с вашего IP и скачивать произвольное. Включайте сеть на время
+задач с парсингом, не обрабатывайте вместе с ней чувствительные данные. Не проверено на живом DGX:
+`setup_network.sh` и `check_sandbox_network.py` написаны, но здесь нет Docker и root.
+
 ## Контракт
 
 `POST /run {"code": "..."}` → `{"status", "exit_code", "stdout", "stderr", "timed_out", "truncated", "duration_ms"}`.
@@ -44,7 +65,7 @@ curl 127.0.0.1:8020/health                                   # {"ok": true, "iso
 ## Ограничения и безопасность
 
 * Защита держится на Docker-изоляции и на Bearer-ключе в Caddy; без ключа маршрут недоступен.
-* Сети в песочнице нет: `pip install` и обращения в интернет не работают.
+* Без `--allow-network` сети нет: `pip install` и обращения в интернет не работают (и с сетью `pip install` не рассчитывайте — ставьте пакеты в образ).
 * Файлы между запусками не сохраняются; картинки/файлы из песочницы в чат не возвращаются.
 * Ошибки сети/сервера возвращаются модели текстом, ответ не прерывается.
 * «Стоп» обрывает ожидание на клиенте; уже запущенный контейнер доработает до таймаута 20 с.

@@ -83,8 +83,9 @@ const
 const
   SANDBOX_TOOL_JSON =
     '{"type":"function","function":{"name":"run_python",' +
-    '"description":"Execute Python 3 code in an isolated sandbox (no network, ~15 s limit, 256 MB, ' +
-    'standard library plus numpy, pandas, sympy, scipy, matplotlib) and get its stdout/stderr. ' +
+    '"description":"Execute Python 3 code in an isolated sandbox (~20 s limit, 512 MB, standard library plus numpy, pandas, sympy, scipy, ' +
+    'matplotlib, requests, beautifulsoup4, lxml) and get its stdout/stderr. Outbound internet may be ' +
+    'available (public sites only, never local/LAN addresses); if connections fail, tell the user the network is disabled. ' +
     'Use for calculations, data processing, algorithms and checking code instead of computing in your head. ' +
     'The script must print() what it wants to show; files do not persist between runs.",' +
     '"parameters":{"type":"object","properties":{' +
