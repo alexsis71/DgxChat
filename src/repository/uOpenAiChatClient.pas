@@ -91,6 +91,17 @@ const
     '"parameters":{"type":"object","properties":{' +
     '"code":{"type":"string","description":"Complete Python script"}},"required":["code"]}}}';
 
+  PDF_TOOL_JSON =
+    '{"type":"function","function":{"name":"create_pdf",' +
+    '"description":"Create a PDF file for the user from markdown text (headings #/##/###, paragraphs, ' +
+    '- and 1. lists, | tables |, ``` code blocks, **bold**, *italic*). Use when the user asks for a PDF, ' +
+    'report, document or printable version. Write the complete document in content; do not summarize. ' +
+    'The file is delivered to the user in the chat. One PDF per user request.",' +
+    '"parameters":{"type":"object","properties":{' +
+    '"title":{"type":"string","description":"Document title, also used for the file name"},' +
+    '"content":{"type":"string","description":"Full document text in markdown"}},' +
+    '"required":["title","content"]}}}';
+
   IMAGE_TOOL_JSON =
     '{"type":"function","function":{"name":"generate_image",' +
     '"description":"Create an image or edit the photo attached to the current user message. ' +
@@ -319,6 +330,7 @@ begin
       LBody.AddPair('tools', LTools);
       LTools.AddElement(TJSONObject.ParseJSONValue(IMAGE_TOOL_JSON));
       LTools.AddElement(TJSONObject.ParseJSONValue(SANDBOX_TOOL_JSON));
+      LTools.AddElement(TJSONObject.ParseJSONValue(PDF_TOOL_JSON));
     end;
     LMessages := TJSONArray.Create;
     LBody.AddPair('messages', LMessages);

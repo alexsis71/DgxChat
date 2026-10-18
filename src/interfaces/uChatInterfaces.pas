@@ -43,6 +43,26 @@ type
     procedure Cancel;
   end;
 
+  /// <summary>Текст, извлечённый из PDF на сервере.</summary>
+  TPdfExtract = record
+    Pages: Integer;
+    /// <summary>Сколько символов текста нашлось в документе (0 у сканов без текстового слоя).</summary>
+    Chars: Integer;
+    Text: string;
+    Truncated: Boolean;
+  end;
+
+  IPdfService = interface
+    ['{8B2E4C71-5A39-4F6D-B1E0-2D7C9A4F6E53}']
+    /// <summary>Извлекает текст из PDF (рабочий поток).</summary>
+    function Extract(const APdf: TBytes): TPdfExtract;
+    /// <summary>Создаёт PDF из простого markdown; возвращает байты файла (рабочий поток).</summary>
+    function Render(const ATitle, AContent: string): TBytes;
+    procedure Cancel;
+  end;
+
+  TGeneratedFileProc = reference to procedure(const AName, ABase64: string);
+
   IChatClient = interface
     ['{6E0B2C1A-7D44-4B8E-9A52-3C1F5D7A9E01}']
     /// <summary>Отправляет историю и стримит ответ кусками через ADelta (вызывается из рабочего потока).</summary>

@@ -26,7 +26,8 @@ def sql_values(section):
 def migrate(connection):
     version = connection.execute('PRAGMA user_version').fetchone()[0]
     initial, rest = SCHEMA.split('if LVersion < 1 then', 1)
-    phase1, phase2 = rest.split('// v2:', 1)
+    phase1, rest = rest.split('// v2:', 1)
+    phase2, phase3 = rest.split('// v3:', 1)
     for sql in sql_values(initial):
         connection.execute(sql)
     if version < 1:
@@ -36,6 +37,10 @@ def migrate(connection):
     if version < 2:
         with connection:
             for sql in sql_values(phase2):
+                connection.execute(sql)
+    if version < 3:
+        with connection:
+            for sql in sql_values(phase3):
                 connection.execute(sql)
 
 
@@ -56,7 +61,7 @@ class MigrationTests(unittest.TestCase):
                     db.execute(f'PRAGMA user_version = {version}')
                     db.commit()
                 migrate(db)
-                self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0], 2)
+                self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0], 3)
                 if version >= 0:
                     self.assertEqual(db.execute('SELECT content, image_base64 FROM messages').fetchall(), [('old question', '')])
                 db.execute("INSERT INTO conversations(title,created_at,updated_at) VALUES('photo',1,1)")
@@ -64,18 +69,22 @@ class MigrationTests(unittest.TestCase):
                 # Use the INSERT actually executed by AddMessage.
                 method = SOURCE.split('procedure TSqliteChatRepository.AddMessage(', 1)[1]
                 insert = re.search(r"'INSERT INTO messages.*?'", method).group(0)[1:-1]
-                db.execute(insert, {'c': cid, 'r': 1, 't': 'describe', 'n': 1, 'i': image})
+                db.execute(insert, {'c': cid, 'r': 1, 't': 'describe', 'n': 1, 'i': image, 'dn': '', 'dt': '', 'fn': '', 'fb': ''})
                 png = base64.b64encode((ROOT / 'tests/fixtures/generated-transparent.png').read_bytes()).decode('ascii')
-                db.execute(insert, {'c': cid, 'r': 2, 't': 'generated JPEG', 'n': 2, 'i': image})
-                db.execute(insert, {'c': cid, 'r': 2, 't': 'generated PNG', 'n': 3, 'i': png})
+                db.execute(insert, {'c': cid, 'r': 2, 't': 'generated JPEG', 'n': 2, 'i': image, 'dn': '', 'dt': '', 'fn': '', 'fb': ''})
+                db.execute(insert, {'c': cid, 'r': 2, 't': 'generated PNG', 'n': 3, 'i': png, 'dn': '', 'dt': '', 'fn': '', 'fb': ''})
+                db.execute(insert, {'c': cid, 'r': 1, 't': 'q', 'n': 4, 'i': '', 'dn': 'a.pdf', 'dt': 'текст', 'fn': '', 'fb': ''})
+                db.execute(insert, {'c': cid, 'r': 2, 't': 'a', 'n': 5, 'i': '', 'dn': '', 'dt': '', 'fn': 'r.pdf', 'fb': 'JVBERg=='})
                 db.commit()
                 migrate(db)
                 self.assertEqual(db.execute('SELECT image_base64 FROM messages WHERE conversation_id=?', (cid,)).fetchone()[0], image)
-                self.assertEqual(db.execute('SELECT role, image_base64 FROM messages WHERE conversation_id=? AND role=2 ORDER BY id', (cid,)).fetchall(), [(2, image), (2, png)])
+                self.assertEqual(db.execute('SELECT role, image_base64 FROM messages WHERE conversation_id=? AND role=2 AND file_name="" ORDER BY id', (cid,)).fetchall(), [(2, image), (2, png)])
+                self.assertEqual(db.execute("SELECT doc_name, doc_text FROM messages WHERE conversation_id=? AND doc_name<>''", (cid,)).fetchall(), [('a.pdf', 'текст')])
+                self.assertEqual(db.execute("SELECT file_name, file_base64 FROM messages WHERE conversation_id=? AND file_name<>''", (cid,)).fetchall(), [('r.pdf', 'JVBERg==')])
                 db.execute('DELETE FROM conversations WHERE id=?', (cid,))
                 self.assertEqual(db.execute('SELECT COUNT(*) FROM messages WHERE conversation_id=?', (cid,)).fetchone()[0], 0)
                 with self.assertRaises(sqlite3.IntegrityError):
-                    db.execute(insert, {'c': cid, 'r': 1, 't': 'orphan photo', 'n': 1, 'i': image})
+                    db.execute(insert, {'c': cid, 'r': 1, 't': 'orphan photo', 'n': 1, 'i': image, 'dn': '', 'dt': '', 'fn': '', 'fb': ''})
 
 
 if __name__ == '__main__':

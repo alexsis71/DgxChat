@@ -46,6 +46,17 @@ def main():
         assert call("/run", {"code": ""})[0] == 400
         assert call("/run", {"nope": 1})[0] == 400
         assert call("/nope", {})[0] == 404
+        import base64
+        status, r = call("/pdf/create", {"title": "Тест", "content": "# Привет\n\n- пункт **один**\n- пункт два"})
+        assert status == 200 and r["pages"] == 1, r
+        pdf = base64.b64decode(r["pdf_base64"])
+        assert pdf.startswith(b"%PDF-")
+        status, r = call("/pdf/extract", {"pdf_base64": base64.b64encode(pdf).decode()})
+        assert status == 200 and "Привет" in r["text"] and "пункт два" in r["text"] and r["pages"] == 1 and r["chars"] > 10, r
+        assert call("/pdf/extract", {"pdf_base64": base64.b64encode(b"%PDF-broken").decode()})[0] == 422
+        assert call("/pdf/extract", {"pdf_base64": base64.b64encode(b"not pdf").decode()})[0] == 400
+        assert call("/pdf/extract", {"pdf_base64": "!!!"})[0] == 400
+        assert call("/pdf/create", {"title": "x", "content": ""})[0] == 400
         print("ok")
     finally:
         proc.kill()

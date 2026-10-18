@@ -30,6 +30,10 @@ type
     Txt: TMdText;
     Photo: TImage;
     ImageBase64: string;
+    /// <summary>Кнопка файла, созданного ассистентом (PDF).</summary>
+    FileButton: TRectangle;
+    FileName: string;
+    FileBase64: string;
     Progress: TProgressBar;
     /// <summary>Крутилка «модель думает»: слева от заголовка, пока ответа нет.</summary>
     Spinner: TArc;
@@ -53,11 +57,13 @@ type
     FItems: TObjectList<TChatBubble>;
     FOnCopy: TProc<string>;
     FOnOpenImage: TProc<string>;
+    FOnOpenFile: TProc<string, string>;
     FLastCopyTick: UInt64;
     FLife: ILifetime;
     FScrollPending: Boolean;
     FTapPoint: TPointF;
     procedure ImageClick(Sender: TObject);
+    procedure FileClick(Sender: TObject);
     procedure CopyBubble(Sender: TObject);
     procedure BubbleDblClick(Sender: TObject);
     procedure BubbleGesture(Sender: TObject; const EventInfo: TGestureEventInfo; var Handled: Boolean);
@@ -77,6 +83,8 @@ type
     procedure SetImageProgress(ABubble: TChatBubble; AStep, ATotal: Integer);
     procedure ClearImage(ABubble: TChatBubble);
     procedure SetImage(ABubble: TChatBubble; const ABase64: string);
+    /// <summary>Добавляет в пузырь кнопку файла (PDF); нажатие вызывает OnOpenFile(имя, base64).</summary>
+    procedure SetFile(ABubble: TChatBubble; const AName, ABase64: string);
     procedure SetFooter(ABubble: TChatBubble; const AText: string);
     procedure SetSources(ABubble: TChatBubble; const ASources: TArray<TSearchResult>);
     /// <summary>Убирает последний пузырь, если это ответ ассистента (для «Повторить»).</summary>
@@ -86,6 +94,8 @@ type
     procedure ScrollToEnd;
     /// <summary>Нажатие на миниатюру: открыть исходное изображение.</summary>
     property OnOpenImage: TProc<string> read FOnOpenImage write FOnOpenImage;
+    /// <summary>Нажатие на кнопку файла: имя и содержимое в base64.</summary>
+    property OnOpenFile: TProc<string, string> read FOnOpenFile write FOnOpenFile;
     /// <summary>Долгое нажатие или двойной тап (двойной клик на ПК) по пузырю: передаёт его текст для копирования.</summary>
     property OnCopy: TProc<string> read FOnCopy write FOnCopy;
   end;
@@ -111,6 +121,7 @@ const
   SPINNER_GAP = 10;
   LINK_HEIGHT = 26;
   FOOT_HEIGHT = 18;
+  FILE_BUTTON_HEIGHT = 40;
   EXTRA_GAP = 8;
   URL_SEPARATOR = ' — ';
 
@@ -195,6 +206,12 @@ begin
   begin
     LBubbleW := Min(LBubbleMax, Max(LBubbleW, 240));
     LBubbleH := LBubbleH + ABubble.Photo.Height + EXTRA_GAP;
+  end;
+
+  if ABubble.FileButton <> nil then
+  begin
+    LBubbleW := Min(LBubbleMax, Max(LBubbleW, 240));
+    LBubbleH := LBubbleH + FILE_BUTTON_HEIGHT + EXTRA_GAP;
   end;
 
   if (ABubble.Progress <> nil) and ABubble.Progress.Visible then
@@ -355,6 +372,35 @@ procedure TChatView.ImageClick(Sender: TObject);
 begin
   if Assigned(FOnOpenImage) then
     FOnOpenImage(TChatBubble((Sender as TImage).TagObject).ImageBase64);
+end;
+
+procedure TChatView.FileClick(Sender: TObject);
+var
+  LBubble: TChatBubble;
+begin
+  LBubble := TChatBubble((Sender as TRectangle).TagObject);
+  if Assigned(FOnOpenFile) and (LBubble.FileBase64 <> '') then
+    FOnOpenFile(LBubble.FileName, LBubble.FileBase64);
+end;
+
+procedure TChatView.SetFile(ABubble: TChatBubble; const AName, ABase64: string);
+begin
+  if ABase64 = '' then
+    Exit;
+  ABubble.FileName := AName;
+  ABubble.FileBase64 := ABase64;
+  if ABubble.FileButton = nil then
+  begin
+    ABubble.FileButton := CreateButton(ABubble.Box, '', clrPanel2, clrAccent2, FileClick);
+    ABubble.FileButton.Align := TAlignLayout.Top;
+    ABubble.FileButton.Height := FILE_BUTTON_HEIGHT;
+    ABubble.FileButton.Margins.Rect := TRectF.Create(BUBBLE_PADDING, EXTRA_GAP, BUBBLE_PADDING, 0);
+    ABubble.FileButton.HitTest := True;
+    ABubble.FileButton.TagObject := ABubble;
+  end;
+  ButtonText(ABubble.FileButton).Text := '[PDF] ' + AName + '  —  открыть';
+  LayoutBubble(ABubble);
+  ScrollToEnd;
 end;
 
 procedure TChatView.SetImageProgress(ABubble: TChatBubble; AStep, ATotal: Integer);

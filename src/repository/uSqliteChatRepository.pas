@@ -131,6 +131,23 @@ begin
     end;
   end;
 
+  // v3: вложенный PDF пользователя (имя и текст) и PDF, созданный ассистентом (имя и base64).
+  if LVersion < 3 then
+  begin
+    FConnection.StartTransaction;
+    try
+      FConnection.ExecSQL('ALTER TABLE messages ADD COLUMN doc_name TEXT NOT NULL DEFAULT ' + QuotedStr(''));
+      FConnection.ExecSQL('ALTER TABLE messages ADD COLUMN doc_text TEXT NOT NULL DEFAULT ' + QuotedStr(''));
+      FConnection.ExecSQL('ALTER TABLE messages ADD COLUMN file_name TEXT NOT NULL DEFAULT ' + QuotedStr(''));
+      FConnection.ExecSQL('ALTER TABLE messages ADD COLUMN file_base64 TEXT NOT NULL DEFAULT ' + QuotedStr(''));
+      FConnection.ExecSQL('PRAGMA user_version = 3');
+      FConnection.Commit;
+    except
+      FConnection.Rollback;
+      raise;
+    end;
+  end;
+
   FConnection.ExecSQL(
     'CREATE INDEX IF NOT EXISTS ix_messages_conversation ON messages (conversation_id)');
 end;
@@ -188,7 +205,7 @@ begin
   LQuery := TFDQuery.Create(nil);
   try
     LQuery.Connection := FConnection;
-    LQuery.SQL.Text := 'SELECT role, content, image_base64 FROM messages WHERE conversation_id = :id ORDER BY id';
+    LQuery.SQL.Text := 'SELECT role, content, image_base64, doc_name, doc_text, file_name, file_base64 FROM messages WHERE conversation_id = :id ORDER BY id';
     LQuery.ParamByName('id').AsLargeInt := AConversationId;
     LQuery.Open;
     while not LQuery.Eof do
@@ -197,6 +214,10 @@ begin
         TChatRole(LQuery.FieldByName('role').AsInteger),
         LQuery.FieldByName('content').AsString);
       LMessage.ImageBase64 := LQuery.FieldByName('image_base64').AsString;
+      LMessage.DocName := LQuery.FieldByName('doc_name').AsString;
+      LMessage.DocText := LQuery.FieldByName('doc_text').AsString;
+      LMessage.FileName := LQuery.FieldByName('file_name').AsString;
+      LMessage.FileBase64 := LQuery.FieldByName('file_base64').AsString;
       LList.Add(LMessage);
       LQuery.Next;
     end;
@@ -215,8 +236,9 @@ begin
   FConnection.StartTransaction;
   try
     FConnection.ExecSQL(
-      'INSERT INTO messages (conversation_id, role, content, created_at, image_base64) VALUES (:c, :r, :t, :n, :i)',
-      [AConversationId, Ord(AMessage.Role), AMessage.Content, LNow, AMessage.ImageBase64]);
+      'INSERT INTO messages (conversation_id, role, content, created_at, image_base64, doc_name, doc_text, file_name, file_base64) VALUES (:c, :r, :t, :n, :i, :dn, :dt, :fn, :fb)',
+      [AConversationId, Ord(AMessage.Role), AMessage.Content, LNow, AMessage.ImageBase64,
+       AMessage.DocName, AMessage.DocText, AMessage.FileName, AMessage.FileBase64]);
     FConnection.ExecSQL('UPDATE conversations SET updated_at = :u WHERE id = :id',
       [LNow, AConversationId]);
     FConnection.Commit;

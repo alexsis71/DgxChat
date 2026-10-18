@@ -14,6 +14,9 @@ uses
 
 type
   TModelsProc = reference to procedure(const AModels: TArray<string>; const AError: string);
+  /// <summary>Итог чтения PDF: AError пусто — документ прикреплён к следующему вопросу.</summary>
+  TPdfReadProc = reference to procedure(const AName: string; APages: Integer; ATruncated: Boolean;
+    const AError: string);
 
   /// <summary>Один запрос к модели. Живёт в главном потоке; рабочий поток только шлёт в него события через Queue.</summary>
   TChatRequest = class
@@ -22,6 +25,10 @@ type
     Search: IWebSearch;
     Images: IImageGenerator;
     Sandbox: ICodeSandbox;
+    Pdf: IPdfService;
+    OnFile: TGeneratedFileProc;
+    FileName: string;
+    FileBase64: string;
     ImageBase64: string;
     OnImage: TGeneratedImageProc;
     OnImageProgress: TImageProgressProc;
@@ -54,9 +61,12 @@ type
     FConversationId: Int64;
     FLife: ILifetime;
     FLastRun: TChatRunInfo;
+    FPendingDocName: string;
+    FPendingDocText: string;
     procedure StartRequest(const AText, AImage, AThinkingOverride: string; AAddUser: Boolean;
       const AOnDelta, AOnReasoning, AOnStatus: TChatDeltaProc; const AOnDone: TChatDoneProc;
-      const AOnImage: TGeneratedImageProc; const AOnProgress: TImageProgressProc);
+      const AOnImage: TGeneratedImageProc; const AOnProgress: TImageProgressProc;
+      const AOnFile: TGeneratedFileProc);
     function BuildTitle(const AText: string): string;
     function GetBusy: Boolean;
     /// <summary>Идемпотентно завершает запрос: сохраняет ответ, освобождает «занято», уведомляет интерфейс.</summary>
@@ -68,14 +78,18 @@ type
     /// <summary>AImage — JPEG в base64 или пустая строка, если фото нет.</summary>
     procedure Send(const AText, AImage: string; const AOnDelta, AOnReasoning, AOnStatus: TChatDeltaProc;
       const AOnDone: TChatDoneProc; const AOnImage: TGeneratedImageProc = nil;
-      const AOnProgress: TImageProgressProc = nil);
+      const AOnProgress: TImageProgressProc = nil; const AOnFile: TGeneratedFileProc = nil);
+    /// <summary>Читает PDF на сервере в фоне; при успехе документ прикрепляется к следующему вопросу.</summary>
+    procedure ReadPdf(const AName: string; const ABytes: TBytes; const ADone: TPdfReadProc);
+    procedure ClearDocument;
+    function DocumentName: string;
     /// <summary>Можно ли повторить: последний вопрос уже в истории, а ответа на него нет (ошибка, обрыв, «Стоп» без текста).</summary>
     function CanRetry: Boolean;
     /// <summary>Повторяет последний вопрос, не добавляя его в историю второй раз.</summary>
     /// <summary>AThinkingOverride — уровень размышлений только для этого повтора (пусто — из настроек).</summary>
     procedure Retry(const AOnDelta, AOnReasoning, AOnStatus: TChatDeltaProc; const AOnDone: TChatDoneProc;
       const AThinkingOverride: string = ''; const AOnImage: TGeneratedImageProc = nil;
-      const AOnProgress: TImageProgressProc = nil);
+      const AOnProgress: TImageProgressProc = nil; const AOnFile: TGeneratedFileProc = nil);
     /// <summary>«Стоп»: ответ завершается сразу, а недокачанный HTTP-запрос доживает в фоне.</summary>
     procedure Cancel;
     procedure NewConversation;
@@ -99,12 +113,14 @@ implementation
 
 uses
   System.JSON,
+  System.NetEncoding,
   uOpenAiChatClient,
   uSearxSearch,
   uChatVision,
   uImageGeneration,
   uSdImageClient,
-  uSandboxClient;
+  uSandboxClient,
+  uPdfClient;
 
 const
   TITLE_MAX_LENGTH = 40;
@@ -114,6 +130,8 @@ const
   MAX_SEARCHES = 2;
   // Старые фото в контексте не повторяем: каждый кадр — сотни КБ в каждом запросе
   MAX_HISTORY_IMAGES = 1;
+  // Текст старых документов тоже не повторяем: он уходит в каждый запрос целиком
+  MAX_HISTORY_DOCS = 1;
   SEARCH_TOOL_NAME = 'web_search';
 
 resourcestring
@@ -125,6 +143,9 @@ resourcestring
   SCodeBad = 'Не указан код.';
   SCodeLimit = 'Лимит запусков кода исчерпан. Ответь по уже полученным результатам.';
   SCodeError = 'Ошибка песочницы: ';
+  SPdfBad = 'Не указан текст документа.';
+  SPdfError = 'Ошибка создания PDF: ';
+  SPdfCreating = 'Создаю PDF…';
   SSearchLimit = 'Лимит поисковых запросов исчерпан. Ответь по уже найденному.';
   SSearchGuide =
     'Сегодня %s. У тебя есть инструмент web_search для поиска в интернете. ' +
@@ -258,13 +279,16 @@ begin
   FLastRun := LRun;
 
   LError := AError;
-  if ((ARequest.Reply <> '') or (ARequest.ImageBase64 <> '')) and not ARequest.SkipSave then
+  if ((ARequest.Reply <> '') or (ARequest.ImageBase64 <> '') or (ARequest.FileBase64 <> '')) and not ARequest.SkipSave then
   begin
     // Источники хранятся вместе с ответом и в контексте модели, и в базе: так следующий вопрос
     // («что во втором источнике?») и переоткрытый диалог видят один и тот же контекст.
     LMessage := TChatMessage.Create(crAssistant, ARequest.Reply);
     LMessage.ImageBase64 := ARequest.ImageBase64;
-    if LMessage.Content = '' then LMessage.Content := 'Изображение создано.';
+    LMessage.FileName := ARequest.FileName;
+    LMessage.FileBase64 := ARequest.FileBase64;
+    if (LMessage.Content = '') and (ARequest.FileBase64 <> '') then LMessage.Content := 'PDF создан.'
+    else if LMessage.Content = '' then LMessage.Content := 'Изображение создано.';
     if (AFinish = cfComplete) and (Length(ARequest.Sources) > 0) then
       LMessage.Content := LMessage.Content + FormatSources(ARequest.Sources);
     try
@@ -295,6 +319,7 @@ begin
   LRequest.Search.Cancel;
   LRequest.Images.Cancel;
   LRequest.Sandbox.Cancel;
+  LRequest.Pdf.Cancel;
   CompleteRequest(LRequest, cfStopped, '');
 end;
 
@@ -309,6 +334,7 @@ begin
   LRequest.Search.Cancel;
   LRequest.Images.Cancel;
   LRequest.Sandbox.Cancel;
+  LRequest.Pdf.Cancel;
   CompleteRequest(LRequest, cfStopped, '');
 end;
 
@@ -440,30 +466,98 @@ begin
 end;
 
 procedure TChatService.Send(const AText, AImage: string; const AOnDelta, AOnReasoning, AOnStatus: TChatDeltaProc;
-  const AOnDone: TChatDoneProc; const AOnImage: TGeneratedImageProc; const AOnProgress: TImageProgressProc);
+  const AOnDone: TChatDoneProc; const AOnImage: TGeneratedImageProc; const AOnProgress: TImageProgressProc;
+  const AOnFile: TGeneratedFileProc);
 begin
-  StartRequest(AText, AImage, '', True, AOnDelta, AOnReasoning, AOnStatus, AOnDone, AOnImage, AOnProgress);
+  StartRequest(AText, AImage, '', True, AOnDelta, AOnReasoning, AOnStatus, AOnDone, AOnImage, AOnProgress, AOnFile);
+end;
+
+procedure TChatService.ReadPdf(const AName: string; const ABytes: TBytes; const ADone: TPdfReadProc);
+var
+  LPdf: IPdfService;
+  LLife: ILifetime;
+  LBytes: TBytes;
+  LName: string;
+begin
+  LBytes := ABytes;
+  LName := AName;
+  try
+    LPdf := TPdfClient.Create(FSettingsStore.Load);
+  except
+    on E: Exception do
+    begin
+      ADone(AName, 0, False, E.Message);
+      Exit;
+    end;
+  end;
+
+  LLife := FLife;
+  TTask.Run(
+    procedure
+    var
+      LExtract: TPdfExtract;
+      LError: string;
+    begin
+      LExtract := Default(TPdfExtract);
+      LError := '';
+      try
+        LExtract := LPdf.Extract(LBytes);
+        if LExtract.Chars < 20 then
+          LError := 'В PDF нет текстового слоя (возможно, это скан). Распознавание изображений не поддерживается.';
+      except
+        on E: Exception do
+          LError := E.Message;
+      end;
+      TThread.Queue(nil,
+        procedure
+        begin
+          if not LLife.Alive then
+            Exit;
+          if LError = '' then
+          begin
+            FPendingDocName := LName;
+            FPendingDocText := LExtract.Text;
+            if LExtract.Truncated then
+              FPendingDocText := FPendingDocText + sLineBreak + '[Документ обрезан: показано не всё.]';
+          end;
+          ADone(LName, LExtract.Pages, LExtract.Truncated, LError);
+        end);
+    end);
+end;
+
+procedure TChatService.ClearDocument;
+begin
+  FPendingDocName := '';
+  FPendingDocText := '';
+end;
+
+function TChatService.DocumentName: string;
+begin
+  Result := FPendingDocName;
 end;
 
 procedure TChatService.Retry(const AOnDelta, AOnReasoning, AOnStatus: TChatDeltaProc;
-  const AOnDone: TChatDoneProc; const AThinkingOverride: string; const AOnImage: TGeneratedImageProc; const AOnProgress: TImageProgressProc);
+  const AOnDone: TChatDoneProc; const AThinkingOverride: string; const AOnImage: TGeneratedImageProc; const AOnProgress: TImageProgressProc;
+  const AOnFile: TGeneratedFileProc);
 begin
   if not CanRetry then
   begin
     AOnDone(cfAborted, 'Нечего повторять.');
     Exit;
   end;
-  StartRequest(FHistory.Last.Content, '', AThinkingOverride, False, AOnDelta, AOnReasoning, AOnStatus, AOnDone, AOnImage, AOnProgress);
+  StartRequest(FHistory.Last.Content, '', AThinkingOverride, False, AOnDelta, AOnReasoning, AOnStatus, AOnDone, AOnImage, AOnProgress, AOnFile);
 end;
 
 procedure TChatService.StartRequest(const AText, AImage, AThinkingOverride: string; AAddUser: Boolean;
   const AOnDelta, AOnReasoning, AOnStatus: TChatDeltaProc; const AOnDone: TChatDoneProc;
-      const AOnImage: TGeneratedImageProc; const AOnProgress: TImageProgressProc);
+      const AOnImage: TGeneratedImageProc; const AOnProgress: TImageProgressProc;
+      const AOnFile: TGeneratedFileProc);
 var
   LClient: IChatClient;
   LSearch: IWebSearch;
   LImages: IImageGenerator;
   LSandbox: ICodeSandbox;
+  LPdf: IPdfService;
   LReference: string;
   LDirectPrompt: string;
   LDefaultSize: string;
@@ -476,6 +570,7 @@ var
   LUserMessage: TChatMessage;
   LIndex: Integer;
   LImageCount: Integer;
+  LDocCount: Integer;
   LSettings: TChatSettings;
 begin
   if FActive <> nil then
@@ -488,6 +583,11 @@ begin
   LCreated := False;
   LUserMessage := TChatMessage.Create(crUser, AText);
   LUserMessage.ImageBase64 := AImage;
+  if AAddUser then
+  begin
+    LUserMessage.DocName := FPendingDocName;
+    LUserMessage.DocText := FPendingDocText;
+  end;
   try
     ValidateChatImage(AImage);
     LSettings := FSettingsStore.Load;
@@ -498,6 +598,7 @@ begin
     LSearch := TSearxSearch.Create(LSettings);
     LImages := TSdImageClient.Create(LSettings);
     LSandbox := TSandboxClient.Create(LSettings);
+    LPdf := TPdfClient.Create(LSettings);
     LDefaultSize := LSettings.ImageSize;
     LDirectPrompt := '';
     if IsImageCommand(AText) then LDirectPrompt := ImageCommandPrompt(AText);
@@ -526,7 +627,11 @@ begin
   end;
   FConversationId := LConversationId;
   if AAddUser then
+  begin
     FHistory.Add(LUserMessage);
+    // Документ ушёл вместе с вопросом и сохранён в истории
+    ClearDocument;
+  end;
 
   LReference := FHistory.Last.ImageBase64;
   LMessages := FHistory.ToArray;
@@ -544,6 +649,19 @@ begin
           LMessages[LIndex].Content;
       end;
     end;
+  // Текст документов, как и фото, оставляем только у самого нового
+  LDocCount := 0;
+  for LIndex := High(LMessages) downto 0 do
+    if (LMessages[LIndex].Role = crUser) and (LMessages[LIndex].DocText <> '') then
+    begin
+      Inc(LDocCount);
+      if LDocCount > MAX_HISTORY_DOCS then
+      begin
+        LMessages[LIndex].Content := '[Ранее прикреплённый документ «' + LMessages[LIndex].DocName +
+          '» не включён в запрос: передаётся только последний.] ' + LMessages[LIndex].Content;
+        LMessages[LIndex].DocText := '';
+      end;
+    end;
   LSystemPrompt := Trim(FSettingsStore.Load.SystemPrompt);
   // Без явной подсказки модель по 3 раза перефразирует один и тот же запрос, а без даты ищет вслепую.
   if FSettingsStore.Load.SearchEnabled then
@@ -556,6 +674,8 @@ begin
   LRequest.Search := LSearch;
   LRequest.Images := LImages;
   LRequest.Sandbox := LSandbox;
+  LRequest.Pdf := LPdf;
+  LRequest.OnFile := AOnFile;
   LRequest.OnImage := AOnImage;
   LRequest.OnImageProgress := AOnProgress;
   LRequest.Watch := TStopwatch.StartNew;
@@ -597,6 +717,12 @@ begin
       LCode: string;
       LCodeCount: Integer;
       LCodeResult: TSandboxResult;
+      LPdfTitle: string;
+      LPdfContent: string;
+      LPdfBytes: TBytes;
+      LPdfName: string;
+      LPdfBase64: string;
+      LPdfCount: Integer;
     begin
       LFinish := cfAborted;
       LError := '';
@@ -655,6 +781,7 @@ begin
       try
         LImageCount := 0;
         LCodeCount := 0;
+        LPdfCount := 0;
         if LDirectPrompt <> '' then
         begin
           LImageOptions := ParseImageCommand(AText, LReference);
@@ -757,6 +884,50 @@ begin
                   except
                     on E: Exception do
                       LToolText := SCodeError + E.Message;
+                  end;
+                end;
+              end
+              else if SameText(LCall.Name, 'create_pdf') then
+              begin
+                ParsePdfToolArgs(LCall.Arguments, LPdfTitle, LPdfContent);
+                if LPdfContent = '' then
+                  LToolText := SPdfBad
+                else if LPdfCount >= 1 then
+                  LToolText := 'PDF уже создан в этом запросе. Не вызывай инструмент повторно.'
+                else
+                begin
+                  Inc(LPdfCount);
+                  TThread.Queue(nil,
+                    procedure
+                    begin
+                      if (not LLife.Alive) or LRequest.Finalized or LRequest.Detached then
+                        Exit;
+                      LRequest.OnStatus(SPdfCreating);
+                    end);
+                  try
+                    LPdfBytes := LPdf.Render(LPdfTitle, LPdfContent);
+                    if Length(LPdfBytes) = 0 then
+                      LToolText := 'Создание PDF остановлено.'
+                    else
+                    begin
+                      LPdfName := SafePdfFileName(LPdfTitle);
+                      LPdfBase64 := TNetEncoding.Base64String.EncodeBytesToString(LPdfBytes);
+                      TThread.Queue(nil,
+                        procedure
+                        begin
+                          if (not LLife.Alive) or LRequest.Finalized or LRequest.Detached then
+                            Exit;
+                          LRequest.FileName := LPdfName;
+                          LRequest.FileBase64 := LPdfBase64;
+                          if Assigned(LRequest.OnFile) then
+                            LRequest.OnFile(LPdfName, LPdfBase64);
+                        end);
+                      LToolText := 'PDF «' + LPdfName + '» создан и показан пользователю в чате как файл. ' +
+                        'Кратко подтверди результат; не придумывай ссылки.';
+                    end;
+                  except
+                    on E: Exception do
+                      LToolText := SPdfError + E.Message;
                   end;
                 end;
               end

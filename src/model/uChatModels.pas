@@ -14,6 +14,12 @@ type
     ToolCallId: string;
     /// <summary>Вложение в base64: JPEG у пользователя, JPEG/PNG у ассистента. Сохраняется вместе с сообщением.</summary>
     ImageBase64: string;
+    /// <summary>Вложенный PDF пользователя: имя и извлечённый текст (уходит модели вместе с вопросом, в пузыре не показывается).</summary>
+    DocName: string;
+    DocText: string;
+    /// <summary>Файл, созданный ассистентом (PDF): имя и содержимое в base64.</summary>
+    FileName: string;
+    FileBase64: string;
     class function Create(ARole: TChatRole; const AContent: string): TChatMessage; static;
   end;
 
@@ -114,6 +120,10 @@ begin
   Result.ToolCallsJson := '';
   Result.ToolCallId := '';
   Result.ImageBase64 := '';
+  Result.DocName := '';
+  Result.DocText := '';
+  Result.FileName := '';
+  Result.FileBase64 := '';
 end;
 
 end.

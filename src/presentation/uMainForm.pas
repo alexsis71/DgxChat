@@ -57,6 +57,7 @@ type
     FBtnSend: TRectangle;
     FBtnPhoto: TRectangle;
     FPendingImage: string;
+    FFileFinal: Boolean;
     FLife: ILifetime;
     FPhotoBusy: Boolean;
     FCameraAction: TTakePhotoFromCameraAction;
@@ -114,6 +115,8 @@ type
     procedure TakeFromCamera;
     procedure TakeFromLibrary;
     procedure TakeFromFile;
+    procedure AttachPdf;
+    procedure OpenFile(const AName, ABase64: string);
     procedure PhotoTaken(Image: TBitmap);
     procedure PhotoFailed(AFailureCause: TTakingFailureCause);
     procedure PhotoCancelled;
@@ -140,6 +143,9 @@ uses
   uImagePreview,
   uSqliteChatRepository,
   uNullChatRepository,
+  uFileExport,
+  uFilePicker,
+  uPdfClient,
   uSettingsForm,
   uListForm;
 
@@ -162,7 +168,15 @@ resourcestring
   SStop = 'Стоп';
   SRetry = 'Повторить';
   SPhoto = 'Фото';
-  SPhotoTitle = 'Фото к вопросу';
+  SPhotoTitle = 'Вложение к вопросу';
+  SPdfAttach = 'Прикрепить PDF';
+  SPdfAttachSub = 'Модель получит текст документа';
+  SPdfRemove = 'Убрать PDF';
+  SPdfReading = 'Читаю PDF…';
+  SPdfAttached = 'PDF прикреплён: %s (%d стр.)';
+  SPdfTruncated = 'PDF прикреплён: %s (%d стр., текст обрезан)';
+  SPdfQuestion = 'Кратко перескажи этот документ.';
+  SPdfPrefix = '[PDF: %s]';
   SPhotoCamera = 'Сделать фото';
   SPhotoCameraSub = 'Откроется камера';
   SPhotoLibrary = 'Выбрать из галереи';
@@ -234,6 +248,11 @@ begin
     procedure(ABase64: string)
     begin
       OpenImage(ABase64);
+    end;
+  FView.OnOpenFile :=
+    procedure(AName: string; ABase64: string)
+    begin
+      OpenFile(AName, ABase64);
     end;
   FView.OnCopy :=
     procedure(AText: string)
@@ -573,7 +592,7 @@ begin
   if FBusyUi then
     ButtonText(FBtnSend).Text := SStop
   // «Повторить» вместо «Отправить», когда последний вопрос остался без ответа и поле пустое
-  else if (Trim(FInput.Text) = '') and (FPendingImage = '') and (FService <> nil) and FService.CanRetry then
+  else if (Trim(FInput.Text) = '') and (FPendingImage = '') and (FService <> nil) and (FService.DocumentName = '') and FService.CanRetry then
     ButtonText(FBtnSend).Text := SRetry
   else
     ButtonText(FBtnSend).Text := SSend;
@@ -586,6 +605,7 @@ end;
 
 procedure TfrmMain.ResetChatView;
 begin
+  FService.ClearDocument;
   ClearPhoto;
   // Запрос отсоединён (Detach), его завершение интерфейсу уже не придёт: всё, что оно возвращало, сбрасываем здесь
   FRenderTimer.Enabled := False;
@@ -666,10 +686,15 @@ begin
   end
   else
   begin
-    LBubble := FView.Add(AMessage.Role, AMessage.Content);
+    if AMessage.DocName <> '' then
+      LBubble := FView.Add(AMessage.Role, Format(SPdfPrefix, [AMessage.DocName]) + sLineBreak + AMessage.Content)
+    else
+      LBubble := FView.Add(AMessage.Role, AMessage.Content);
     if AMessage.ImageBase64 <> '' then
       FView.SetImage(LBubble, AMessage.ImageBase64);
   end;
+  if (AMessage.Role = crAssistant) and (AMessage.FileBase64 <> '') then
+    FView.SetFile(LBubble, AMessage.FileName, AMessage.FileBase64);
 end;
 
 procedure TfrmMain.SendClick(Sender: TObject);
@@ -684,7 +709,7 @@ begin
   end;
 
   LText := Trim(FInput.Text);
-  if (LText = '') and (FPendingImage = '') then
+  if (LText = '') and (FPendingImage = '') and (FService.DocumentName = '') then
   begin
     // пустое поле + «Повторить»
     if FService.CanRetry then
@@ -692,7 +717,12 @@ begin
     Exit;
   end;
   if LText = '' then
-    LText := SPhotoQuestion;
+  begin
+    if (FPendingImage = '') and (FService.DocumentName <> '') then
+      LText := SPdfQuestion
+    else
+      LText := SPhotoQuestion;
+  end;
   LImage := FPendingImage;
   FInput.Text := '';
   StartRequest(LText, False, LImage);
@@ -709,7 +739,10 @@ begin
   FBtnPhoto.Fill.Bitmap.Bitmap.SetSize(0, 0);
   FBtnPhoto.Fill.Kind := TBrushKind.Solid;
   FBtnPhoto.Fill.Color := clrPanel2;
-  ButtonText(FBtnPhoto).Text := SPhoto;
+  if (FService <> nil) and (FService.DocumentName <> '') then
+    ButtonText(FBtnPhoto).Text := 'PDF'
+  else
+    ButtonText(FBtnPhoto).Text := SPhoto;
   UpdateSendCaption;
 end;
 
@@ -875,12 +908,15 @@ begin
   LEntries := nil;
   if FPendingImage <> '' then
     LEntries := LEntries + [TListEntry.Create('remove', SPhotoRemove, SPhotoRemoveSub, False)];
+  if FService.DocumentName <> '' then
+    LEntries := LEntries + [TListEntry.Create('removepdf', SPdfRemove, FService.DocumentName, False)];
   {$IF DEFINED(ANDROID) OR DEFINED(IOS)}
   LEntries := LEntries + [TListEntry.Create('camera', SPhotoCamera, SPhotoCameraSub, False),
     TListEntry.Create('library', SPhotoLibrary, '', False)];
   {$ELSE}
   LEntries := LEntries + [TListEntry.Create('file', SPhotoFile, '', False)];
   {$ENDIF}
+  LEntries := LEntries + [TListEntry.Create('pdf', SPdfAttach, SPdfAttachSub, False)];
 
   LList := TfrmList.Create(Self);
   LList.Setup(SPhotoTitle, LEntries, False, '', nil);
@@ -905,6 +941,16 @@ begin
               TakeFromCamera
             else if LKey = 'library' then
               TakeFromLibrary
+            else if LKey = 'removepdf' then
+            begin
+              FService.ClearDocument;
+              if FPendingImage = '' then
+                ClearPhoto
+              else
+                UpdateSendCaption;
+            end
+            else if LKey = 'pdf' then
+              AttachPdf
             else if LKey = 'file' then
               TakeFromFile;
           except
@@ -916,6 +962,61 @@ begin
           end;
         end);
     end);
+end;
+
+procedure TfrmMain.AttachPdf;
+var
+  LLife: ILifetime;
+begin
+  LLife := FLife;
+  SetPhotoBusy(True);
+  PickPdf(MAX_PDF_BYTES,
+    procedure(const AName: string; const ABytes: TBytes)
+    begin
+      if not LLife.Alive then
+        Exit;
+      ShowToast(SPdfReading);
+      FService.ReadPdf(AName, ABytes,
+        procedure(const ADocName: string; APages: Integer; ATruncated: Boolean; const AError: string)
+        begin
+          SetPhotoBusy(False);
+          if AError <> '' then
+          begin
+            ShowMessage(AError);
+            Exit;
+          end;
+          // Фото в кнопке важнее подписи: пока фото прикреплено, миниатюра остаётся
+          if FPendingImage = '' then
+            ButtonText(FBtnPhoto).Text := 'PDF';
+          UpdateSendCaption;
+          if ATruncated then
+            ShowToast(Format(SPdfTruncated, [ADocName, APages]))
+          else
+            ShowToast(Format(SPdfAttached, [ADocName, APages]));
+        end);
+    end,
+    procedure
+    begin
+      if LLife.Alive then
+        SetPhotoBusy(False);
+    end,
+    procedure(const AMessage: string)
+    begin
+      if not LLife.Alive then
+        Exit;
+      SetPhotoBusy(False);
+      ShowMessage(AMessage);
+    end);
+end;
+
+procedure TfrmMain.OpenFile(const AName, ABase64: string);
+begin
+  try
+    ExportFile(FScroll, TNetEncoding.Base64String.DecodeStringToBytes(ABase64), AName, 'PDF|*.pdf');
+  except
+    on E: Exception do
+      ShowMessage('Не удалось открыть файл: ' + E.Message);
+  end;
 end;
 
 procedure TfrmMain.OpenImage(const ABase64: string);
@@ -953,13 +1054,21 @@ var
   LDone: TChatDoneProc;
   LImageReceived: TGeneratedImageProc;
   LImageProgress: TImageProgressProc;
+  LFileReceived: TGeneratedFileProc;
+  LDocName: string;
 begin
   HideKeyboard;
+  // Имя вложения запоминаем до отправки: сервис сбрасывает его, когда вопрос ушёл в историю
+  LDocName := FService.DocumentName;
   if ARetry then
     FView.RemoveLastAssistant
   else
   begin
-    var LUserBubble := FView.Add(crUser, AText);
+    var LUserBubble: TChatBubble;
+    if LDocName <> '' then
+      LUserBubble := FView.Add(crUser, Format(SPdfPrefix, [LDocName]) + sLineBreak + AText)
+    else
+      LUserBubble := FView.Add(crUser, AText);
     if AImage <> '' then
       FView.SetImage(LUserBubble, AImage);
   end;
@@ -968,6 +1077,7 @@ begin
   FThought := '';
   FImageRequest := IsImageCommand(AText);
   FImageFinal := False;
+  FFileFinal := False;
   FCurrentBubble.Txt.Color := clrText;
   FRenderDirty := False;
   FShown := 0;
@@ -1054,6 +1164,8 @@ begin
         begin
           if FImageFinal then
             FView.SetText(FCurrentBubble, 'Изображение создано.')
+          else if FFileFinal then
+            FView.SetText(FCurrentBubble, 'PDF создан.')
           else if AFinish = cfStopped then
             FView.SetText(FCurrentBubble, SStopped)
           else
@@ -1095,10 +1207,18 @@ begin
       if FCurrentBubble <> nil then FView.SetImageProgress(FCurrentBubble, AStep, ATotal);
     end;
 
+  LFileReceived :=
+    procedure(const AName: string; const ABase64: string)
+    begin
+      if FCurrentBubble = nil then Exit;
+      FFileFinal := True;
+      FView.SetFile(FCurrentBubble, AName, ABase64);
+    end;
+
   if ARetry then
-    FService.Retry(LDelta, LReasoning, LStatus, LDone, AThinkingOverride, LImageReceived, LImageProgress)
+    FService.Retry(LDelta, LReasoning, LStatus, LDone, AThinkingOverride, LImageReceived, LImageProgress, LFileReceived)
   else
-    FService.Send(AText, AImage, LDelta, LReasoning, LStatus, LDone, LImageReceived, LImageProgress);
+    FService.Send(AText, AImage, LDelta, LReasoning, LStatus, LDone, LImageReceived, LImageProgress, LFileReceived);
 end;
 
 procedure TfrmMain.NewClick(Sender: TObject);

@@ -1,3 +1,4 @@
+# Routes: POST /run (code), POST /pdf/extract (read PDF, up to 8 MB), POST /pdf/create (make PDF).
 # Import INSIDE the existing site block, beside /llm/search, before handle_path /llm/*.
 # Same non-empty DGX_MODEL_API_KEY as /llm/v1/*. Client uses {BaseUrl}/sandbox/run.
 
@@ -10,6 +11,14 @@ handle /llm/sandbox/* {
                 method POST
                 path /run
             }
+            @sandbox_pdf_extract {
+                method POST
+                path /pdf/extract
+            }
+            @sandbox_pdf_create {
+                method POST
+                path /pdf/create
+            }
             handle @sandbox_run {
                 request_body {
                     max_size 128KB
@@ -19,6 +28,30 @@ handle /llm/sandbox/* {
                     transport http {
                         dial_timeout 5s
                         response_header_timeout 35s
+                    }
+                }
+            }
+            handle @sandbox_pdf_extract {
+                request_body {
+                    max_size 12MB
+                }
+                reverse_proxy 127.0.0.1:8020 {
+                    header_up -Authorization
+                    transport http {
+                        dial_timeout 5s
+                        response_header_timeout 65s
+                    }
+                }
+            }
+            handle @sandbox_pdf_create {
+                request_body {
+                    max_size 256KB
+                }
+                reverse_proxy 127.0.0.1:8020 {
+                    header_up -Authorization
+                    transport http {
+                        dial_timeout 5s
+                        response_header_timeout 65s
                     }
                 }
             }
