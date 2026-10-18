@@ -30,6 +30,17 @@ def clip(data: bytes) -> str:
     return text
 
 
+def classify(exit_code: int, timed_out: bool) -> str:
+    """ok | runtime_error | timeout | resource_limit (137 = SIGKILL, обычно OOM-killer)."""
+    if timed_out:
+        return "timeout"
+    if exit_code == 0:
+        return "ok"
+    if exit_code == 137:
+        return "resource_limit"
+    return "runtime_error"
+
+
 class Runner:
     def __init__(self, args):
         self.args = args
@@ -57,10 +68,16 @@ class Runner:
                 on_timeout()
             proc.kill()
             out, err = proc.communicate()
+        return self._result(out, err, timed_out, proc.returncode, started)
+
+    @staticmethod
+    def _result(out, err, timed_out, returncode, started) -> dict:
+        exit_code = -1 if timed_out else returncode
         return {
+            "status": classify(exit_code, timed_out),
             "stdout": clip(out), "stderr": clip(err),
-            "exit_code": -1 if timed_out else proc.returncode,
-            "timed_out": timed_out,
+            "exit_code": exit_code, "timed_out": timed_out,
+            "truncated": len(out) > MAX_OUTPUT_BYTES or len(err) > MAX_OUTPUT_BYTES,
             "duration_ms": int((time.monotonic() - started) * 1000),
         }
 
@@ -132,8 +149,8 @@ def main():
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8020)
     p.add_argument("--image", default="dgx-sandbox:latest")
-    p.add_argument("--timeout", type=float, default=15.0)
-    p.add_argument("--memory", default="256m")
+    p.add_argument("--timeout", type=float, default=20.0)
+    p.add_argument("--memory", default="512m")
     p.add_argument("--cpus", type=float, default=1.0)
     p.add_argument("--concurrency", type=int, default=2)
     p.add_argument("--unsafe-local", action="store_true",

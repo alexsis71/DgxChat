@@ -36,13 +36,13 @@ def main():
             except OSError:
                 time.sleep(0.1)
         status, r = call("/run", {"code": "print(sum(range(10)))"})
-        assert status == 200 and r["stdout"] == "45\n" and r["exit_code"] == 0, r
+        assert status == 200 and r["stdout"] == "45\n" and r["status"] == "ok" and not r["truncated"], r
         status, r = call("/run", {"code": "raise ValueError('boom')"})
-        assert r["exit_code"] == 1 and "ValueError: boom" in r["stderr"], r
+        assert r["exit_code"] == 1 and r["status"] == "runtime_error" and "ValueError: boom" in r["stderr"], r
         status, r = call("/run", {"code": "while True: pass"})
-        assert r["timed_out"] and r["exit_code"] == -1, r
+        assert r["timed_out"] and r["exit_code"] == -1 and r["status"] == "timeout", r
         status, r = call("/run", {"code": "print('x'*100000)"})
-        assert "обрезан" in r["stdout"] and len(r["stdout"]) < 20000, r
+        assert "обрезан" in r["stdout"] and r["truncated"] and len(r["stdout"]) < 20000, r
         assert call("/run", {"code": ""})[0] == 400
         assert call("/run", {"nope": 1})[0] == 400
         assert call("/nope", {})[0] == 404

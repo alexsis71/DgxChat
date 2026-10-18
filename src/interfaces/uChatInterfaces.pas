@@ -24,8 +24,11 @@ type
 
   /// <summary>Результат выполнения кода в песочнице.</summary>
   TSandboxResult = record
+    /// <summary>ok | runtime_error | timeout | resource_limit.</summary>
+    Status: string;
     StdOut: string;
     StdErr: string;
+    Truncated: Boolean;
     ExitCode: Integer;
     TimedOut: Boolean;
     DurationMs: Integer;

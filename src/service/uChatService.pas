@@ -108,8 +108,9 @@ uses
 
 const
   TITLE_MAX_LENGTH = 40;
-  MAX_TOOL_ROUNDS = 3;
-  MAX_CODE_RUNS = 3;
+  // Поиск ограничен MAX_SEARCHES, код — MAX_CODE_RUNS; круги нужны на цикл «код → ошибка → исправление»
+  MAX_TOOL_ROUNDS = 6;
+  MAX_CODE_RUNS = 5;
   MAX_SEARCHES = 2;
   // Старые фото в контексте не повторяем: каждый кадр — сотни КБ в каждом запросе
   MAX_HISTORY_IMAGES = 1;
