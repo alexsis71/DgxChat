@@ -1,3 +1,5 @@
+# Reference route from the image-generation branch. On the production NAS the route is a (dgx_images) snippet that uses the
+# key from the file dgx-api-key and the DGX address in the VPN (10.8.0.10:8010); see docs/IMAGE_GENERATION.md.
 # Import INSIDE the existing site block, beside /llm/search, before handle_path /llm/*.
 # Use the same non-empty DGX_MODEL_API_KEY environment variable as /llm/v1/*.
 # Client ImageBaseUrl stays empty => {BaseUrl}/images.
