@@ -329,7 +329,9 @@ begin
         LTools := TJSONArray.Create;
       LBody.AddPair('tools', LTools);
       LTools.AddElement(TJSONObject.ParseJSONValue(IMAGE_TOOL_JSON));
-      LTools.AddElement(TJSONObject.ParseJSONValue(SANDBOX_TOOL_JSON));
+      // Выполнение кода — только если пользователь включил его в приложении
+      if FSettings.CodeEnabled then
+        LTools.AddElement(TJSONObject.ParseJSONValue(SANDBOX_TOOL_JSON));
       LTools.AddElement(TJSONObject.ParseJSONValue(PDF_TOOL_JSON));
     end;
     LMessages := TJSONArray.Create;

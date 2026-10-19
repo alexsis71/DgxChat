@@ -1,9 +1,13 @@
 # Routes: POST /run (code), POST /pdf/extract (read PDF, up to 8 MB), POST /pdf/create (make PDF).
 # Import INSIDE the existing site block, beside /llm/search, before handle_path /llm/*.
-# Same non-empty DGX_MODEL_API_KEY as /llm/v1/*. Client uses {BaseUrl}/sandbox/run.
+# The client key is the same as for /llm/v1/* (file dgx-api-key). Caddy replaces it with a SEPARATE token
+# (file dgx-sandbox-token, the same text as ~/.config/dgx-sandbox/token on the DGX): sandbox_server.py
+# has no other authentication, so the upstream address must never be reachable without that token.
+# Upstream is the DGX address in the VPN (the Caddy runs on the NAS, not on the DGX).
+# Client uses {BaseUrl}/sandbox/run.
 
 handle /llm/sandbox/* {
-    @sandbox_authorized header Authorization "Bearer {$DGX_MODEL_API_KEY}"
+    @sandbox_authorized header Authorization "Bearer {file./var/packages/caddy/var/secrets/dgx-api-key}"
     handle @sandbox_authorized {
         route {
             uri strip_prefix /llm/sandbox
@@ -23,8 +27,8 @@ handle /llm/sandbox/* {
                 request_body {
                     max_size 128KB
                 }
-                reverse_proxy 127.0.0.1:8020 {
-                    header_up -Authorization
+                reverse_proxy 10.8.0.10:8020 {
+                    header_up Authorization "Bearer {file./var/packages/caddy/var/secrets/dgx-sandbox-token}"
                     transport http {
                         dial_timeout 5s
                         response_header_timeout 35s
@@ -35,8 +39,8 @@ handle /llm/sandbox/* {
                 request_body {
                     max_size 12MB
                 }
-                reverse_proxy 127.0.0.1:8020 {
-                    header_up -Authorization
+                reverse_proxy 10.8.0.10:8020 {
+                    header_up Authorization "Bearer {file./var/packages/caddy/var/secrets/dgx-sandbox-token}"
                     transport http {
                         dial_timeout 5s
                         response_header_timeout 65s
@@ -47,8 +51,8 @@ handle /llm/sandbox/* {
                 request_body {
                     max_size 256KB
                 }
-                reverse_proxy 127.0.0.1:8020 {
-                    header_up -Authorization
+                reverse_proxy 10.8.0.10:8020 {
+                    header_up Authorization "Bearer {file./var/packages/caddy/var/secrets/dgx-sandbox-token}"
                     transport http {
                         dial_timeout 5s
                         response_header_timeout 65s

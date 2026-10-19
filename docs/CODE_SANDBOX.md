@@ -1,5 +1,9 @@
 # Выполнение кода в песочнице
 
+Модель получает инструмент `run_python(code)` — **только если в приложении включён чип «Код: вкл»** (по умолчанию выключен;
+при выключенном чипе инструмент модели не объявляется, а случайный вызов получает отказ). Остальные возможности песочницы
+(PDF) от этого чипа не зависят.
+
 Модель получает инструмент `run_python(code)`. Просьба вроде «посчитай 20-е число Фибоначчи
 и покажи код» → модель пишет скрипт → клиент отправляет его на сервер → результат (stdout/stderr,
 код возврата) возвращается модели, а в чате показываются исполненный код и вывод
@@ -10,7 +14,7 @@
 
 ## Устройство
 
-    приложение --POST {BaseUrl}/sandbox/run--> Caddy (Bearer) --> sandbox_server.py :8020 --> docker run ...
+    приложение --POST {BaseUrl}/sandbox/run--> Caddy (Bearer-ключ чата) --> sandbox_server.py :8020 (токен песочницы) --> docker run ...
 
 Контейнер на каждый запуск (по умолчанию): `--network none`, `--read-only`, tmpfs 64 МБ в `/work`, 512 МБ памяти
 без swap, 1 CPU, `--pids-limit 64`, `--cap-drop ALL`, `no-new-privileges`, пользователь `nobody`.
@@ -22,17 +26,28 @@
 ```bash
 cd tools/sandbox
 docker build -t dgx-sandbox:latest .
-python3 sandbox_server.py --host 127.0.0.1 --port 8020     # лучше под systemd/tmux
-curl 127.0.0.1:8020/health                                   # {"ok": true, "isolated": true, ...}
+
+# токен песочницы: у самого сервера нет другой авторизации
+mkdir -p ~/.config/dgx-sandbox && umask 077
+python3 -c "import secrets; print(secrets.token_urlsafe(48), end='')" > ~/.config/dgx-sandbox/token
+
+# адрес в VPN, а не 0.0.0.0 и не 127.0.0.1 (Caddy стоит на NAS и ходит к DGX по VPN)
+python3 sandbox_server.py --host 10.8.0.10 --port 8020 --token-file ~/.config/dgx-sandbox/token
+curl -H "Authorization: Bearer $(cat ~/.config/dgx-sandbox/token)" http://10.8.0.10:8020/health
 ```
 
-Пользователь, под которым запущен сервер, должен иметь право на `docker`. Это даёт ему
-фактически root на хосте — запускайте сервер отдельным пользователем и слушайте только
-`127.0.0.1`. Затем добавьте [маршрут Caddy](sandbox/Caddy-snippet.txt) внутрь блока сайта
-(рядом с `/llm/search`) и перезагрузите Caddy. Настроек в приложении не добавлялось:
-адрес `{BaseUrl}/sandbox`, авторизация — те же, что у чата.
+Для любого `--host`, кроме loopback, сервер **откажется стартовать без токена** (иначе код мог бы выполнить любой узел
+VPN или сети). Токен проверяется на всех путях, сравнение постоянное по времени; Caddy подставляет его сам (`header_up`
+в [маршруте Caddy](sandbox/Caddy-snippet.txt)), клиентский ключ приложения до песочницы не доходит. Тот же текст токена
+кладётся на NAS в `/var/packages/caddy/var/secrets/dgx-sandbox-token` (без перевода строки в конце).
 
-Параметры сервера: `--timeout`, `--memory`, `--cpus`, `--concurrency`, `--image`.
+Пользователь, под которым запущен сервер, должен иметь право на `docker`. Это даёт ему
+фактически root на хосте — запускайте сервер отдельным пользователем. На DGX сервер запущен как пользовательский сервис
+systemd (`~/.config/systemd/user/dgx-sandbox.service`); чтобы он стартовал после перезагрузки без входа в систему,
+выполните один раз `sudo loginctl enable-linger $USER`.
+
+Настроек адреса в приложении не добавлялось: адрес `{BaseUrl}/sandbox`, авторизация — те же, что у чата.
+Параметры сервера: `--timeout`, `--memory`, `--cpus`, `--concurrency`, `--image`, `--token-file`.
 Флаг `--unsafe-local` выполняет код без Docker и **без изоляции** — только для отладки.
 
 ## Доступ в интернет (по умолчанию выключен)

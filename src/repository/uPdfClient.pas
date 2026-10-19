@@ -4,6 +4,7 @@ interface
 
 uses
   System.SysUtils,
+  System.Character,
   System.Classes,
   System.JSON,
   System.SyncObjs,

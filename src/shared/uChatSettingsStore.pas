@@ -51,6 +51,7 @@ begin
     Result.ThinkingLevel := LIni.ReadString(SECTION_SERVER, 'ThinkingLevel', 'medium');
     Result.SystemPrompt := LIni.ReadString(SECTION_SERVER, 'SystemPrompt', '');
     Result.SearchEnabled := LIni.ReadBool(SECTION_SERVER, 'Search', False);
+    Result.CodeEnabled := LIni.ReadBool(SECTION_SERVER, 'Code', False);
   finally
     LIni.Free;
   end;
@@ -71,6 +72,7 @@ begin
     LIni.WriteString(SECTION_SERVER, 'ThinkingLevel', ASettings.ThinkingLevel);
     LIni.WriteString(SECTION_SERVER, 'SystemPrompt', ASettings.SystemPrompt);
     LIni.WriteBool(SECTION_SERVER, 'Search', ASettings.SearchEnabled);
+    LIni.WriteBool(SECTION_SERVER, 'Code', ASettings.CodeEnabled);
   finally
     LIni.Free;
   end;

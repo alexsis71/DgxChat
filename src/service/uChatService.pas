@@ -15,8 +15,10 @@ uses
 type
   TModelsProc = reference to procedure(const AModels: TArray<string>; const AError: string);
   /// <summary>Итог чтения PDF: AError пусто — документ прикреплён к следующему вопросу.</summary>
+  /// <summary>AStale = True: диалог сменился или чтение заменено более новым, пока файл разбирался; результат
+  /// не вложен и показывать его не нужно.</summary>
   TPdfReadProc = reference to procedure(const AName: string; APages: Integer; ATruncated: Boolean;
-    const AError: string);
+    const AError: string; AStale: Boolean);
 
   /// <summary>Один запрос к модели. Живёт в главном потоке; рабочий поток только шлёт в него события через Queue.</summary>
   TChatRequest = class
@@ -62,6 +64,9 @@ type
     FLife: ILifetime;
     FLastRun: TChatRunInfo;
     FPendingDocName: string;
+    /// <summary>Поколение чтения PDF: ClearDocument, смена диалога и новое чтение аннулируют прежнюю операцию.</summary>
+    FPdfGeneration: Integer;
+    FPdfInFlight: Integer;
     FPendingDocText: string;
     procedure StartRequest(const AText, AImage, AThinkingOverride: string; AAddUser: Boolean;
       const AOnDelta, AOnReasoning, AOnStatus: TChatDeltaProc; const AOnDone: TChatDoneProc;
@@ -82,6 +87,8 @@ type
     /// <summary>Читает PDF на сервере в фоне; при успехе документ прикрепляется к следующему вопросу.</summary>
     procedure ReadPdf(const AName: string; const ABytes: TBytes; const ADone: TPdfReadProc);
     procedure ClearDocument;
+    /// <summary>Идёт ли сейчас хотя бы одно чтение PDF (в том числе уже аннулированное).</summary>
+    function PdfReading: Boolean;
     function DocumentName: string;
     /// <summary>Можно ли повторить: последний вопрос уже в истории, а ответа на него нет (ошибка, обрыв, «Стоп» без текста).</summary>
     function CanRetry: Boolean;
@@ -99,6 +106,8 @@ type
     procedure LoadModels(const ADone: TModelsProc);
     function CurrentModel: string;
     function SearchEnabled: Boolean;
+    function CodeEnabled: Boolean;
+    procedure SetCodeEnabled(AValue: Boolean);
     procedure SetSearchEnabled(AValue: Boolean);
     function ThinkingLevel: string;
     procedure SetThinkingLevel(const ALevel: string);
@@ -141,6 +150,7 @@ resourcestring
   SBadQuery = 'Не указан поисковый запрос.';
   SRunning = 'Выполняю код…';
   SCodeBad = 'Не указан код.';
+  SCodeOff = 'Выполнение кода выключено в приложении. Скажи пользователю, что его можно включить кнопкой «Код».';
   SCodeLimit = 'Лимит запусков кода исчерпан. Ответь по уже полученным результатам.';
   SCodeError = 'Ошибка песочницы: ';
   SPdfBad = 'Не указан текст документа.';
@@ -341,6 +351,7 @@ end;
 procedure TChatService.NewConversation;
 begin
   Detach(False);
+  ClearDocument;
   FHistory.Clear;
   FConversationId := 0;
 end;
@@ -348,6 +359,7 @@ end;
 function TChatService.OpenConversation(AId: Int64): TArray<TChatMessage>;
 begin
   Detach(False);
+  ClearDocument;
   Result := FRepository.LoadMessages(AId);
   FHistory.Clear;
   FHistory.AddRange(Result);
@@ -372,6 +384,20 @@ end;
 function TChatService.CurrentModel: string;
 begin
   Result := FSettingsStore.Load.ModelName;
+end;
+
+function TChatService.CodeEnabled: Boolean;
+begin
+  Result := FSettingsStore.Load.CodeEnabled;
+end;
+
+procedure TChatService.SetCodeEnabled(AValue: Boolean);
+var
+  LSettings: TChatSettings;
+begin
+  LSettings := FSettingsStore.Load;
+  LSettings.CodeEnabled := AValue;
+  FSettingsStore.Save(LSettings);
 end;
 
 function TChatService.SearchEnabled: Boolean;
@@ -478,19 +504,24 @@ var
   LLife: ILifetime;
   LBytes: TBytes;
   LName: string;
+  LGeneration: Integer;
 begin
   LBytes := ABytes;
   LName := AName;
+  // Новое чтение вытесняет прежнее: его результат уже не должен попасть во вложение
+  Inc(FPdfGeneration);
+  LGeneration := FPdfGeneration;
   try
     LPdf := TPdfClient.Create(FSettingsStore.Load);
   except
     on E: Exception do
     begin
-      ADone(AName, 0, False, E.Message);
+      ADone(AName, 0, False, E.Message, False);
       Exit;
     end;
   end;
 
+  Inc(FPdfInFlight);
   LLife := FLife;
   TTask.Run(
     procedure
@@ -513,6 +544,13 @@ begin
         begin
           if not LLife.Alive then
             Exit;
+          Dec(FPdfInFlight);
+          // Диалог сменился или чтение заменили новым: вложение не трогаем
+          if LGeneration <> FPdfGeneration then
+          begin
+            ADone(LName, 0, False, '', True);
+            Exit;
+          end;
           if LError = '' then
           begin
             FPendingDocName := LName;
@@ -520,15 +558,22 @@ begin
             if LExtract.Truncated then
               FPendingDocText := FPendingDocText + sLineBreak + '[Документ обрезан: показано не всё.]';
           end;
-          ADone(LName, LExtract.Pages, LExtract.Truncated, LError);
+          ADone(LName, LExtract.Pages, LExtract.Truncated, LError, False);
         end);
     end);
 end;
 
 procedure TChatService.ClearDocument;
 begin
+  // Поколение растёт и без чтения: уже идущее чтение станет устаревшим
+  Inc(FPdfGeneration);
   FPendingDocName := '';
   FPendingDocText := '';
+end;
+
+function TChatService.PdfReading: Boolean;
+begin
+  Result := FPdfInFlight > 0;
 end;
 
 function TChatService.DocumentName: string;
@@ -561,6 +606,7 @@ var
   LReference: string;
   LDirectPrompt: string;
   LDefaultSize: string;
+  LCodeOn: Boolean;
   LRequest: TChatRequest;
   LMessages: TArray<TChatMessage>;
   LSystemPrompt: string;
@@ -600,6 +646,7 @@ begin
     LSandbox := TSandboxClient.Create(LSettings);
     LPdf := TPdfClient.Create(LSettings);
     LDefaultSize := LSettings.ImageSize;
+    LCodeOn := LSettings.CodeEnabled;
     LDirectPrompt := '';
     if IsImageCommand(AText) then LDirectPrompt := ImageCommandPrompt(AText);
     if AAddUser then
@@ -857,7 +904,10 @@ begin
               else if SameText(LCall.Name, 'run_python') then
               begin
                 LCode := ExtractSandboxCode(LCall.Arguments);
-                if LCode = '' then
+                if not LCodeOn then
+                  // даже если модель вызвала инструмент, который мы не объявляли
+                  LToolText := SCodeOff
+                else if LCode = '' then
                   LToolText := SCodeBad
                 else if LCodeCount >= MAX_CODE_RUNS then
                   LToolText := SCodeLimit

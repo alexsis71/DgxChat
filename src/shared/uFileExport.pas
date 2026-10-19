@@ -17,6 +17,7 @@ uses
   System.IOUtils,
   System.UITypes,
   FMX.Dialogs,
+  FMX.MediaLibrary,
   FMX.Platform;
 
 procedure ExportFile(AAnchor: TControl; const ABytes: TBytes; const AFileName, AFilter: string);

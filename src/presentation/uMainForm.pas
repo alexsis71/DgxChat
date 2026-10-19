@@ -64,6 +64,7 @@ type
     FLibraryAction: TTakePhotoFromLibraryAction;
     FBtnThink: TRectangle;
     FBtnSearch: TRectangle;
+    FBtnCode: TRectangle;
     FBtnQuick: TRectangle;
     FRequestWatch: TStopwatch;
     FStatus: string;
@@ -97,6 +98,9 @@ type
     procedure QuickClick(Sender: TObject);
     function ThinkingHeader: string;
     procedure UpdateSearchCaption;
+    procedure UpdateCodeCaption;
+    procedure SetChipsVisible(AValue: Boolean);
+    procedure CodeClick(Sender: TObject);
     procedure UpdateThinkCaption;
     procedure CopyText(const AText: string);
     procedure ShowToast(const AText: string);
@@ -217,6 +221,7 @@ resourcestring
   SCopied = 'Скопировано';
   SHistoryUnavailable = 'История диалогов недоступна: ';
   SSearchChip = 'Поиск: ';
+  SCodeChip = 'Код: ';
   SSearchOn = 'вкл';
   SSearchOff = 'выкл';
   SStopped = '(остановлено)';
@@ -262,6 +267,7 @@ begin
   UpdateModelCaption;
   UpdateThinkCaption;
   UpdateSearchCaption;
+  UpdateCodeCaption;
   SetBusyUi(False);
   if FStartupWarning <> '' then
     TThread.ForceQueue(nil,
@@ -307,6 +313,8 @@ begin
   ButtonText(FBtnThink).Font.Size := 12;
   FBtnSearch := CreateButton(FBottom, '', clrPanel2, clrAccent2, SearchClick);
   ButtonText(FBtnSearch).Font.Size := 12;
+  FBtnCode := CreateButton(FBottom, '', clrPanel2, clrAccent2, CodeClick);
+  ButtonText(FBtnCode).Font.Size := 12;
   FBtnQuick := CreateButton(FBottom, SQuickAnswer, clrAccent, clrBg, QuickClick);
   ButtonText(FBtnQuick).Font.Size := 12;
   FBtnQuick.Visible := False;
@@ -329,7 +337,6 @@ begin
   FCameraAction.OnDidFinishTaking := PhotoTaken;
   FCameraAction.OnDidFailTaking := PhotoFailed;
   FCameraAction.OnDidCancelTaking := PhotoCancelled;
-  FCameraAction.NeedSaveToAlbum := False;
   FLibraryAction := TTakePhotoFromLibraryAction.Create(Self);
   FLibraryAction.MaxWidth := MAX_PHOTO_SIDE;
   FLibraryAction.MaxHeight := MAX_PHOTO_SIDE;
@@ -360,9 +367,10 @@ begin
   FBtnNew.SetBounds(LWidth - 104, 6, 48, 40);
   FBtnModel.SetBounds(60, 6, Max(LWidth - 60 - 108, 60), 40);
 
-  FBtnThink.SetBounds(8, 8, 150, CHIP_HEIGHT);
-  FBtnSearch.SetBounds(166, 8, 110, CHIP_HEIGHT);
-  FBtnQuick.SetBounds(166, 8, 146, CHIP_HEIGHT);
+  FBtnThink.SetBounds(8, 8, 132, CHIP_HEIGHT);
+  FBtnSearch.SetBounds(148, 8, 92, CHIP_HEIGHT);
+  FBtnCode.SetBounds(248, 8, Max(FBottom.Width - 248 - 8, 80), CHIP_HEIGHT);
+  FBtnQuick.SetBounds(148, 8, 146, CHIP_HEIGHT);
   FBtnPhoto.SetBounds(8, 40 + INPUT_HEIGHT - PHOTO_BUTTON, PHOTO_BUTTON, PHOTO_BUTTON);
   FBtnSend.SetBounds(LWidth - SEND_WIDTH - 8, 40 + INPUT_HEIGHT - 44, SEND_WIDTH, 44);
   FInputBox.SetBounds(8 + PHOTO_BUTTON + 6, 40,
@@ -442,6 +450,33 @@ begin
   FService.Cancel;
   if FService.CanRetry then
     StartRequest('', True, '', LOverride);
+end;
+
+procedure TfrmMain.UpdateCodeCaption;
+begin
+  if FService.CodeEnabled then
+  begin
+    ButtonText(FBtnCode).Text := SCodeChip + SSearchOn;
+    ButtonText(FBtnCode).Color := clrAccent2;
+  end
+  else
+  begin
+    ButtonText(FBtnCode).Text := SCodeChip + SSearchOff;
+    ButtonText(FBtnCode).Color := clrMuted;
+  end;
+end;
+
+procedure TfrmMain.SetChipsVisible(AValue: Boolean);
+begin
+  // «Ответить быстрее» занимает место чипов поиска и кода
+  FBtnSearch.Visible := AValue;
+  FBtnCode.Visible := AValue;
+end;
+
+procedure TfrmMain.CodeClick(Sender: TObject);
+begin
+  FService.SetCodeEnabled(not FService.CodeEnabled);
+  UpdateCodeCaption;
 end;
 
 procedure TfrmMain.SearchClick(Sender: TObject);
@@ -561,7 +596,7 @@ begin
   // «Ответить быстрее» — пока идёт размышление дольше нескольких секунд и ответа нет
   LSeconds := FRequestWatch.ElapsedMilliseconds div 1000;
   FBtnQuick.Visible := (FReply = '') and (LSeconds >= 8) and (FStatus = '') and not FThinkingOff and not FImageRequest;
-  FBtnSearch.Visible := not FBtnQuick.Visible;
+  SetChipsVisible(not FBtnQuick.Visible);
 end;
 
 procedure TfrmMain.RenderTick(Sender: TObject);
@@ -616,7 +651,7 @@ begin
   FStatus := '';
   FQuickMode := False;
   FBtnQuick.Visible := False;
-  FBtnSearch.Visible := True;
+  SetChipsVisible(True);
   FCurrentBubble := nil;
   FReply := '';
   FThought := '';
@@ -979,9 +1014,15 @@ begin
         Exit;
       ShowToast(SPdfReading);
       FService.ReadPdf(AName, ABytes,
-        procedure(const ADocName: string; APages: Integer; ATruncated: Boolean; const AError: string)
+        procedure(const ADocName: string; APages: Integer; ATruncated: Boolean; const AError: string;
+          AStale: Boolean)
         begin
-          SetPhotoBusy(False);
+          // Занятость снимаем, только если не идёт более новое чтение (устаревший колбэк не должен её сбросить)
+          if not FService.PdfReading then
+            SetPhotoBusy(False);
+          // Диалог сменился или чтение вытеснено: вложение, подпись кнопки и сообщения не трогаем
+          if AStale then
+            Exit;
           if AError <> '' then
           begin
             ShowMessage(AError);
@@ -1093,7 +1134,7 @@ begin
   FThinkingOff := SameText(FRequestLevel, 'off');
   FRequestWatch := TStopwatch.StartNew;
   FBtnQuick.Visible := False;
-  FBtnSearch.Visible := True;
+  SetChipsVisible(True);
   FRenderTimer.Enabled := True;
   FView.SetStreaming(FCurrentBubble, True);
   SetBusyUi(True);
@@ -1109,7 +1150,7 @@ begin
       if FBtnQuick.Visible then
       begin
         FBtnQuick.Visible := False;
-        FBtnSearch.Visible := True;
+        SetChipsVisible(True);
       end;
     end;
   LReasoning :=
@@ -1146,7 +1187,7 @@ begin
         FView.SetImageProgress(FCurrentBubble, 0, 0);
       end;
       FBtnQuick.Visible := False;
-      FBtnSearch.Visible := True;
+      SetChipsVisible(True);
       // Дорисовываем то, что ещё не раскрыто
       if FReply <> '' then
         RenderStreaming(True);
@@ -1199,7 +1240,7 @@ begin
       FView.SetImage(FCurrentBubble, ABase64);
       if AFinal then FView.SetImageProgress(FCurrentBubble, 0, 0);
       FBtnQuick.Visible := False;
-      FBtnSearch.Visible := True;
+      SetChipsVisible(True);
     end;
 
   LImageProgress :=
