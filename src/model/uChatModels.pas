@@ -44,7 +44,8 @@ type
     ThinkingLevel: string;
     SystemPrompt: string;
     SearchEnabled: Boolean;
-    /// <summary>Модель может вызывать run_python (выполнение кода в песочнице на DGX). По умолчанию выключено.</summary>
+    /// <summary>Модель может вызывать run_python (выполнение кода в песочнице на DGX). По умолчанию включено
+    /// (личный инструмент); доступ кода в интернет запрашивается у пользователя отдельно.</summary>
     CodeEnabled: Boolean;
   end;
 

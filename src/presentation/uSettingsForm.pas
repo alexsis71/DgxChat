@@ -29,6 +29,10 @@ type
     FPassword: TEdit;
     FModel: TEdit;
     FSystemPrompt: TEdit;
+    FSearchToggle: TRectangle;
+    FCodeToggle: TRectangle;
+    FSearchOn: Boolean;
+    FCodeOn: Boolean;
     FSave: TRectangle;
     FFieldCount: Integer;
     FScroll: TVertScrollBox;
@@ -37,6 +41,10 @@ type
     procedure SaveClick(Sender: TObject);
     procedure FormResized(Sender: TObject);
     function AddField(const APrompt: string; APassword: Boolean): TEdit;
+    function AddToggle(AOnClick: TNotifyEvent): TRectangle;
+    procedure UpdateToggles;
+    procedure SearchToggleClick(Sender: TObject);
+    procedure CodeToggleClick(Sender: TObject);
     function GetSettings: TChatSettings;
     procedure SetSettings(const AValue: TChatSettings);
   public
@@ -61,6 +69,10 @@ resourcestring
   SModelHint = 'Модель (пусто = первая с сервера)';
   SSystemHint = 'Системный промпт (необязательно)';
   SSave = 'Сохранить';
+  SSearchToggle = 'Поиск в интернете';
+  SCodeToggle = 'Выполнение кода (Python)';
+  SToggleOn = 'вкл';
+  SToggleOff = 'выкл';
   SBadImageSize = 'Размер картинки: ширина и высота кратны 32, от 64 до 4096, например 1024x768.';
 
 { TfrmSettings }
@@ -91,12 +103,55 @@ begin
   FPassword := AddField(SPasswordHint, True);
   FModel := AddField(SModelHint, False);
   FSystemPrompt := AddField(SSystemHint, False);
+  FSearchToggle := AddToggle(SearchToggleClick);
+  FCodeToggle := AddToggle(CodeToggleClick);
 
   FSave := CreateButton(FScroll, SSave, clrAccent, clrBg, SaveClick);
   FSave.Align := TAlignLayout.Top;
   FSave.Height := 48;
   FSave.Position.Y := 1000;
   FSave.Margins.Rect := TRectF.Create(12, 24, 12, 24);
+end;
+
+function TfrmSettings.AddToggle(AOnClick: TNotifyEvent): TRectangle;
+begin
+  Inc(FFieldCount);
+  Result := CreateButton(FScroll, '', clrPanel2, clrAccent2, AOnClick);
+  Result.Align := TAlignLayout.Top;
+  Result.Height := 44;
+  Result.Position.Y := 100 + FFieldCount;
+  Result.Margins.Rect := TRectF.Create(12, 12, 12, 0);
+end;
+
+procedure TfrmSettings.UpdateToggles;
+  procedure ShowState(AButton: TRectangle; const ACaption: string; AOn: Boolean);
+  begin
+    if AOn then
+    begin
+      ButtonText(AButton).Text := ACaption + ': ' + SToggleOn;
+      ButtonText(AButton).Color := clrAccent2;
+    end
+    else
+    begin
+      ButtonText(AButton).Text := ACaption + ': ' + SToggleOff;
+      ButtonText(AButton).Color := clrMuted;
+    end;
+  end;
+begin
+  ShowState(FSearchToggle, SSearchToggle, FSearchOn);
+  ShowState(FCodeToggle, SCodeToggle, FCodeOn);
+end;
+
+procedure TfrmSettings.SearchToggleClick(Sender: TObject);
+begin
+  FSearchOn := not FSearchOn;
+  UpdateToggles;
+end;
+
+procedure TfrmSettings.CodeToggleClick(Sender: TObject);
+begin
+  FCodeOn := not FCodeOn;
+  UpdateToggles;
 end;
 
 function TfrmSettings.AddField(const APrompt: string; APassword: Boolean): TEdit;
@@ -145,6 +200,8 @@ begin
   Result.Password := FPassword.Text;
   Result.ModelName := Trim(FModel.Text);
   Result.SystemPrompt := Trim(FSystemPrompt.Text);
+  Result.SearchEnabled := FSearchOn;
+  Result.CodeEnabled := FCodeOn;
 end;
 
 procedure TfrmSettings.SetSettings(const AValue: TChatSettings);
@@ -157,6 +214,9 @@ begin
   FPassword.Text := AValue.Password;
   FModel.Text := AValue.ModelName;
   FSystemPrompt.Text := AValue.SystemPrompt;
+  FSearchOn := AValue.SearchEnabled;
+  FCodeOn := AValue.CodeEnabled;
+  UpdateToggles;
 end;
 
 end.

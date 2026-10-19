@@ -50,8 +50,8 @@ begin
     Result.ModelName := LIni.ReadString(SECTION_SERVER, 'Model', '');
     Result.ThinkingLevel := LIni.ReadString(SECTION_SERVER, 'ThinkingLevel', 'medium');
     Result.SystemPrompt := LIni.ReadString(SECTION_SERVER, 'SystemPrompt', '');
-    Result.SearchEnabled := LIni.ReadBool(SECTION_SERVER, 'Search', False);
-    Result.CodeEnabled := LIni.ReadBool(SECTION_SERVER, 'Code', False);
+    Result.SearchEnabled := LIni.ReadBool(SECTION_SERVER, 'Search', True);
+    Result.CodeEnabled := LIni.ReadBool(SECTION_SERVER, 'Code', True);
   finally
     LIni.Free;
   end;
