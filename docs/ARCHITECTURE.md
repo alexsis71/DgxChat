@@ -78,7 +78,7 @@ shared        uChatSettingsStore, uChatAuth, uChatVision, uImageGeneration, uMar
 ## Данные
 
 `dgxchat.ini` (секция `Server`): `BaseUrl`, `ImageBaseUrl`, `ImageSize`, `UserName`, `Password`, `Model`, `ThinkingLevel`,
-`SystemPrompt`, `Search`, `Code`.
+`SystemPromptB64` (системный промпт в Base64: ini не хранит переводы строк), `Search`, `Code`.
 
 `dgxchat.db` (SQLite, схема v3): `conversations` (id, title, обновлено) и `messages` (роль, текст, время, `image_base64`,
 `doc_name`, `doc_text`, `file_name`, `file_base64`). Миграции v0→v1 (внешние ключи) →v2 (фото) →v3 (документы и файлы) сохраняют

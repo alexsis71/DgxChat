@@ -43,6 +43,7 @@
 - [CAMERA_VISION.md](CAMERA_VISION.md): фото и распознавание.
 - [IMAGE_GENERATION.md](IMAGE_GENERATION.md): генерация и правка картинок.
 - [CODE_SANDBOX.md](CODE_SANDBOX.md): песочница кода, PDF, согласие на интернет.
+- [SYSTEM_PROMPT.md](SYSTEM_PROMPT.md): готовый текст системного промпта для поля в настройках.
 - Конфигурации: [searxng/](searxng/) (SearXNG), [images/](images/) и [sandbox/](sandbox/) (сниппеты Caddy).
 
 ## Быстрый старт
