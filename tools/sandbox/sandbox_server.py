@@ -9,7 +9,8 @@
 Всё исполняется в одноразовом Docker-контейнере: без сети, с лимитами памяти/CPU/процессов,
 read-only корнем и маленьким tmpfs. Разбор и создание PDF — тоже в контейнере (без сети всегда).
 Флаг --allow-network (по умолчанию выключен) даёт ТОЛЬКО /run исходящий интернет через отдельную
-docker-сеть, LAN и localhost для которой закрывает setup_network.sh.
+docker-сеть, LAN и localhost для которой закрывает setup_network.sh. Флаг --network-on-request даёт сеть
+только запросам с {"network": true} (приложение посылает его после согласия пользователя), остальным — нет.
 Режим --unsafe-local выполняет всё без Docker и БЕЗ изоляции — только для отладки.
 
 Сервер слушает только то, что указано в --host (по умолчанию 127.0.0.1); публикуется через Caddy
@@ -192,15 +193,22 @@ class Runner:
         cmd, kill = self._docker_cmd(tail, network)
         return self._exec(cmd, stdin, timeout, kill, **limits)
 
+    def network_for(self, requested: bool) -> str:
+        """Docker-сеть для запуска: общая при --allow-network, по запросу при --network-on-request, иначе none."""
+        a = self.args
+        if a.allow_network or (getattr(a, "network_on_request", False) and requested):
+            return a.network_name
+        return "none"
+
     def _acquire(self):
         return self.slots.acquire(blocking=False)
 
     # ---- операции ---------------------------------------------------------------------------
-    def run(self, code: str) -> dict:
+    def run(self, code: str, network: bool = False) -> dict:
         if not self._acquire():
             return {"error": "busy"}
         try:
-            network = self.args.network_name if self.args.allow_network else "none"
+            network = self.network_for(network)
             res = self._run_isolated(
                 ["python", "-I", "-"], ["-"], code.encode("utf-8"), self.args.timeout, network)
             exit_code = -1 if res.timed_out else res.returncode
@@ -209,6 +217,8 @@ class Runner:
                 "stdout": clip(res.out, res.seen_out, res.overflow and res.seen_out > MAX_STREAM_BYTES),
                 "stderr": clip(res.err, res.seen_err, res.overflow and res.seen_err > MAX_STREAM_BYTES),
                 "exit_code": exit_code, "timed_out": res.timed_out,
+                # была ли у контейнера сеть: клиент и модель должны знать, дали ли им интернет
+                "network": network != "none",
                 "truncated": res.seen_out > MAX_OUTPUT_BYTES or res.seen_err > MAX_OUTPUT_BYTES,
                 "duration_ms": int((time.monotonic() - res.started) * 1000),
             }
@@ -306,7 +316,9 @@ def make_handler(runner: Runner, token: str = ""):
                 return
             if self.path == "/health":
                 self._send(200, {"ok": True, "isolated": not runner.args.unsafe_local,
-                                 "network": runner.args.allow_network,
+                                 "network": runner.args.allow_network or runner.args.network_on_request,
+                                 "network_mode": ("always" if runner.args.allow_network else
+                                                  "on_request" if runner.args.network_on_request else "off"),
                                  "pdf": True, "timeout_s": runner.args.timeout})
             else:
                 self._send(404, {"error": "not found"})
@@ -323,7 +335,7 @@ def make_handler(runner: Runner, token: str = ""):
                     return self._send(400, {"error": "code is required"})
                 if len(code.encode("utf-8")) > MAX_CODE_BYTES:
                     return self._send(413, {"error": "code too large"})
-                result = runner.run(code)
+                result = runner.run(code, data.get("network") is True)
                 return self._send(429 if result.get("error") == "busy" else 200, result)
 
             if self.path == "/pdf/extract":
@@ -369,6 +381,9 @@ def main():
     p.add_argument("--allow-network", action="store_true",
                    help="дать /run исходящий интернет через сеть --network-name "
                         "(сначала выполните setup_network.sh: он закрывает LAN и localhost)")
+    p.add_argument("--network-on-request", action="store_true",
+                   help="давать сеть --network-name только запросам /run с {\"network\": true} (клиент спрашивает "
+                        "пользователя); остальным запускам — без сети. Нужен тот же setup_network.sh")
     p.add_argument("--network-name", default="dgx-sandbox-net")
     p.add_argument("--token-file", default="",
                    help="файл с токеном: все запросы должны нести «Authorization: Bearer <токен>» "
@@ -380,14 +395,15 @@ def main():
     if not token and args.host not in LOOPBACK_HOSTS:
         sys.exit(f"--host {args.host} не loopback: задайте --token-file (или DGX_SANDBOX_TOKEN), "
                  "иначе код сможет выполнить любой узел сети")
-    if args.allow_network and not args.unsafe_local:
+    if (args.allow_network or args.network_on_request) and not args.unsafe_local:
         found = subprocess.run(["docker", "network", "inspect", args.network_name],
                                capture_output=True)
         if found.returncode != 0:
             sys.exit(f"сеть {args.network_name} не найдена: выполните sudo tools/sandbox/setup_network.sh")
     server = ThreadingHTTPServer((args.host, args.port), make_handler(Runner(args), token))
     print(f"sandbox on {args.host}:{args.port} isolated={not args.unsafe_local} "
-          f"network={args.allow_network} auth={'token' if token else 'none'}", flush=True)
+          f"network={'always' if args.allow_network else 'on_request' if args.network_on_request else 'off'} "
+          f"auth={'token' if token else 'none'}", flush=True)
     server.serve_forever()
 
 

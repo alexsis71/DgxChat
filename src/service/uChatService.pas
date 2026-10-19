@@ -10,6 +10,7 @@ uses
   System.Diagnostics,
   uChatModels,
   uChatInterfaces,
+  uApprovalTicket,
   uLifetime;
 
 type
@@ -19,12 +20,19 @@ type
   /// не вложен и показывать его не нужно.</summary>
   TPdfReadProc = reference to procedure(const AName: string; APages: Integer; ATruncated: Boolean;
     const AError: string; AStale: Boolean);
+  /// <summary>Просьба модели дать коду интернет; вызывается в главном потоке. ADecide — ответ пользователя (принимается
+  /// один раз: после таймаута или отмены запроса он уже ничего не меняет). ARegisterDismiss — обработчик, который
+  /// закроет окно вопроса, если запрос истёк или отменён, пока пользователь не ответил.</summary>
+  TNetworkRequestProc = reference to procedure(const ACode: string; ADecide: TProc<TNetworkDecision>;
+    ARegisterDismiss: TProc<TProc>);
 
   /// <summary>Один запрос к модели. Живёт в главном потоке; рабочий поток только шлёт в него события через Queue.</summary>
   TChatRequest = class
   public
     Client: IChatClient;
     Search: IWebSearch;
+    /// <summary>Билет открытого вопроса про интернет (главный поток); завершение запроса закрывает его отказом.</summary>
+    Approval: IApprovalTicket;
     Images: IImageGenerator;
     Sandbox: ICodeSandbox;
     Pdf: IPdfService;
@@ -67,6 +75,9 @@ type
     /// <summary>Поколение чтения PDF: ClearDocument, смена диалога и новое чтение аннулируют прежнюю операцию.</summary>
     FPdfGeneration: Integer;
     FPdfInFlight: Integer;
+    /// <summary>Диалог, для которого пользователь разрешил интернет коду («на этот диалог»); 0 — нет.</summary>
+    FNetworkGrant: TNetworkGrant;
+    FOnNetworkRequest: TNetworkRequestProc;
     FPendingDocText: string;
     procedure StartRequest(const AText, AImage, AThinkingOverride: string; AAddUser: Boolean;
       const AOnDelta, AOnReasoning, AOnStatus: TChatDeltaProc; const AOnDone: TChatDoneProc;
@@ -77,6 +88,8 @@ type
     /// <summary>Идемпотентно завершает запрос: сохраняет ответ, освобождает «занято», уведомляет интерфейс.</summary>
     procedure CompleteRequest(ARequest: TChatRequest; AFinish: TChatFinish; const AError: string);
     procedure Detach(ASkipSave: Boolean);
+    /// <summary>Из рабочего потока: спрашивает пользователя про интернет для кода и ждёт ответа (до минуты).</summary>
+    function AskNetwork(ARequest: TChatRequest; ALife: ILifetime; const ACode: string): Boolean;
   public
     constructor Create(const ASettingsStore: ISettingsStore; const ARepository: IChatRepository);
     destructor Destroy; override;
@@ -116,12 +129,15 @@ type
     /// <summary>Итоги последнего завершённого ответа; обновляется перед вызовом AOnDone.</summary>
     property LastRun: TChatRunInfo read FLastRun;
     property ConversationId: Int64 read FConversationId;
+    /// <summary>Кто спрашивает пользователя про интернет для кода (форма подтверждения).</summary>
+    property OnNetworkRequest: TNetworkRequestProc read FOnNetworkRequest write FOnNetworkRequest;
   end;
 
 implementation
 
 uses
   System.JSON,
+  System.SyncObjs,
   System.NetEncoding,
   uOpenAiChatClient,
   uSearxSearch,
@@ -150,6 +166,8 @@ resourcestring
   SBadQuery = 'Не указан поисковый запрос.';
   SRunning = 'Выполняю код…';
   SCodeBad = 'Не указан код.';
+  SNetworkWaiting = 'Жду вашего решения про интернет…';
+  SNetworkDenied = 'Пользователь не разрешил доступ в интернет, код не запускался. Перепиши решение без сети или объясни, что без интернета задача невыполнима.';
   SCodeOff = 'Выполнение кода выключено в приложении. Скажи пользователю, что его можно включить кнопкой «Код».';
   SCodeLimit = 'Лимит запусков кода исчерпан. Ответь по уже полученным результатам.';
   SCodeError = 'Ошибка песочницы: ';
@@ -253,6 +271,7 @@ begin
   FSettingsStore := ASettingsStore;
   FRepository := ARepository;
   FHistory := TList<TChatMessage>.Create;
+  FNetworkGrant := TNetworkGrant.Create;
   FLife := TLifetime.Create;
 end;
 
@@ -260,6 +279,7 @@ destructor TChatService.Destroy;
 begin
   Detach(True);
   FLife.Kill;
+  FNetworkGrant.Free;
   FHistory.Free;
   inherited;
 end;
@@ -280,6 +300,12 @@ begin
   ARequest.Finalized := True;
   if FActive = ARequest then
     FActive := nil;
+  // Открытый вопрос про интернет теряет силу вместе с запросом: билет закрывается отказом, окно убирается
+  if ARequest.Approval <> nil then
+  begin
+    ARequest.Approval.Expire;
+    ARequest.Approval := nil;
+  end;
 
   LRun.TotalMs := ARequest.Watch.ElapsedMilliseconds;
   LRun.FirstTextMs := ARequest.FirstTextMs;
@@ -314,6 +340,71 @@ begin
 
   if not ARequest.Detached then
     ARequest.OnDone(AFinish, LError);
+end;
+
+function TChatService.AskNetwork(ARequest: TChatRequest; ALife: ILifetime; const ACode: string): Boolean;
+const
+  ANSWER_TIMEOUT_MS = 60000;
+  POLL_MS = 200;
+var
+  LTicket: IApprovalTicket;
+  LConversationId: Int64;
+  LWaited: Integer;
+begin
+  LTicket := TApprovalTicket.Create;
+  LConversationId := ARequest.ConversationId;
+  TThread.Queue(nil,
+    procedure
+    begin
+      if (not ALife.Alive) or ARequest.Finalized or ARequest.Detached then
+      begin
+        LTicket.Expire;
+        Exit;
+      end;
+      // Для этого диалога разрешение уже дано
+      if FNetworkGrant.Allows(LConversationId) then
+      begin
+        LTicket.Decide(ndDialog);
+        Exit;
+      end;
+      if not Assigned(FOnNetworkRequest) then
+      begin
+        LTicket.Expire;
+        Exit;
+      end;
+      ARequest.Approval := LTicket;
+      ARequest.OnStatus(SNetworkWaiting);
+      FOnNetworkRequest(ACode,
+        procedure(ADecision: TNetworkDecision)
+        var
+          LAccepted: Boolean;
+        begin
+          // Решение принимает только ещё действующий билет; завершение или отмена запроса закрывают его синхронно
+          // (CompleteRequest), поэтому «принято» означает и «запрос действует». «На диалог» запоминаем только после
+          // принятого решения; поздний выбор после таймаута или отмены ничего не сохраняет. К объекту запроса здесь
+          // не обращаемся: к моменту позднего нажатия он уже может быть освобождён.
+          LAccepted := LTicket.Decide(ADecision);
+          if ALife.Alive then
+            FNetworkGrant.Remember(LAccepted, ADecision, True, LConversationId);
+        end,
+        procedure(ADismiss: TProc)
+        begin
+          LTicket.SetDismiss(ADismiss);
+        end);
+    end);
+
+  LWaited := 0;
+  while not LTicket.Wait(POLL_MS) do
+  begin
+    Inc(LWaited, POLL_MS);
+    if (LWaited >= ANSWER_TIMEOUT_MS) or ARequest.Client.IsCancelled then
+    begin
+      // закрывает билет и убирает окно вопроса
+      LTicket.Expire;
+      Break;
+    end;
+  end;
+  Result := LTicket.Decision in [ndOnce, ndDialog];
 end;
 
 procedure TChatService.Detach(ASkipSave: Boolean);
@@ -378,6 +469,7 @@ begin
     Detach(True);
   if AId = FConversationId then
     NewConversation;
+  FNetworkGrant.Forget(AId);
   FRepository.DeleteConversation(AId);
 end;
 
@@ -763,6 +855,8 @@ begin
       LImageCount: Integer;
       LCode: string;
       LCodeCount: Integer;
+      LWantNetwork: Boolean;
+      LAllowNetwork: Boolean;
       LCodeResult: TSandboxResult;
       LPdfTitle: string;
       LPdfContent: string;
@@ -914,26 +1008,36 @@ begin
                 else
                 begin
                   Inc(LCodeCount);
-                  TThread.Queue(nil,
-                    procedure
-                    begin
-                      if (not LLife.Alive) or LRequest.Finalized or LRequest.Detached then
-                        Exit;
-                      LRequest.OnStatus(SRunning);
-                    end);
-                  try
-                    LCodeResult := LSandbox.Run(LCode);
-                    if LCodeResult.Cancelled then
-                      LToolText := 'Выполнение отменено.'
-                    else
-                    begin
-                      LToolText := FormatSandboxResult(LCodeResult);
-                      // Код и вывод показываются в чате и сохраняются вместе с ответом
-                      LDelta(FormatSandboxBlock(LCode, LCodeResult));
+                  // Интернет коду даёт только пользователь: модель лишь просит, решение принимается в приложении
+                  LWantNetwork := ExtractSandboxNetwork(LCall.Arguments);
+                  LAllowNetwork := False;
+                  if LWantNetwork then
+                    LAllowNetwork := AskNetwork(LRequest, LLife, LCode);
+                  if LWantNetwork and not LAllowNetwork then
+                    LToolText := SNetworkDenied
+                  else
+                  begin
+                    TThread.Queue(nil,
+                      procedure
+                      begin
+                        if (not LLife.Alive) or LRequest.Finalized or LRequest.Detached then
+                          Exit;
+                        LRequest.OnStatus(SRunning);
+                      end);
+                    try
+                      LCodeResult := LSandbox.Run(LCode, LAllowNetwork);
+                      if LCodeResult.Cancelled then
+                        LToolText := 'Выполнение отменено.'
+                      else
+                      begin
+                        LToolText := FormatSandboxResult(LCodeResult);
+                        // Код и вывод показываются в чате и сохраняются вместе с ответом
+                        LDelta(FormatSandboxBlock(LCode, LCodeResult));
+                      end;
+                    except
+                      on E: Exception do
+                        LToolText := SCodeError + E.Message;
                     end;
-                  except
-                    on E: Exception do
-                      LToolText := SCodeError + E.Message;
                   end;
                 end;
               end

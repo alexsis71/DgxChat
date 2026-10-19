@@ -71,6 +71,28 @@ def check_token():
             proc.kill()
 
 
+def check_network_modes():
+    """Сеть контейнеру даётся только по режиму сервера и (в режиме on-request) по запросу клиента."""
+    import argparse
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("sandbox_server", SERVER)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    def runner(**kw):
+        base = dict(concurrency=1, unsafe_local=True, network_name="dgx-sandbox-net",
+                    allow_network=False, network_on_request=False)
+        base.update(kw)
+        return mod.Runner(argparse.Namespace(**base))
+
+    off, always, on_request = runner(), runner(allow_network=True), runner(network_on_request=True)
+    assert off.network_for(False) == "none" and off.network_for(True) == "none", "без флагов сети нет, даже по запросу"
+    assert always.network_for(False) == "dgx-sandbox-net" and always.network_for(True) == "dgx-sandbox-net"
+    assert on_request.network_for(False) == "none", "on-request без запроса — без сети"
+    assert on_request.network_for(True) == "dgx-sandbox-net", "on-request с запросом — сеть"
+
+
 def check_output_limits():
     """Вывод читается порциями и не копится в памяти сервера (раньше communicate() держал его целиком)."""
     import argparse
@@ -120,6 +142,7 @@ def check_output_limits():
 
 def main():
     check_token()
+    check_network_modes()
     check_output_limits()
     proc = subprocess.Popen([sys.executable, str(SERVER), "--unsafe-local", "--port", str(PORT),
                              "--timeout", "2"])

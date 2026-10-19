@@ -34,12 +34,17 @@ type
     DurationMs: Integer;
     /// <summary>Выполнение отменено пользователем: результата нет.</summary>
     Cancelled: Boolean;
+    /// <summary>Модель просила интернет для этого запуска (и пользователь разрешил).</summary>
+    NetworkRequested: Boolean;
+    /// <summary>Контейнер реально был с сетью (решает сервер: режим --network-on-request или --allow-network).</summary>
+    Network: Boolean;
   end;
 
   ICodeSandbox = interface
     ['{3F1D8A52-9C47-4B0E-A6D1-7E2B5C90F418}']
     /// <summary>Выполняет Python-код на сервере (вызывается из рабочего потока).</summary>
-    function Run(const ACode: string): TSandboxResult;
+    /// <summary>ANetwork — просьба дать коду интернет; сервер вправе отказать (см. TSandboxResult.Network).</summary>
+    function Run(const ACode: string; ANetwork: Boolean): TSandboxResult;
     procedure Cancel;
   end;
 

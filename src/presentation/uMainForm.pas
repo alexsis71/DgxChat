@@ -33,6 +33,7 @@ uses
   uChatModels,
   uChatInterfaces,
   uChatService,
+  uApprovalTicket,
   uLifetime,
   uChatView;
 
@@ -115,6 +116,8 @@ type
       const AThinkingOverride: string = '');
     procedure HideKeyboard;
     procedure OpenImage(const ABase64: string);
+    procedure AskNetworkApproval(const ACode: string; ADecide: TProc<TNetworkDecision>;
+      ARegisterDismiss: TProc<TProc>);
     procedure PhotoClick(Sender: TObject);
     procedure TakeFromCamera;
     procedure TakeFromLibrary;
@@ -145,6 +148,7 @@ uses
   uChatVision,
   uImageGeneration,
   uImagePreview,
+  uNetworkApprovalForm,
   uSqliteChatRepository,
   uNullChatRepository,
   uFileExport,
@@ -249,6 +253,12 @@ begin
   FService := TChatService.Create(FStore, LRepository);
   BuildUi;
   FView := TChatView.Create(FScroll);
+  // Модель просит интернет для кода: решает пользователь (на диалог, один раз или отказ)
+  FService.OnNetworkRequest :=
+    procedure(const ACode: string; ADecide: TProc<TNetworkDecision>; ARegisterDismiss: TProc<TProc>)
+    begin
+      AskNetworkApproval(ACode, ADecide, ARegisterDismiss);
+    end;
   FView.OnOpenImage :=
     procedure(ABase64: string)
     begin
@@ -1060,6 +1070,39 @@ begin
     on E: Exception do
       ShowMessage('Не удалось открыть файл: ' + E.Message);
   end;
+end;
+
+procedure TfrmMain.AskNetworkApproval(const ACode: string; ADecide: TProc<TNetworkDecision>;
+  ARegisterDismiss: TProc<TProc>);
+var
+  LForm: TfrmNetworkApproval;
+  LDecide: TProc<TNetworkDecision>;
+  LClosed: Boolean;
+begin
+  LDecide := ADecide;
+  LClosed := False;
+  HideKeyboard;
+  LForm := TfrmNetworkApproval.CreateApproval(Self, ACode);
+  // Если запрос истёк (60 с без ответа) или отменён, пока окно открыто, сервис просит закрыть его: иначе поздний
+  // выбор «Разрешить» висел бы без последствий, но вводил бы в заблуждение
+  ARegisterDismiss(
+    procedure
+    begin
+      if not LClosed then
+        LForm.ModalResult := mrCancel;
+    end);
+  ShowModalAndFree(LForm,
+    procedure(AResult: TModalResult)
+    begin
+      LClosed := True;
+      // Закрытие окна кнопкой «Назад» — отказ; после таймаута или отмены билет уже закрыт и решение игнорируется
+      if AResult = mrYes then
+        LDecide(ndDialog)
+      else if AResult = mrOk then
+        LDecide(ndOnce)
+      else
+        LDecide(ndDeny);
+    end);
 end;
 
 procedure TfrmMain.OpenImage(const ABase64: string);

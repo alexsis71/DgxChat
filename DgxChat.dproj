@@ -146,6 +146,7 @@
         <DCCReference Include="src\shared\uImageGeneration.pas"/>
         <DCCReference Include="src\repository\uSdImageClient.pas"/>
         <DCCReference Include="src\shared\uMarkdown.pas"/>
+        <DCCReference Include="src\shared\uApprovalTicket.pas"/>
         <DCCReference Include="src\interfaces\uChatInterfaces.pas"/>
         <DCCReference Include="src\shared\uChatSettingsStore.pas"/>
         <DCCReference Include="src\repository\uOpenAiChatClient.pas"/>
@@ -161,6 +162,7 @@
         <DCCReference Include="src\presentation\uMdText.pas"/>
         <DCCReference Include="src\presentation\uChatView.pas"/>
         <DCCReference Include="src\presentation\uImagePreview.pas"/>
+        <DCCReference Include="src\presentation\uNetworkApprovalForm.pas"/>
         <DCCReference Include="src\presentation\uListForm.pas">
             <Form>frmList</Form>
             <FormType>fmx</FormType>
