@@ -117,6 +117,7 @@ type
     procedure TakeFromFile;
     procedure AttachPdf;
     procedure OpenFile(const AName, ABase64: string);
+    procedure OpenCode(const AName, AText: string);
     procedure PhotoTaken(Image: TBitmap);
     procedure PhotoFailed(AFailureCause: TTakingFailureCause);
     procedure PhotoCancelled;
@@ -252,6 +253,11 @@ begin
     procedure(ABase64: string)
     begin
       OpenImage(ABase64);
+    end;
+  FView.OnOpenCode :=
+    procedure(AName: string; AText: string)
+    begin
+      OpenCode(AName, AText);
     end;
   FView.OnOpenFile :=
     procedure(AName: string; ABase64: string)
@@ -992,6 +998,17 @@ begin
       SetPhotoBusy(False);
       ShowMessage(AMessage);
     end);
+end;
+
+procedure TfrmMain.OpenCode(const AName, AText: string);
+begin
+  try
+    // Код отдаётся как есть, в UTF-8: на телефоне — «Поделиться», на ПК — «Сохранить»
+    ExportFile(FScroll, TEncoding.UTF8.GetBytes(AText), AName, 'Код|*' + ExtractFileExt(AName));
+  except
+    on E: Exception do
+      ShowMessage('Не удалось отдать код: ' + E.Message);
+  end;
 end;
 
 procedure TfrmMain.OpenFile(const AName, ABase64: string);

@@ -17,15 +17,45 @@ type
   end;
 
   /// <summary>Результат разбора: обычный текст без разметки и список оформленных фрагментов.</summary>
+  /// <summary>Длинный блок кода, скрытый в тексте: его можно отдать пользователем файлом.</summary>
+  TMdHiddenBlock = record
+    Language: string;
+    Text: string;
+  end;
+
   TMarkdownDoc = record
     Text: string;
     Spans: TArray<TMdSpan>;
+    /// <summary>Блоки кода, которые не поместились на экран и заменены в тексте строкой «Код скрыт».</summary>
+    Hidden: TArray<TMdHiddenBlock>;
   end;
 
 /// <summary>Разбирает markdown, который обычно выдаёт модель: заголовки, списки, цитаты, таблицы, блоки кода,
 /// **жирный**, *курсив*, `код`, ~~зачёркнутый~~, [ссылки](url). Незакрытая разметка (ответ ещё печатается)
 /// остаётся буквальным текстом, незакрытый блок кода считается кодом до конца.</summary>
 function ParseMarkdown(const ASource: string): TMarkdownDoc;
+
+/// <summary>Файл со скрытым кодом одного языка (или явно текстовый документ для неизвестных языков).</summary>
+type
+  THiddenCodeFile = record
+    Name: string;
+    Text: string;
+    constructor Create(const AName, AText: string);
+  end;
+
+/// <summary>Имена файлов для скрытых блоков, по одному на язык (code.py, code.sql, …) в порядке появления.</summary>
+function HiddenCodeFileNames(const ADoc: TMarkdownDoc): TArray<string>;
+/// <summary>Файлы со скрытым кодом. Блоки разных языков НЕ смешиваются: у каждого расширения свой файл. Несколько блоков
+/// одного языка идут в один файл с комментариями-разделителями; неизвестные языки собираются в code.txt с заголовками.</summary>
+function BuildHiddenCodeFiles(const ADoc: TMarkdownDoc): TArray<THiddenCodeFile>;
+
+const
+  /// <summary>Блок кода с указанным языком длиннее этого (строк или символов) скрывается: примерно один экран телефона.</summary>
+  CODE_INLINE_MAX_LINES = 25;
+  CODE_INLINE_MAX_CHARS = 1800;
+  /// <summary>Блок без языка (обычно вывод программы) длиннее этого показывается только началом.</summary>
+  OUTPUT_INLINE_MAX_LINES = 30;
+  OUTPUT_PREVIEW_LINES = 12;
 
 implementation
 
@@ -41,6 +71,7 @@ type
   private
     FText: TStringBuilder;
     FSpans: TList<TMdSpan>;
+    FHidden: TList<TMdHiddenBlock>;
     FLineOpen: Boolean;
     FLastBlank: Boolean;
     procedure AddRun(const AText: string; AStyles: TMdStyles; AHeading: Integer; const AUrl: string);
@@ -50,6 +81,7 @@ type
     function TryLink(const S: string; AIndex: Integer; out ALabel, AUrl: string; out ANext: Integer): Boolean;
     function FindCloser(const S, AMarker: string; AFrom: Integer): Integer;
     procedure EmitTable(const ARows: TArray<TArray<string>>);
+    procedure EmitFence(const AInfo: string; const ALines: TArray<string>);
   public
     constructor Create;
     destructor Destroy; override;
@@ -85,6 +117,37 @@ begin
   for LTag in TAGS do
     if SameText(Copy(S, AIndex, Length(LTag)), LTag) then
       Exit(Length(LTag));
+end;
+
+/// <summary>Открывающее ограждение блока кода: три и больше «`» или «~» подряд. Информационная строка («python») идёт
+/// после них; у «`»-ограждения в ней не может быть «`» (иначе это обычная строка с инлайн-кодом).</summary>
+function ParseFenceOpen(const ATrim: string; out AChar: Char; out ALength: Integer; out AInfo: string): Boolean;
+begin
+  Result := False;
+  ALength := 0;
+  AInfo := '';
+  if (ATrim = '') or not CharInSet(ATrim[1], ['`', '~']) then
+    Exit;
+  AChar := ATrim[1];
+  while (ALength < Length(ATrim)) and (ATrim[ALength + 1] = AChar) do
+    Inc(ALength);
+  if ALength < 3 then
+    Exit;
+  AInfo := Trim(Copy(ATrim, ALength + 1, MaxInt));
+  if (AChar = '`') and (Pos('`', AInfo) > 0) then
+    Exit;
+  Result := True;
+end;
+
+/// <summary>Закрывающее ограждение: тот же символ, не короче открывающего и после него только пробелы.</summary>
+function IsFenceClose(const ATrim: string; AChar: Char; ALength: Integer): Boolean;
+var
+  LCount: Integer;
+begin
+  LCount := 0;
+  while (LCount < Length(ATrim)) and (ATrim[LCount + 1] = AChar) do
+    Inc(LCount);
+  Result := (LCount >= ALength) and (LCount = Length(ATrim));
 end;
 
 function IsWordChar(AChar: Char): Boolean;
@@ -156,10 +219,12 @@ begin
   inherited Create;
   FText := TStringBuilder.Create;
   FSpans := TList<TMdSpan>.Create;
+  FHidden := TList<TMdHiddenBlock>.Create;
 end;
 
 destructor TMdBuilder.Destroy;
 begin
+  FHidden.Free;
   FSpans.Free;
   FText.Free;
   inherited;
@@ -410,6 +475,57 @@ begin
   Flush;
 end;
 
+procedure TMdBuilder.EmitFence(const AInfo: string; const ALines: TArray<string>);
+var
+  LLanguage: string;
+  LSpace: Integer;
+  LChars: Integer;
+  LIndex: Integer;
+  LBlock: TMdHiddenBlock;
+begin
+  // язык — первое слово после ```: «python», «py title=…» и т. п.
+  LLanguage := Trim(AInfo);
+  LSpace := Pos(' ', LLanguage);
+  if LSpace > 0 then
+    LLanguage := Copy(LLanguage, 1, LSpace - 1);
+  LLanguage := LowerCase(LLanguage);
+
+  LChars := 0;
+  for LIndex := 0 to High(ALines) do
+    Inc(LChars, Length(ALines[LIndex]) + 1);
+
+  // Длинный код в чате не нужен: оставляем строку-заметку, а сам код отдаётся файлом (см. BuildHiddenCodeFiles)
+  if (LLanguage <> '') and ((Length(ALines) > CODE_INLINE_MAX_LINES) or (LChars > CODE_INLINE_MAX_CHARS)) then
+  begin
+    LBlock.Language := LLanguage;
+    LBlock.Text := string.Join(#10, ALines);
+    FHidden.Add(LBlock);
+    NewLine;
+    AddRun(Format('▸ Код скрыт: %d строк, он в файле ниже', [Length(ALines)]), [msMuted, msItalic], 0, '');
+    Exit;
+  end;
+
+  // Длинный вывод без языка: только начало, остальное доступно через «Копировать»
+  if (LLanguage = '') and (Length(ALines) > OUTPUT_INLINE_MAX_LINES) then
+  begin
+    for LIndex := 0 to OUTPUT_PREVIEW_LINES - 1 do
+    begin
+      NewLine;
+      AddRun(ALines[LIndex].Replace(#9, '    '), [msCode], 0, '');
+    end;
+    NewLine;
+    AddRun(Format('… ещё %d строк (полный текст копируется долгим нажатием)', [Length(ALines) - OUTPUT_PREVIEW_LINES]),
+      [msMuted, msItalic], 0, '');
+    Exit;
+  end;
+
+  for LIndex := 0 to High(ALines) do
+  begin
+    NewLine;
+    AddRun(ALines[LIndex].Replace(#9, '    '), [msCode], 0, '');
+  end;
+end;
+
 procedure TMdBuilder.EmitTable(const ARows: TArray<TArray<string>>);
 var
   LWidths: TArray<Integer>;
@@ -472,7 +588,10 @@ var
   LIndex: Integer;
   LLine: string;
   LTrim: string;
-  LInFence: Boolean;
+  LFenceChar: Char;
+  LFenceLength: Integer;
+  LFenceInfo: string;
+  LFenceLines: TArray<string>;
   LLevel: Integer;
   LContent: string;
   LIndent: Integer;
@@ -483,25 +602,25 @@ var
 begin
   LSource := ASource.Replace(#13#10, #10).Replace(#13, #10);
   LLines := LSource.Split([#10]);
-  LInFence := False;
   LIndex := 0;
   while LIndex < Length(LLines) do
   begin
     LLine := LLines[LIndex];
     LTrim := Trim(LLine);
 
-    // ограждение блока кода
-    if LTrim.StartsWith('```') or LTrim.StartsWith('~~~') then
+    // ограждение блока кода: собираем строки до закрывающего ограждения (или до конца текста — ответ ещё печатается)
+    if ParseFenceOpen(LTrim, LFenceChar, LFenceLength, LFenceInfo) then
     begin
-      LInFence := not LInFence;
+      LFenceLines := nil;
       Inc(LIndex);
-      Continue;
-    end;
-    if LInFence then
-    begin
-      NewLine;
-      AddRun(LLine.Replace(#9, '    '), [msCode], 0, '');
-      Inc(LIndex);
+      while (LIndex < Length(LLines)) and not IsFenceClose(Trim(LLines[LIndex]), LFenceChar, LFenceLength) do
+      begin
+        LFenceLines := LFenceLines + [LLines[LIndex]];
+        Inc(LIndex);
+      end;
+      if LIndex < Length(LLines) then
+        Inc(LIndex);
+      EmitFence(LFenceInfo, LFenceLines);
       Continue;
     end;
 
@@ -600,10 +719,109 @@ begin
 
   // Хвостовые переводы строк не нужны (в фрагментах их нет)
   Result.Text := FText.ToString.TrimRight([#10]);
+  Result.Hidden := FHidden.ToArray;
   Result.Spans := nil;
   for LSpan in FSpans do
     if LSpan.Start + LSpan.Length <= Length(Result.Text) then
       Result.Spans := Result.Spans + [LSpan];
+end;
+
+constructor THiddenCodeFile.Create(const AName, AText: string);
+begin
+  Name := AName;
+  Text := AText;
+end;
+
+procedure LanguageFileInfo(const ALanguage: string; out AExtension, ACommentPrefix: string);
+begin
+  AExtension := 'txt';
+  ACommentPrefix := '# ';
+  if (ALanguage = 'python') or (ALanguage = 'py') or (ALanguage = 'python3') then
+    AExtension := 'py'
+  else if (ALanguage = 'javascript') or (ALanguage = 'js') then
+  begin
+    AExtension := 'js';
+    ACommentPrefix := '// ';
+  end
+  else if (ALanguage = 'typescript') or (ALanguage = 'ts') then
+  begin
+    AExtension := 'ts';
+    ACommentPrefix := '// ';
+  end
+  else if (ALanguage = 'pascal') or (ALanguage = 'delphi') then
+  begin
+    AExtension := 'pas';
+    ACommentPrefix := '// ';
+  end
+  else if ALanguage = 'sql' then
+  begin
+    AExtension := 'sql';
+    ACommentPrefix := '-- ';
+  end
+  else if (ALanguage = 'bash') or (ALanguage = 'sh') or (ALanguage = 'shell') then
+    AExtension := 'sh';
+end;
+
+function HiddenCodeFileNames(const ADoc: TMarkdownDoc): TArray<string>;
+var
+  LIndex: Integer;
+  LExtension: string;
+  LPrefix: string;
+  LName: string;
+begin
+  Result := nil;
+  for LIndex := 0 to High(ADoc.Hidden) do
+  begin
+    LanguageFileInfo(ADoc.Hidden[LIndex].Language, LExtension, LPrefix);
+    LName := 'code.' + LExtension;
+    if not MatchText(LName, Result) then
+      Result := Result + [LName];
+  end;
+end;
+
+function BuildHiddenCodeFiles(const ADoc: TMarkdownDoc): TArray<THiddenCodeFile>;
+var
+  LNames: TArray<string>;
+  LFile: Integer;
+  LIndex: Integer;
+  LExtension: string;
+  LPrefix: string;
+  LTotal: Integer;
+  LNumber: Integer;
+  LText: string;
+begin
+  Result := nil;
+  LNames := HiddenCodeFileNames(ADoc);
+  for LFile := 0 to High(LNames) do
+  begin
+    // блоки этого файла: тот же расширение; номер блока считаем внутри файла
+    LTotal := 0;
+    for LIndex := 0 to High(ADoc.Hidden) do
+    begin
+      LanguageFileInfo(ADoc.Hidden[LIndex].Language, LExtension, LPrefix);
+      if 'code.' + LExtension = LNames[LFile] then
+        Inc(LTotal);
+    end;
+    LText := '';
+    LNumber := 0;
+    for LIndex := 0 to High(ADoc.Hidden) do
+    begin
+      LanguageFileInfo(ADoc.Hidden[LIndex].Language, LExtension, LPrefix);
+      if 'code.' + LExtension <> LNames[LFile] then
+        Continue;
+      Inc(LNumber);
+      // при нескольких блоках каждый получает заголовок-комментарий, чтобы файл читался как есть
+      if LTotal > 1 then
+      begin
+        if LNumber > 1 then
+          LText := LText + #10;
+        LText := LText + LPrefix + Format('----- Блок %d из %d (%s) -----', [LNumber, LTotal,
+          ADoc.Hidden[LIndex].Language]) + #10;
+      end;
+      LText := LText + ADoc.Hidden[LIndex].Text + #10;
+    end;
+    Result := Result + [THiddenCodeFile.Create(LNames[LFile], LText)];
+  end;
 end;
 
 function ParseMarkdown(const ASource: string): TMarkdownDoc;

@@ -32,6 +32,10 @@ type
     ImageBase64: string;
     /// <summary>Кнопка файла, созданного ассистентом (PDF).</summary>
     FileButton: TRectangle;
+    /// <summary>Кнопка «[Код] code.py — открыть»: длинный код из текста ответа отдаётся файлом.</summary>
+    CodeButtons: TArray<TRectangle>;
+    /// <summary>Имена файлов кнопок через «|»: по ним понимаем, что набор кнопок изменился.</summary>
+    CodeNames: string;
     FileName: string;
     FileBase64: string;
     Progress: TProgressBar;
@@ -58,11 +62,14 @@ type
     FOnCopy: TProc<string>;
     FOnOpenImage: TProc<string>;
     FOnOpenFile: TProc<string, string>;
+    FOnOpenCode: TProc<string, string>;
     FLastCopyTick: UInt64;
     FLife: ILifetime;
     FScrollPending: Boolean;
     FTapPoint: TPointF;
     procedure ImageClick(Sender: TObject);
+    procedure CodeClick(Sender: TObject);
+    procedure UpdateCodeButton(ABubble: TChatBubble);
     procedure FileClick(Sender: TObject);
     procedure CopyBubble(Sender: TObject);
     procedure BubbleDblClick(Sender: TObject);
@@ -96,6 +103,8 @@ type
     property OnOpenImage: TProc<string> read FOnOpenImage write FOnOpenImage;
     /// <summary>Нажатие на кнопку файла: имя и содержимое в base64.</summary>
     property OnOpenFile: TProc<string, string> read FOnOpenFile write FOnOpenFile;
+    /// <summary>Нажатие на «[Код] …»: вызывается с именем файла и текстом скрытого кода.</summary>
+    property OnOpenCode: TProc<string, string> read FOnOpenCode write FOnOpenCode;
     /// <summary>Долгое нажатие или двойной тап (двойной клик на ПК) по пузырю: передаёт его текст для копирования.</summary>
     property OnCopy: TProc<string> read FOnCopy write FOnCopy;
   end;
@@ -212,6 +221,12 @@ begin
   begin
     LBubbleW := Min(LBubbleMax, Max(LBubbleW, 240));
     LBubbleH := LBubbleH + FILE_BUTTON_HEIGHT + EXTRA_GAP;
+  end;
+
+  if Length(ABubble.CodeButtons) > 0 then
+  begin
+    LBubbleW := Min(LBubbleMax, Max(LBubbleW, 240));
+    LBubbleH := LBubbleH + Length(ABubble.CodeButtons) * (FILE_BUTTON_HEIGHT + EXTRA_GAP);
   end;
 
   if (ABubble.Progress <> nil) and ABubble.Progress.Visible then
@@ -356,6 +371,7 @@ begin
 
   FItems.Add(Result);
   LayoutBubble(Result);
+  UpdateCodeButton(Result);
   ScrollToEnd;
 end;
 
@@ -365,6 +381,7 @@ begin
     Exit;
   ABubble.Txt.Text := AText;
   LayoutBubble(ABubble);
+  UpdateCodeButton(ABubble);
   ScrollToEnd;
 end;
 
@@ -372,6 +389,53 @@ procedure TChatView.ImageClick(Sender: TObject);
 begin
   if Assigned(FOnOpenImage) then
     FOnOpenImage(TChatBubble((Sender as TImage).TagObject).ImageBase64);
+end;
+
+procedure TChatView.CodeClick(Sender: TObject);
+var
+  LButton: TRectangle;
+  LBubble: TChatBubble;
+  LName: string;
+  LText: string;
+begin
+  LButton := Sender as TRectangle;
+  LBubble := TChatBubble(LButton.TagObject);
+  LText := LBubble.Txt.HiddenCodeFile(StrToIntDef(LButton.TagString, 0), LName);
+  if Assigned(FOnOpenCode) and (LText <> '') then
+    FOnOpenCode(LName, LText);
+end;
+
+procedure TChatView.UpdateCodeButton(ABubble: TChatBubble);
+var
+  LNames: TArray<string>;
+  LKey: string;
+  LIndex: Integer;
+  LButton: TRectangle;
+begin
+  // Вызывается после каждого изменения текста: пересоздаём кнопки, только если изменился набор файлов
+  LNames := nil;
+  if ABubble.Txt.HasHiddenCode then
+    LNames := ABubble.Txt.HiddenCodeFileNames;
+  LKey := string.Join('|', LNames);
+  if LKey = ABubble.CodeNames then
+    Exit;
+  ABubble.CodeNames := LKey;
+  for LButton in ABubble.CodeButtons do
+    LButton.Free;
+  ABubble.CodeButtons := nil;
+  for LIndex := 0 to High(LNames) do
+  begin
+    LButton := CreateButton(ABubble.Box, '', clrPanel2, clrAccent2, CodeClick);
+    LButton.Align := TAlignLayout.Top;
+    LButton.Height := FILE_BUTTON_HEIGHT;
+    LButton.Margins.Rect := TRectF.Create(BUBBLE_PADDING, EXTRA_GAP, BUBBLE_PADDING, 0);
+    LButton.HitTest := True;
+    LButton.TagObject := ABubble;
+    LButton.TagString := IntToStr(LIndex);
+    ButtonText(LButton).Text := '[Код] ' + LNames[LIndex] + '  —  открыть';
+    ABubble.CodeButtons := ABubble.CodeButtons + [LButton];
+  end;
+  LayoutBubble(ABubble);
 end;
 
 procedure TChatView.FileClick(Sender: TObject);

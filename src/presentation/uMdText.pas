@@ -47,6 +47,12 @@ type
     procedure Measure(AMaxWidth: Single; out AWidth, AHeight: Single);
     /// <summary>Ссылка под точкой (координаты контрола) или пустая строка.</summary>
     function LinkAt(const APoint: TPointF): string;
+    /// <summary>Есть ли в тексте скрытые длинные блоки кода (они отдаются файлом).</summary>
+    function HasHiddenCode: Boolean;
+    /// <summary>Имена файлов со скрытым кодом: по одному на язык (code.py, code.sql, …).</summary>
+    function HiddenCodeFileNames: TArray<string>;
+    /// <summary>Текст файла с номером AIndex из HiddenCodeFileNames.</summary>
+    function HiddenCodeFile(AIndex: Integer; out AFileName: string): string;
     property Text: string read FSource write SetText;
     property Color: TAlphaColor read FColor write SetColor;
     property Font: TFont read FFont;
@@ -241,6 +247,35 @@ begin
   FLayout.TopLeft := TPointF.Create(0, 0);
   FLayout.Opacity := AbsoluteOpacity;
   FLayout.RenderLayout(Canvas);
+end;
+
+function TMdText.HasHiddenCode: Boolean;
+begin
+  if not FMarkdown then
+    Exit(False);
+  EnsureDoc;
+  Result := Length(FDoc.Hidden) > 0;
+end;
+
+function TMdText.HiddenCodeFileNames: TArray<string>;
+begin
+  EnsureDoc;
+  Result := uMarkdown.HiddenCodeFileNames(FDoc);
+end;
+
+function TMdText.HiddenCodeFile(AIndex: Integer; out AFileName: string): string;
+var
+  LFiles: TArray<THiddenCodeFile>;
+begin
+  Result := '';
+  AFileName := '';
+  EnsureDoc;
+  LFiles := BuildHiddenCodeFiles(FDoc);
+  if (AIndex >= 0) and (AIndex <= High(LFiles)) then
+  begin
+    AFileName := LFiles[AIndex].Name;
+    Result := LFiles[AIndex].Text;
+  end;
 end;
 
 function TMdText.LinkAt(const APoint: TPointF): string;
