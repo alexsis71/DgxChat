@@ -51,3 +51,4 @@ tests/vision-payload.json
 !resources/android/
 !resources/android/network_security_config.xml
 __pycache__/
+assets/dgx-chat-icon-v1.png
