@@ -14,6 +14,9 @@ uses
   FMX.Objects,
   FMX.Layouts,
   FMX.Edit,
+  FMX.Memo,
+  FMX.Memo.Types,
+  FMX.ScrollBox,
   uChatModels;
 
 type
@@ -28,7 +31,7 @@ type
     FUser: TEdit;
     FPassword: TEdit;
     FModel: TEdit;
-    FSystemPrompt: TEdit;
+    FSystemPrompt: TMemo;
     FSearchToggle: TRectangle;
     FCodeToggle: TRectangle;
     FSearchOn: Boolean;
@@ -41,6 +44,7 @@ type
     procedure SaveClick(Sender: TObject);
     procedure FormResized(Sender: TObject);
     function AddField(const APrompt: string; APassword: Boolean): TEdit;
+    function AddMemo(const APrompt: string; AHeight: Single): TMemo;
     function AddToggle(AOnClick: TNotifyEvent): TRectangle;
     procedure UpdateToggles;
     procedure SearchToggleClick(Sender: TObject);
@@ -60,6 +64,10 @@ uses
   FMX.Dialogs,
   uChatUi,
   uImageGeneration;
+
+const
+  // Промпт на несколько абзацев: поле высокое и прокручивается внутри себя
+  SYSTEM_PROMPT_HEIGHT = 200;
 
 resourcestring
   SCaption = 'Настройки сервера';
@@ -102,7 +110,7 @@ begin
   FUser := AddField(SUserHint, False);
   FPassword := AddField(SPasswordHint, True);
   FModel := AddField(SModelHint, False);
-  FSystemPrompt := AddField(SSystemHint, False);
+  FSystemPrompt := AddMemo(SSystemHint, SYSTEM_PROMPT_HEIGHT);
   FSearchToggle := AddToggle(SearchToggleClick);
   FCodeToggle := AddToggle(CodeToggleClick);
 
@@ -154,6 +162,19 @@ begin
   UpdateToggles;
 end;
 
+function TfrmSettings.AddMemo(const APrompt: string; AHeight: Single): TMemo;
+var
+  LBox: TRectangle;
+begin
+  Inc(FFieldCount);
+  Result := CreateMemo(FScroll, APrompt);
+  LBox := Result.Parent as TRectangle;
+  LBox.Align := TAlignLayout.Top;
+  LBox.Height := AHeight;
+  LBox.Position.Y := 100 + FFieldCount;
+  LBox.Margins.Rect := TRectF.Create(12, 12, 12, 0);
+end;
+
 function TfrmSettings.AddField(const APrompt: string; APassword: Boolean): TEdit;
 var
   LBox: TRectangle;
@@ -199,7 +220,8 @@ begin
   Result.UserName := Trim(FUser.Text);
   Result.Password := FPassword.Text;
   Result.ModelName := Trim(FModel.Text);
-  Result.SystemPrompt := Trim(FSystemPrompt.Text);
+  // переводы строк приводим к одному виду: на Windows поле отдаёт CRLF
+  Result.SystemPrompt := Trim(FSystemPrompt.Text.Replace(#13#10, #10).Replace(#13, #10));
   Result.SearchEnabled := FSearchOn;
   Result.CodeEnabled := FCodeOn;
 end;
