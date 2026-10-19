@@ -1,0 +1,18 @@
+[Unit]
+Description=DGX Chat sandbox: docker network dgx-sandbox-net and firewall rules (LAN/localhost blocked)
+Documentation=file:///home/alex/dgx-sandbox/docs/CODE_SANDBOX.md
+# Правила живут в iptables и пропадают при перезагрузке; Docker создаёт цепочку DOCKER-USER при старте
+After=docker.service
+Requires=docker.service
+# При перезапуске Docker правила применяются заново
+PartOf=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# Скрипт установлен в /usr/local/sbin (владелец root): запускаемый от root файл не должен лежать в домашнем каталоге
+ExecStart=/usr/local/sbin/dgx-sandbox-network
+ExecStop=/usr/local/sbin/dgx-sandbox-network remove
+
+[Install]
+WantedBy=multi-user.target

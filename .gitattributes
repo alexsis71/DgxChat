@@ -1,0 +1,4 @@
+# Скрипты и юниты запускаются на Linux: только LF (иначе «bad interpreter»/код 127)
+*.sh text eol=lf
+tools/sandbox/systemd/* text eol=lf
+tools/sandbox/*.py text eol=lf
