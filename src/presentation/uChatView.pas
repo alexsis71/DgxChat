@@ -80,6 +80,7 @@ type
     FOnOpenAttachment: TProc<Int64, string>;
     FOnBubbleMenu: TProc<TBubbleMenuRequest>;
     FLastCopyTick: UInt64;
+    FLastMenuTick: UInt64;
     FLife: ILifetime;
     FScrollPending: Boolean;
     FTapPoint: TPointF;
@@ -327,7 +328,13 @@ var
   LBubble: TChatBubble;
   LRequest: TBubbleMenuRequest;
   LIndex: Integer;
+  LNow: UInt64;
 begin
+  // Долгое нажатие приходит как жест несколько раз подряд, а на ПК вместе с правой кнопкой: одно меню на нажатие
+  LNow := TThread.GetTickCount64;
+  if LNow - FLastMenuTick < 1000 then
+    Exit;
+  FLastMenuTick := LNow;
   // Без обработчика меню остаётся прежнее поведение: долгое нажатие копирует
   if not Assigned(FOnBubbleMenu) then
   begin

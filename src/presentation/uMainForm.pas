@@ -63,6 +63,10 @@ type
     FRunFiles: Boolean;
     /// <summary>В поле ввода правится последний вопрос: «Отправить» превращается в «Изменить».</summary>
     FEditing: Boolean;
+    /// <summary>Меню сообщения уже открыто или только что закрыто: долгое нажатие присылает жест не один раз, и без
+    /// этого поверх друг друга открывалось несколько окон меню (мерцание, закрытие только после нескольких нажатий).</summary>
+    FMenuOpen: Boolean;
+    FMenuBlockUntil: UInt64;
     FLife: ILifetime;
     FPhotoBusy: Boolean;
     FCameraAction: TTakePhotoFromCameraAction;
@@ -677,6 +681,9 @@ end;
 
 procedure TfrmMain.ResetChatView;
 begin
+  // Текст правки относился к вопросу прежнего диалога: при смене диалога поле очищаем (обычный черновик не трогаем)
+  if FEditing then
+    FInput.Text := '';
   FEditing := False;
   FService.ClearDocument;
   FService.ClearFiles;
@@ -1207,6 +1214,9 @@ var
   LEntries: TArray<TListEntry>;
   LText: string;
 begin
+  if FMenuOpen or (TThread.GetTickCount64 < FMenuBlockUntil) then
+    Exit;
+  FMenuOpen := True;
   LText := ARequest.Text;
   LEntries := [TListEntry.Create('copy', SMsgCopy, '', False)];
   // Повтор и правка — только пока ничего не генерируется
@@ -1224,6 +1234,9 @@ begin
     var
       LKey: string;
     begin
+      // Жест долгого нажатия и отпускание пальца могут прийти уже после закрытия: ещё немного новое меню не открываем
+      FMenuOpen := False;
+      FMenuBlockUntil := TThread.GetTickCount64 + 700;
       if AResult <> mrOk then
         Exit;
       LKey := LList.SelectedKey;
