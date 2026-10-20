@@ -20,7 +20,7 @@
 без swap, 1 CPU, `--pids-limit 64`, `--cap-drop ALL`, `no-new-privileges`, пользователь `nobody`.
 Таймаут 20 с (затем `docker kill`), вывод обрезается до 16 КБ, код до 64 КБ, не более 2 запусков
 одновременно (остальные получают 429). Python: stdlib, numpy, pandas, sympy, scipy, matplotlib, requests, beautifulsoup4, lxml,
-openpyxl, xlsxwriter, python-docx, pillow, pypdf, reportlab.
+openpyxl, xlsxwriter, xlrd (старые `.xls`), python-docx, pillow, pypdf, reportlab.
 
 ## Установка на DGX
 

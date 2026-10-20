@@ -95,7 +95,7 @@ const
   SANDBOX_TOOL_JSON =
     '{"type":"function","function":{"name":"run_python",' +
     '"description":"Execute Python 3 code in an isolated sandbox (~20 s limit, 512 MB, standard library plus numpy, pandas, sympy, scipy, ' +
-    'matplotlib, requests, beautifulsoup4, lxml, openpyxl, xlsxwriter, python-docx, pillow, pypdf, reportlab) and get its stdout/stderr. Outbound internet may be ' +
+    'matplotlib, requests, beautifulsoup4, lxml, openpyxl, xlsxwriter, xlrd for old .xls, python-docx, pillow, pypdf, reportlab) and get its stdout/stderr. Outbound internet may be ' +
     'granted: by default the code has NO internet. Set network=true ONLY when the code really needs it (downloading, scraping, requests); ' +
     'the user is then asked to approve and may refuse, in which case you get a message and should work without the network. ' +
     'Only public sites are reachable, never local/LAN addresses. ' +
