@@ -4,13 +4,19 @@
   POST /run          {"code": "..."}                -> результат выполнения Python
   POST /pdf/extract  {"pdf_base64": "..."}          -> {"pages", "text", "truncated"}
   POST /pdf/create   {"title": "...", "content": ""} -> {"pdf_base64", "pages"}
+  POST /fetch        {"url": "https://..."}         -> {"url", "title", "text", "truncated"} (страница как текст)
   GET  /health
+
+/run принимает {"files": [{"name", "b64"}]} (файлы кладутся в рабочий каталог контейнера) и возвращает
+{"files": [{"name", "size", "b64"}], "files_skipped": [...]} — новые и изменённые кодом файлы.
 
 Всё исполняется в одноразовом Docker-контейнере: без сети, с лимитами памяти/CPU/процессов,
 read-only корнем и маленьким tmpfs. Разбор и создание PDF — тоже в контейнере (без сети всегда).
 Флаг --allow-network (по умолчанию выключен) даёт ТОЛЬКО /run исходящий интернет через отдельную
 docker-сеть, LAN и localhost для которой закрывает setup_network.sh. Флаг --network-on-request даёт сеть
 только запросам с {"network": true} (приложение посылает его после согласия пользователя), остальным — нет.
+/fetch скачивает страницу в контейнере с сетью (--allow-network или --network-on-request: нужна та же сеть
+--network-name, где LAN и localhost закрыты); без этих флагов отвечает 503.
 Режим --unsafe-local выполняет всё без Docker и БЕЗ изоляции — только для отладки.
 
 Сервер слушает только то, что указано в --host (по умолчанию 127.0.0.1); публикуется через Caddy
@@ -49,6 +55,73 @@ MAX_CONTENT_BYTES = 200 * 1024
 PDF_TIMEOUT = 30.0
 WORKER_DIR = Path(__file__).resolve().parent / "worker"
 IMAGE_WORKER_DIR = "/opt/sandbox"
+# Файлы пользователя для кода: суммарно до 8 МБ (до base64) на запуск; в ответ — до 8 файлов и 8 МБ
+MAX_INPUT_FILES = 8
+MAX_INPUT_BYTES = 8 * 1024 * 1024
+MAX_OUTPUT_FILES = 8
+MAX_OUTPUT_FILE_BYTES = 6 * 1024 * 1024
+MAX_OUTPUT_TOTAL_BYTES = 8 * 1024 * 1024
+MAX_FILE_NAME = 200
+MAX_WALK_FILES = 300
+# Файлы выходят хвостом stdout (после маркера): хвост хранится отдельно, а в счёт «убегающего» вывода не идёт
+FILES_TAIL_BYTES = MAX_OUTPUT_TOTAL_BYTES * 4 // 3 + 512 * 1024
+MAX_RUN_BODY = MAX_CODE_BYTES * 2 + MAX_INPUT_BYTES * 3 // 2 + 64 * 1024
+FETCH_TIMEOUT = 25.0
+MAX_FETCH_RESULT_BYTES = 256 * 1024
+MAX_URL_LENGTH = 2000
+
+# Запускается внутри контейнера как `python -I -c BOOT`: кладёт файлы пользователя в рабочий каталог, выполняет код
+# отдельным процессом (stdout/stderr идут как раньше) и в конце печатает маркер с новыми/изменёнными файлами.
+BOOT = r"""
+import base64, json, os, stat, subprocess, sys
+req = json.loads(sys.stdin.buffer.read().decode("utf-8"))
+root = os.getcwd()
+before = {}
+for item in req.get("files") or []:
+    rel = "/".join(p for p in item["name"].replace("\\", "/").split("/") if p not in ("", ".", ".."))
+    if not rel:
+        continue
+    path = os.path.join(root, rel)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as handle:
+        handle.write(base64.b64decode(item["b64"]))
+    info = os.stat(path)
+    before[rel] = (info.st_size, info.st_mtime_ns)
+proc = subprocess.run([sys.executable, "-I", "-"], input=req["code"].encode("utf-8"))
+code = proc.returncode if proc.returncode >= 0 else 128 - proc.returncode
+found, skipped, total, seen = [], [], 0, 0
+for folder, dirs, names in os.walk(root):
+    dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d != "__pycache__")
+    for name in sorted(names):
+        if name.startswith("."):
+            continue
+        seen += 1
+        if seen > %(walk)d:
+            break
+        path = os.path.join(folder, name)
+        try:
+            info = os.lstat(path)
+        except OSError:
+            continue
+        if not stat.S_ISREG(info.st_mode):
+            continue
+        rel = os.path.relpath(path, root).replace(os.sep, "/")
+        if before.get(rel) == (info.st_size, info.st_mtime_ns):
+            continue
+        if info.st_size > %(file)d or total + info.st_size > %(total)d or len(found) >= %(count)d:
+            skipped.append({"name": rel, "size": info.st_size})
+            continue
+        with open(path, "rb") as handle:
+            data = handle.read()
+        total += len(data)
+        found.append({"name": rel, "size": len(data), "b64": base64.b64encode(data).decode("ascii")})
+sys.stdout.flush()
+block = "\n@@DGX-FILES:" + req["nonce"] + "@@\n" + json.dumps({"files": found, "skipped": skipped}) + "\n"
+sys.stdout.buffer.write(block.encode("utf-8"))
+sys.stdout.buffer.flush()
+sys.exit(code)
+""" % {"walk": MAX_WALK_FILES, "file": MAX_OUTPUT_FILE_BYTES, "total": MAX_OUTPUT_TOTAL_BYTES,
+       "count": MAX_OUTPUT_FILES}
 
 
 def clip(data: bytes, seen: int = -1, overflow: bool = False) -> str:
@@ -63,7 +136,39 @@ def clip(data: bytes, seen: int = -1, overflow: bool = False) -> str:
 
 
 ExecResult = collections.namedtuple(
-    "ExecResult", "out err timed_out returncode started seen_out seen_err overflow")
+    "ExecResult", "out err timed_out returncode started seen_out seen_err overflow tail")
+
+
+def safe_file_name(name):
+    """Относительный путь без «..», «.», пустых частей и обратных слэшей; пустая строка — имя непригодно."""
+    if not isinstance(name, str) or "\0" in name:
+        return ""
+    parts = [p for p in name.replace("\\", "/").split("/") if p not in ("", ".", "..")]
+    return "/".join(parts)[:MAX_FILE_NAME]
+
+
+def parse_input_files(raw):
+    """Проверяет файлы запроса. Возвращает (список, None) или (None, (статус, сообщение))."""
+    if raw is None:
+        return [], None
+    if not isinstance(raw, list) or len(raw) > MAX_INPUT_FILES:
+        return None, (413, "too many files")
+    result, total = {}, 0
+    for item in raw:
+        if not isinstance(item, dict) or not isinstance(item.get("b64"), str):
+            return None, (400, "bad file")
+        name = safe_file_name(item.get("name"))
+        if not name:
+            return None, (400, "bad file name")
+        try:
+            size = len(base64.b64decode(item["b64"], validate=True))
+        except (binascii.Error, ValueError):
+            return None, (400, "bad base64")
+        total += size
+        if total > MAX_INPUT_BYTES:
+            return None, (413, "files too large")
+        result[name] = {"name": name, "b64": item["b64"]}
+    return list(result.values()), None
 
 
 def classify(exit_code: int, timed_out: bool, overflow: bool = False) -> str:
@@ -86,16 +191,21 @@ class Runner:
 
     # ---- низкий уровень -------------------------------------------------------------------
     def _exec(self, cmd, stdin: bytes, timeout, on_timeout=None, cwd=None,
-              keep_out=MAX_OUTPUT_BYTES, keep_err=MAX_OUTPUT_BYTES, kill_after=MAX_STREAM_BYTES):
+              keep_out=MAX_OUTPUT_BYTES, keep_err=MAX_OUTPUT_BYTES, kill_after=MAX_STREAM_BYTES,
+              tail_keep=0, marker=b""):
         """Запускает процесс и читает stdout/stderr параллельно порциями.
 
         В памяти остаётся не больше keep_out/keep_err байт, остальное читается и выбрасывается (иначе
         communicate() копил бы весь вывод в процессе сервера, а лимит памяти контейнера буфер хоста не ограничивает).
         Если один из потоков превысил kill_after байт, процесс (и контейнер) убивается: overflow=True.
+        tail_keep > 0 — отдельно хранить последние байты stdout (там блок файлов после маркера);
+        marker — после его появления в stdout порог вывода растёт на tail_keep (блок файлов не считается «потоком»).
         """
         started = time.monotonic()
+        tree = cwd is not None  # только --unsafe-local передаёт cwd
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, cwd=cwd)
+                                stderr=subprocess.PIPE, cwd=cwd,
+                                start_new_session=tree and os.name != "nt")
         kill_lock = threading.Lock()
         killed = []
 
@@ -106,15 +216,27 @@ class Runner:
                 killed.append(True)
             if on_timeout:
                 on_timeout()
+            if tree:
+                # без Docker код выполняет дочерний процесс загрузчика: убиваем всё дерево, иначе он держит каналы
+                try:
+                    if os.name == "nt":
+                        subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True, timeout=15)
+                    else:
+                        import signal
+                        os.killpg(proc.pid, signal.SIGKILL)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
             try:
                 proc.kill()
             except OSError:
                 pass
 
-        sinks = {"out": {"chunks": [], "kept": 0, "seen": 0, "over": False},
-                 "err": {"chunks": [], "kept": 0, "seen": 0, "over": False}}
+        sinks = {"out": {"chunks": [], "kept": 0, "seen": 0, "over": False,
+                         "tail": collections.deque(), "tail_len": 0, "last": b"", "marked": False},
+                 "err": {"chunks": [], "kept": 0, "seen": 0, "over": False,
+                         "tail": collections.deque(), "tail_len": 0, "last": b"", "marked": False}}
 
-        def pump(stream, keep, sink):
+        def pump(stream, keep, sink, tail, limit, marker):
             while True:
                 data = stream.read1(READ_CHUNK)
                 if not data:
@@ -124,7 +246,16 @@ class Runner:
                     part = data[:keep - sink["kept"]]
                     sink["chunks"].append(part)
                     sink["kept"] += len(part)
-                if sink["seen"] > kill_after and not sink["over"]:
+                if tail:
+                    sink["tail"].append(data)
+                    sink["tail_len"] += len(data)
+                    while sink["tail_len"] - len(sink["tail"][0]) >= tail:
+                        sink["tail_len"] -= len(sink["tail"].popleft())
+                if marker and not sink["marked"]:
+                    window = sink["last"] + data
+                    sink["marked"] = marker in window
+                    sink["last"] = window[-len(marker):]
+                if sink["seen"] > limit + (tail if sink["marked"] else 0) and not sink["over"]:
                     sink["over"] = True
                     # Убиваем из отдельного потока, а сами продолжаем вычитывать и выбрасывать вывод: пока поток
                     # не вычитан, Docker не может остановить контейнер (docker kill в этом потоке повис бы).
@@ -142,8 +273,10 @@ class Runner:
                     pass
 
         threads = [
-            threading.Thread(target=pump, args=(proc.stdout, keep_out, sinks["out"]), daemon=True),
-            threading.Thread(target=pump, args=(proc.stderr, keep_err, sinks["err"]), daemon=True),
+            threading.Thread(target=pump, args=(proc.stdout, keep_out, sinks["out"], tail_keep, kill_after, marker),
+                             daemon=True),
+            threading.Thread(target=pump, args=(proc.stderr, keep_err, sinks["err"], 0, kill_after, b""),
+                             daemon=True),
             threading.Thread(target=feed, daemon=True),
         ]
         for t in threads:
@@ -161,7 +294,8 @@ class Runner:
             t.join(timeout=10)
         overflow = sinks["out"]["over"] or sinks["err"]["over"]
         return ExecResult(b"".join(sinks["out"]["chunks"]), b"".join(sinks["err"]["chunks"]), timed_out,
-                          proc.returncode, started, sinks["out"]["seen"], sinks["err"]["seen"], overflow)
+                          proc.returncode, started, sinks["out"]["seen"], sinks["err"]["seen"], overflow,
+                          b"".join(sinks["out"]["tail"]))
 
     def _docker_cmd(self, tail, network):
         a = self.args
@@ -204,36 +338,53 @@ class Runner:
         return self.slots.acquire(blocking=False)
 
     # ---- операции ---------------------------------------------------------------------------
-    def run(self, code: str, network: bool = False) -> dict:
+    def run(self, code: str, network: bool = False, files=None) -> dict:
         if not self._acquire():
             return {"error": "busy"}
         try:
             network = self.network_for(network)
+            nonce = uuid.uuid4().hex
+            marker = ("\n@@DGX-FILES:" + nonce + "@@\n").encode()
+            request = json.dumps({"code": code, "files": files or [], "nonce": nonce}).encode("utf-8")
             res = self._run_isolated(
-                ["python", "-I", "-"], ["-"], code.encode("utf-8"), self.args.timeout, network)
+                ["python", "-I", "-c", BOOT], ["-c", BOOT], request, self.args.timeout, network,
+                tail_keep=FILES_TAIL_BYTES, marker=marker)
             exit_code = -1 if res.timed_out else res.returncode
+            out_len, out_files, skipped = res.seen_out, [], []
+            at = res.tail.rfind(marker) if res.tail else -1
+            if at >= 0:
+                # всё после маркера — блок файлов, а не вывод программы
+                out_len = res.seen_out - (len(res.tail) - at)
+                try:
+                    block = json.loads(res.tail[at + len(marker):])
+                    out_files, skipped = block.get("files") or [], block.get("skipped") or []
+                except ValueError:
+                    pass
+            over_out = res.overflow and out_len > MAX_STREAM_BYTES
             return {
                 "status": classify(exit_code, res.timed_out, res.overflow),
-                "stdout": clip(res.out, res.seen_out, res.overflow and res.seen_out > MAX_STREAM_BYTES),
+                "stdout": clip(res.out[:out_len], out_len, over_out),
                 "stderr": clip(res.err, res.seen_err, res.overflow and res.seen_err > MAX_STREAM_BYTES),
                 "exit_code": exit_code, "timed_out": res.timed_out,
                 # была ли у контейнера сеть: клиент и модель должны знать, дали ли им интернет
                 "network": network != "none",
-                "truncated": res.seen_out > MAX_OUTPUT_BYTES or res.seen_err > MAX_OUTPUT_BYTES,
+                "truncated": out_len > MAX_OUTPUT_BYTES or res.seen_err > MAX_OUTPUT_BYTES,
+                "files": out_files, "files_skipped": skipped,
                 "duration_ms": int((time.monotonic() - res.started) * 1000),
             }
         finally:
             self.slots.release()
 
-    def worker(self, script: str, stdin: bytes, limit: int) -> dict:
-        """Запуск worker-скрипта (PDF); сеть всегда выключена."""
+    def worker(self, script: str, stdin: bytes, limit: int, network: str = "none",
+               timeout: float = PDF_TIMEOUT) -> dict:
+        """Запуск worker-скрипта: PDF — без сети, fetch_url.py — в сети песочницы."""
         if not self._acquire():
             return {"error": "busy"}
         try:
             # stdout держим до limit+1 байт (чтобы заметить превышение), остальное убивает процесс
             res = self._run_isolated(
                 ["python", "-I", f"{IMAGE_WORKER_DIR}/{script}"], [str(WORKER_DIR / script)],
-                stdin, PDF_TIMEOUT, "none", keep_out=limit + 1, keep_err=MAX_OUTPUT_BYTES,
+                stdin, timeout, network, keep_out=limit + 1, keep_err=MAX_OUTPUT_BYTES,
                 kill_after=limit + 1)
             if res.timed_out:
                 return {"error": "timeout"}
@@ -319,7 +470,8 @@ def make_handler(runner: Runner, token: str = ""):
                                  "network": runner.args.allow_network or runner.args.network_on_request,
                                  "network_mode": ("always" if runner.args.allow_network else
                                                   "on_request" if runner.args.network_on_request else "off"),
-                                 "pdf": True, "timeout_s": runner.args.timeout})
+                                 "pdf": True, "files": True, "timeout_s": runner.args.timeout,
+                                 "fetch": runner.network_for(True) != "none"})
             else:
                 self._send(404, {"error": "not found"})
 
@@ -327,7 +479,7 @@ def make_handler(runner: Runner, token: str = ""):
             if not self._authorized():
                 return
             if self.path == "/run":
-                data = self._read_json(MAX_CODE_BYTES * 2)
+                data = self._read_json(MAX_RUN_BODY)
                 if data is None:
                     return
                 code = data.get("code")
@@ -335,8 +487,27 @@ def make_handler(runner: Runner, token: str = ""):
                     return self._send(400, {"error": "code is required"})
                 if len(code.encode("utf-8")) > MAX_CODE_BYTES:
                     return self._send(413, {"error": "code too large"})
-                result = runner.run(code, data.get("network") is True)
+                files, problem = parse_input_files(data.get("files"))
+                if problem:
+                    return self._send(problem[0], {"error": problem[1]})
+                result = runner.run(code, data.get("network") is True, files)
                 return self._send(429 if result.get("error") == "busy" else 200, result)
+
+            if self.path == "/fetch":
+                data = self._read_json(8192)
+                if data is None:
+                    return
+                url = data.get("url")
+                if (not isinstance(url, str) or not url.strip() or len(url) > MAX_URL_LENGTH
+                        or any(c.isspace() or ord(c) < 32 for c in url.strip())
+                        or not url.strip().lower().startswith(("http://", "https://"))):
+                    return self._send(400, {"error": "bad url"})
+                net = runner.network_for(True)
+                if net == "none":
+                    return self._send(503, {"error": "network disabled"})
+                payload = json.dumps({"url": url.strip()}).encode()
+                return self._worker_reply(runner.worker(
+                    "fetch_url.py", payload, MAX_FETCH_RESULT_BYTES, network=net, timeout=FETCH_TIMEOUT))
 
             if self.path == "/pdf/extract":
                 data = self._read_json(MAX_PDF_BYTES * 4 // 3 + 1024)

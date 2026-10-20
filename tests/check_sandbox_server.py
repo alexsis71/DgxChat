@@ -140,6 +140,65 @@ def check_output_limits():
     assert res.seen_out == 1000000
 
 
+def check_files():
+    """Файлы в песочнице: вход (в рабочий каталог), выход (новые и изменённые), безопасные имена и лимиты."""
+    import base64
+    b64 = lambda data: base64.b64encode(data).decode()
+    unb64 = lambda text: base64.b64decode(text)
+
+    # вход читается кодом; изменённый и новый файл возвращаются, нетронутый — нет
+    code = ("print(open('data.csv', encoding='utf-8').read().strip())\n"
+            "open('data.csv', 'a', encoding='utf-8').write('3,три\\n')\n"
+            "open('report.txt', 'w', encoding='utf-8').write('готово')\n")
+    status, r = call("/run", {"code": code, "files": [
+        {"name": "data.csv", "b64": b64("a,b\n1,один\n2,два\n".encode())},
+        {"name": "untouched.bin", "b64": b64(b"\x00\x01")}]})
+    assert status == 200 and r["status"] == "ok" and "1,один" in r["stdout"], r
+    assert "@@DGX-FILES" not in r["stdout"], r
+    got = {f["name"]: unb64(f["b64"]) for f in r["files"]}
+    assert set(got) == {"data.csv", "report.txt"}, got
+    assert got["data.csv"].decode().replace("\r\n", "\n").endswith("3,три\n") and got["report.txt"].decode() == "готово", got
+    assert r["files_skipped"] == []
+
+    # путь с «..» не выходит из рабочего каталога; подкаталоги разрешены; скрытые файлы не возвращаются
+    code = ("import os\nos.makedirs('out', exist_ok=True)\nopen('out/a.txt', 'w').write('1')\n"
+            "open('.hidden', 'w').write('x')\nos.makedirs('.cache', exist_ok=True)\nopen('.cache/f', 'w').write('x')\n"
+            "print(sorted(os.listdir('.')))")
+    status, r = call("/run", {"code": code, "files": [{"name": "../../etc/in.txt", "b64": b64(b"z")}]})
+    assert status == 200 and "etc" in r["stdout"], r
+    names = sorted(f["name"] for f in r["files"])
+    assert names == ["out/a.txt"], names
+
+    # крупный выходной файл пропускается с пометкой, остальные доходят; вывод кода цел
+    code = "open('big.bin', 'wb').write(b'x' * (7 * 1024 * 1024))\nopen('small.txt', 'w').write('ok')\nprint('done')"
+    status, r = call("/run", {"code": code})
+    assert r["stdout"].strip() == "done" and [f["name"] for f in r["files"]] == ["small.txt"], r
+    assert [f["name"] for f in r["files_skipped"]] == ["big.bin"], r
+
+    # ошибка кода: код возврата и stderr сохраняются, файлы, созданные до ошибки, возвращаются
+    status, r = call("/run", {"code": "open('partial.txt', 'w').write('p')\nraise RuntimeError('x')"})
+    assert r["status"] == "runtime_error" and "RuntimeError" in r["stderr"], r
+    assert [f["name"] for f in r["files"]] == ["partial.txt"], r
+
+    # поддельный маркер в выводе программы без нонса ничего не ломает
+    status, r = call("/run", {"code": "print('\\n@@DGX-FILES:fake@@\\n{}')"})
+    assert status == 200 and r["status"] == "ok" and "fake" in r["stdout"] and r["files"] == [], r
+
+    # плохие входные файлы
+    assert call("/run", {"code": "1", "files": "x"})[0] == 413
+    assert call("/run", {"code": "1", "files": [{"name": "a", "b64": "!!"}]})[0] == 400
+    assert call("/run", {"code": "1", "files": [{"name": "..", "b64": ""}]})[0] == 400
+    assert call("/run", {"code": "1", "files": [{"name": "a%d" % i, "b64": ""} for i in range(9)]})[0] == 413
+    big = b64(b"\0" * (4 * 1024 * 1024 + 256 * 1024))
+    assert call("/run", {"code": "1", "files": [{"name": "a", "b64": big}, {"name": "b", "b64": big}]})[0] == 413
+
+    # /fetch без сети отвечает 503, плохие адреса — 400
+    assert call("/fetch", {"url": "https://example.com/"})[0] == 503
+    assert call("/fetch", {"url": "file:///etc/passwd"})[0] == 400
+    assert call("/fetch", {"url": "http://a b/"})[0] == 400
+    assert call("/fetch", {})[0] == 400
+
+
 def main():
     check_token()
     check_network_modes()
@@ -170,6 +229,7 @@ def main():
         assert call("/run", {"code": ""})[0] == 400
         assert call("/run", {"nope": 1})[0] == 400
         assert call("/nope", {})[0] == 404
+        check_files()
         try:
             import pypdf  # noqa: F401
             import reportlab  # noqa: F401
