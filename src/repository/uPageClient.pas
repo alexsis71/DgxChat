@@ -11,7 +11,8 @@ uses
   System.Net.URLClient,
   uChatModels,
   uChatInterfaces,
-  uChatExceptions;
+  uChatExceptions,
+  uHttpRetry;
 
 type
   /// <summary>Чтение страницы по ссылке: POST {BaseUrl}/sandbox/fetch. Страницу скачивает сервер песочницы в контейнере
@@ -130,7 +131,18 @@ begin
     LHttp.HandleRedirects := False;
     LHttp.OnReceiveData := HandleReceiveData;
     try
-      LResponse := LHttp.Post(Trim(FSettings.BaseUrl).TrimRight(['/']) + '/sandbox/fetch', LRequestBody, nil, LHeaders);
+      // Чтение страницы можно выполнить дважды: при обрыве на этапе соединения повторяем один раз
+      LResponse := HttpWithEarlyRetry(
+        function: IHTTPResponse
+        begin
+          LRequestBody.Position := 0;
+          Result := LHttp.Post(Trim(FSettings.BaseUrl).TrimRight(['/']) + '/sandbox/fetch', LRequestBody, nil, LHeaders);
+        end,
+        function: Boolean
+        begin
+          Result := IsCancelled;
+        end,
+        nil);
     except
       on E: Exception do
         if IsCancelled then

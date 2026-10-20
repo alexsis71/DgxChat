@@ -1,15 +1,17 @@
-program CameraVisionTests;
+﻿program CameraVisionTests;
 
 {$APPTYPE CONSOLE}
 
 uses
   System.SysUtils, System.Classes, System.IOUtils, System.JSON, System.NetEncoding,
+  System.Net.HttpClient,
   FireDAC.Comp.Client,
   uChatModels in '..\src\model\uChatModels.pas',
   uChatInterfaces in '..\src\interfaces\uChatInterfaces.pas',
   uImageGeneration in '..\src\shared\uImageGeneration.pas',
   uChatExceptions in '..\src\shared\uChatExceptions.pas',
   uChatVision in '..\src\shared\uChatVision.pas',
+  uHttpRetry in '..\src\shared\uHttpRetry.pas',
   uSqliteChatRepository in '..\src\repository\uSqliteChatRepository.pas';
 
 procedure Check(AValue: Boolean; const AName: string);
@@ -155,6 +157,86 @@ begin
   WriteLn('PASS: SQLite persistence, deletion and migration; legacy=', ALegacy);
 end;
 
+procedure TestRetry;
+var
+  LCalls: Integer;
+  LFailed: Boolean;
+  LNotCancelled, LCancelled: TFunc<Boolean>;
+  LNoBytes, LSomeBytes: TFunc<Int64>;
+begin
+  LNotCancelled := function: Boolean begin Result := False; end;
+  LCancelled := function: Boolean begin Result := True; end;
+  LNoBytes := function: Int64 begin Result := 0; end;
+  LSomeBytes := function: Int64 begin Result := 10; end;
+
+  // правила
+  Check(ShouldRetryEarly(1, 100, 0, False), 'Fast failure without data is retried');
+  Check(not ShouldRetryEarly(2, 100, 0, False), 'Only one retry');
+  Check(not ShouldRetryEarly(1, RETRY_EARLY_MS, 0, False), 'A slow failure is not retried');
+  Check(not ShouldRetryEarly(1, 100, 1, False), 'A failure after data was received is not retried');
+  Check(not ShouldRetryEarly(1, 100, 0, True), 'A cancelled request is not retried');
+
+  // оборвалось один раз: второй вызов проходит
+  LCalls := 0;
+  HttpWithEarlyRetry(
+    function: IHTTPResponse
+    begin
+      Inc(LCalls);
+      if LCalls = 1 then
+        raise Exception.Create('connection reset');
+      Result := nil;
+    end, LNotCancelled, LNoBytes);
+  Check(LCalls = 2, 'One failure is retried once');
+
+  // оборвалось всегда: после одной повторной попытки исключение доходит до вызывающего
+  LCalls := 0;
+  LFailed := False;
+  try
+    HttpWithEarlyRetry(
+      function: IHTTPResponse
+      begin
+        Inc(LCalls);
+        raise Exception.Create('connection reset');
+      end, LNotCancelled, nil);
+  except
+    on E: Exception do
+      LFailed := E.Message = 'connection reset';
+  end;
+  Check(LFailed and (LCalls = 2), 'A persistent failure is raised after one retry');
+
+  // данные уже пошли или запрос отменён: повтора нет
+  LCalls := 0;
+  LFailed := False;
+  try
+    HttpWithEarlyRetry(
+      function: IHTTPResponse
+      begin
+        Inc(LCalls);
+        raise Exception.Create('reset mid-stream');
+      end, LNotCancelled, LSomeBytes);
+  except
+    on Exception do
+      LFailed := True;
+  end;
+  Check(LFailed and (LCalls = 1), 'No retry once data arrived');
+
+  LCalls := 0;
+  LFailed := False;
+  try
+    HttpWithEarlyRetry(
+      function: IHTTPResponse
+      begin
+        Inc(LCalls);
+        raise Exception.Create('cancelled');
+      end, LCancelled, LNoBytes);
+  except
+    on Exception do
+      LFailed := True;
+  end;
+  Check(LFailed and (LCalls = 1), 'No retry after cancel');
+  WriteLn('PASS: early retry of dropped connections');
+end;
+
 procedure TestFiles;
 var
   LDatabase: string;
@@ -272,6 +354,7 @@ begin
     TestRepository(LImage, True);
     TestRepository(LImage, True, 1);
     TestFiles;
+    TestRetry;
     WriteLn('ALL PASSED');
   except
     on E: Exception do

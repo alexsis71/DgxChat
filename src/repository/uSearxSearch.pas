@@ -12,7 +12,8 @@ uses
   System.SyncObjs,
   uChatModels,
   uChatInterfaces,
-  uChatExceptions;
+  uChatExceptions,
+  uHttpRetry;
 
 type
   /// <summary>Поиск через SearXNG, опубликованный на том же хосте: GET {BaseUrl}/search?format=json.</summary>
@@ -92,7 +93,16 @@ begin
     LHttp.ResponseTimeout := 30000;
     LHttp.OnReceiveData := HandleReceiveData;
     try
-      LResponse := LHttp.Get(LUrl, nil, LHeaders);
+      LResponse := HttpWithEarlyRetry(
+        function: IHTTPResponse
+        begin
+          Result := LHttp.Get(LUrl, nil, LHeaders);
+        end,
+        function: Boolean
+        begin
+          Result := IsCancelled;
+        end,
+        nil);
     except
       on E: Exception do
         if IsCancelled then

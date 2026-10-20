@@ -154,6 +154,7 @@
         <DCCReference Include="src\repository\uSandboxClient.pas"/>
         <DCCReference Include="src\repository\uPdfClient.pas"/>
         <DCCReference Include="src\repository\uPageClient.pas"/>
+        <DCCReference Include="src\shared\uHttpRetry.pas"/>
         <DCCReference Include="src\shared\uFileExport.pas"/>
         <DCCReference Include="src\shared\uFilePicker.pas"/>
         <DCCReference Include="src\repository\uNullChatRepository.pas"/>

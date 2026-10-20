@@ -14,7 +14,8 @@ uses
   uChatInterfaces,
   uChatExceptions,
   uChatAuth,
-  uChatVision;
+  uChatVision,
+  uHttpRetry;
 
 type
   /// <summary>Приёмник тела ответа: режет поток на строки SSE по мере поступления байт.</summary>
@@ -23,6 +24,7 @@ type
     FBuffer: TBytes;
     FRaw: TBytes;
     FOnLine: TProc<string>;
+    FReceived: Int64;
     procedure FlushLines;
   public
     constructor Create(const AOnLine: TProc<string>);
@@ -31,6 +33,8 @@ type
     function Seek(const Offset: Int64; Origin: TSeekOrigin): Int64; override;
     /// <summary>Начало тела ответа как текст — для сообщений об ошибках.</summary>
     function RawText: string;
+    /// <summary>Сколько байт ответа получено: если ни одного, оборванный запрос можно безопасно повторить.</summary>
+    property BytesReceived: Int64 read FReceived;
   end;
 
   /// <summary>Один экземпляр — один запрос: состояние потока (DONE, finish_reason, ошибка) хранится в нём.</summary>
@@ -150,6 +154,7 @@ begin
   Result := Count;
   if Count <= 0 then
     Exit;
+  Inc(FReceived, Count);
 
   LOldLen := Length(FBuffer);
   SetLength(FBuffer, LOldLen + Count);
@@ -266,7 +271,16 @@ begin
   LHttp := CreateHttp;
   try
     try
-      LResponse := LHttp.Get(BuildUrl('/v1/models'), nil, BuildHeaders(False));
+      LResponse := HttpWithEarlyRetry(
+        function: IHTTPResponse
+        begin
+          Result := LHttp.Get(BuildUrl('/v1/models'), nil, BuildHeaders(False));
+        end,
+        function: Boolean
+        begin
+          Result := IsCancelled;
+        end,
+        nil);
     except
       on E: Exception do
         raise EChatNetworkException.Create('Нет связи с сервером: ' + E.Message);
@@ -484,8 +498,21 @@ begin
     end);
   try
     try
-      LResponse := LHttp.Post(BuildUrl('/v1/chat/completions'), LRequestBody, LSink,
-        BuildHeaders(True));
+      // Обрыв при установке соединения (переключилась сеть или VPN) повторяем один раз: сервер ещё не получил запрос
+      LResponse := HttpWithEarlyRetry(
+        function: IHTTPResponse
+        begin
+          LRequestBody.Position := 0;
+          Result := LHttp.Post(BuildUrl('/v1/chat/completions'), LRequestBody, LSink, BuildHeaders(True));
+        end,
+        function: Boolean
+        begin
+          Result := IsCancelled;
+        end,
+        function: Int64
+        begin
+          Result := LSink.BytesReceived;
+        end);
     except
       on E: Exception do
         if IsCancelled then
