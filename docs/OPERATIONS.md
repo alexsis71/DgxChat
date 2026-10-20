@@ -25,7 +25,7 @@ DGX
 | `/llm/v1/*` | vLLM `10.8.0.10:8002` | `GET /v1/models`, `POST /v1/chat/completions` и `/v1/completions` (тело до 8 МБ) |
 | `/llm/search` | SearXNG `:8888` | только `GET` |
 | `/llm/images/*` | sd-server `:8010` | чтение `capabilities`, `jobs/*`, `POST img_gen` и генерации OpenAI (тело до 32 МБ) |
-| `/llm/sandbox/*` | песочница `:8020` | `POST /run`, `/pdf/extract`, `/pdf/create`; Caddy подставляет токен песочницы |
+| `/llm/sandbox/*` | песочница `:8020` | `POST /run` (тело до 12 МБ: файлы диалога), `/fetch` (чтение страницы), `/pdf/extract`, `/pdf/create`; Caddy подставляет токен песочницы |
 | `/llm/chat/v1/*`, `/llm/*` | веб-чат | Basic Auth |
 
 Для всех маршрутов приложения проверяется один Bearer-ключ из файла `dgx-api-key`; ключ дальше NAS не пересылается.
@@ -48,6 +48,16 @@ DGX
 | Файрвол | `ufw` активен; открыт порт 8020 только для NAS: `sudo ufw allow from 10.8.0.1 to 10.8.0.10 port 8020 proto tcp` |
 
 Установка и параметры песочницы — [CODE_SANDBOX.md](CODE_SANDBOX.md). Остальные серверы описаны в документах функций.
+
+### Обновление песочницы после правок в `tools/sandbox`
+
+    scp/tar tools/sandbox → ~/dgx-sandbox/tools/sandbox на DGX
+    cd ~/dgx-sandbox/tools/sandbox && docker build -t dgx-sandbox:latest .      # образ: библиотеки и worker/*.py
+    systemctl --user restart dgx-sandbox
+    sudo sh ~/caddy-bundle/caddy-update-files-route.sh                           # на NAS, один раз: /run до 12 МБ и /fetch
+
+Образ и сервер совместимы назад: старое приложение работает с новым сервером, а новое приложение со старым сервером теряет
+только файлы (и получит 404 на `fetch_url`).
 
 ## Сборка и установка
 
@@ -82,9 +92,9 @@ powershell -File tools\deploy-phone.ps1 -Log       # ещё и логи прил
 | `tests/check_sandbox_server.py` | ПК или DGX, `conda ai_env` | Контракт песочницы, токен, режимы сети, пределы и поведение вывода (PDF-проверки пропускаются без `pypdf`/`reportlab`) |
 | `tests/check_sandbox_isolation.py` | **на DGX** с Docker | Память, сеть, `docker.sock`, запись в корень, таймаут, лимит параллелизма, утечки контейнеров |
 | `tests/check_sandbox_network.py` | **на DGX** после установки сетевых правил | Интернет есть, LAN/хост/localhost/metadata закрыты |
-| `tests/check_sqlite_sql.py` | ПК | Схема и миграции SQLite (на Python, не на FireDAC) |
+| `tests/check_sqlite_sql.py` | ПК | Схема и миграции SQLite (v4: файлы диалога), рабочий каталог, удаление ответов (на Python, не на FireDAC) |
 | `tests/check_image_proxy.py`, `tests/run_image_client_test.py` | ПК | Маршрут картинок на локальном Caddy и клиент на макете сервера |
-| `tests/*.dpr` (CameraVisionTests, ImageGenerationTests, MarkdownTests, ApprovalTicketTests) | IDE, Win32, консольные проекты | Логика Delphi: фото и JSON, протокол sd-server, markdown, согласие на интернет |
+| `tests/*.dpr` (CameraVisionTests, ImageGenerationTests, MarkdownTests, ApprovalTicketTests) | IDE, Win32, консольные проекты | Логика Delphi: фото и JSON, настоящий репозиторий SQLite (в том числе файлы диалога), протокол sd-server, markdown, согласие на интернет |
 | `tools/probe-vision.py`, `tools/probe-images.py` | ПК | Независимые проверки серверов (модель, sd-server) |
 
 Python — всегда в окружении `ai_env` (miniforge3).
