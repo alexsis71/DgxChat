@@ -116,8 +116,16 @@ end;
 procedure ReferenceSize(const ABase64: string; out AWidth, AHeight: Integer);
 var B: TBytes; P, N, Marker: Integer;
 begin
-  // Camera attachments are JPEG. Read SOF without creating FMX objects in a worker.
+  // Camera attachments are JPEG; a reused result may be PNG. Read the header without creating FMX objects in a worker.
   B := TNetEncoding.Base64String.DecodeStringToBytes(ABase64);
+  if (Length(B) >= 24) and (B[0] = $89) and (B[1] = $50) and (B[2] = $4E) and (B[3] = $47) then
+  begin
+    // PNG: IHDR сразу после сигнатуры, ширина и высота — 4 байта big-endian со смещений 16 и 20
+    AWidth := (Integer(B[16]) shl 24) or (Integer(B[17]) shl 16) or (Integer(B[18]) shl 8) or B[19];
+    AHeight := (Integer(B[20]) shl 24) or (Integer(B[21]) shl 16) or (Integer(B[22]) shl 8) or B[23];
+    if (AWidth > 0) and (AHeight > 0) then
+      Exit;
+  end;
   P := 2;
   while P + 8 < Length(B) do
   begin

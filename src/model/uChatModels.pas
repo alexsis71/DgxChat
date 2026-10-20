@@ -5,6 +5,13 @@ interface
 type
   TChatRole = (crSystem, crUser, crAssistant, crTool);
 
+  /// <summary>Файл диалога: вложение пользователя или результат работы кода. Содержимое лежит в базе, в сообщении — ссылка.</summary>
+  TChatFileRef = record
+    Id: Int64;
+    Name: string;
+    Size: Int64;
+  end;
+
   TChatMessage = record
     Role: TChatRole;
     Content: string;
@@ -20,6 +27,11 @@ type
     /// <summary>Файл, созданный ассистентом (PDF): имя и содержимое в base64.</summary>
     FileName: string;
     FileBase64: string;
+    /// <summary>Файлы сообщения: вложения пользователя (для кода в песочнице) или файлы, созданные кодом ассистента.</summary>
+    Files: TArray<TChatFileRef>;
+    /// <summary>Образец для правки через sd-server в исходном виде (PNG с прозрачностью, полный размер). Модели не
+    /// отправляется: для vision служит ImageBase64 (уменьшенный JPEG). Пусто — образцом служит ImageBase64.</summary>
+    RefBase64: string;
     class function Create(ARole: TChatRole; const AContent: string): TChatMessage; static;
   end;
 
@@ -83,13 +95,19 @@ const
   PHOTO_MARK = '[Фото] ';
 
 function ChatRoleToStr(ARole: TChatRole): string;
+/// <summary>Список файлов сообщения в JSON для базы: [{"id":1,"name":"a.csv","size":123}].</summary>
+function ChatFilesToJson(const AFiles: TArray<TChatFileRef>): string;
+function ChatFilesFromJson(const AJson: string): TArray<TChatFileRef>;
+/// <summary>«512 Б», «12 КБ», «3,4 МБ».</summary>
+function FormatFileSize(ASize: Int64): string;
 /// <summary>Блок «Источники: [n] заголовок — ссылка» — одинаков для базы, контекста модели и копирования.</summary>
 function FormatSourcesBlock(const ASources: TArray<TSearchResult>): string;
 
 implementation
 
 uses
-  System.SysUtils;
+  System.SysUtils,
+  System.JSON;
 
 function ChatRoleToStr(ARole: TChatRole): string;
 begin
@@ -100,6 +118,67 @@ begin
   else
     Result := 'user';
   end;
+end;
+
+function ChatFilesToJson(const AFiles: TArray<TChatFileRef>): string;
+var
+  LArray: TJSONArray;
+  LItem: TJSONObject;
+  LFile: TChatFileRef;
+begin
+  if Length(AFiles) = 0 then
+    Exit('');
+  LArray := TJSONArray.Create;
+  try
+    for LFile in AFiles do
+    begin
+      LItem := TJSONObject.Create;
+      LItem.AddPair('id', TJSONNumber.Create(LFile.Id));
+      LItem.AddPair('name', LFile.Name);
+      LItem.AddPair('size', TJSONNumber.Create(LFile.Size));
+      LArray.AddElement(LItem);
+    end;
+    Result := LArray.ToJSON;
+  finally
+    LArray.Free;
+  end;
+end;
+
+function ChatFilesFromJson(const AJson: string): TArray<TChatFileRef>;
+var
+  LValue: TJSONValue;
+  LItem: TJSONValue;
+  LFile: TChatFileRef;
+begin
+  Result := nil;
+  if AJson = '' then
+    Exit;
+  LValue := TJSONObject.ParseJSONValue(AJson);
+  try
+    if not (LValue is TJSONArray) then
+      Exit;
+    for LItem in TJSONArray(LValue) do
+    begin
+      LFile := Default(TChatFileRef);
+      if LItem.TryGetValue<Int64>('id', LFile.Id) and LItem.TryGetValue<string>('name', LFile.Name) then
+      begin
+        LItem.TryGetValue<Int64>('size', LFile.Size);
+        Result := Result + [LFile];
+      end;
+    end;
+  finally
+    LValue.Free;
+  end;
+end;
+
+function FormatFileSize(ASize: Int64): string;
+begin
+  if ASize < 1024 then
+    Result := Format('%d Б', [ASize])
+  else if ASize < 1024 * 1024 then
+    Result := Format('%d КБ', [Round(ASize / 1024)])
+  else
+    Result := FormatFloat('0.0', ASize / (1024 * 1024)) + ' МБ';
 end;
 
 function FormatSourcesBlock(const ASources: TArray<TSearchResult>): string;
@@ -127,6 +206,8 @@ begin
   Result.DocText := '';
   Result.FileName := '';
   Result.FileBase64 := '';
+  Result.Files := nil;
+  Result.RefBase64 := '';
 end;
 
 end.

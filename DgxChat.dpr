@@ -21,6 +21,7 @@ uses
   uSearxSearch in 'src\repository\uSearxSearch.pas',
   uSandboxClient in 'src\repository\uSandboxClient.pas',
   uPdfClient in 'src\repository\uPdfClient.pas',
+  uPageClient in 'src\repository\uPageClient.pas',
   uFileExport in 'src\shared\uFileExport.pas',
   uFilePicker in 'src\shared\uFilePicker.pas',
   uNullChatRepository in 'src\repository\uNullChatRepository.pas',

@@ -22,6 +22,12 @@ type
     function IsCancelled: Boolean;
   end;
 
+  /// <summary>Файл рабочего каталога песочницы: имя (с подкаталогами через «/») и содержимое.</summary>
+  TSandboxFile = record
+    Name: string;
+    Data: TBytes;
+  end;
+
   /// <summary>Результат выполнения кода в песочнице.</summary>
   TSandboxResult = record
     /// <summary>ok | runtime_error | timeout | resource_limit.</summary>
@@ -38,13 +44,35 @@ type
     NetworkRequested: Boolean;
     /// <summary>Контейнер реально был с сетью (решает сервер: режим --network-on-request или --allow-network).</summary>
     Network: Boolean;
+    /// <summary>Файлы, которые код создал или изменил в рабочем каталоге.</summary>
+    Files: TArray<TSandboxFile>;
+    /// <summary>Файлы, не вошедшие в ответ из-за размера, в виде «имя (размер)».</summary>
+    SkippedFiles: TArray<string>;
   end;
 
   ICodeSandbox = interface
     ['{3F1D8A52-9C47-4B0E-A6D1-7E2B5C90F418}']
     /// <summary>Выполняет Python-код на сервере (вызывается из рабочего потока).</summary>
     /// <summary>ANetwork — просьба дать коду интернет; сервер вправе отказать (см. TSandboxResult.Network).</summary>
-    function Run(const ACode: string; ANetwork: Boolean): TSandboxResult;
+    /// <summary>AFiles — файлы диалога: они кладутся в рабочий каталог перед запуском.</summary>
+    function Run(const ACode: string; ANetwork: Boolean; const AFiles: TArray<TSandboxFile>): TSandboxResult;
+    procedure Cancel;
+  end;
+
+  /// <summary>Страница, прочитанная по ссылке: текст без разметки.</summary>
+  TFetchedPage = record
+    /// <summary>Адрес после переходов по редиректам.</summary>
+    Url: string;
+    Title: string;
+    Text: string;
+    /// <summary>Страница или документ длиннее, чем взято.</summary>
+    Truncated: Boolean;
+  end;
+
+  IPageFetcher = interface
+    ['{4D7A1E93-2B58-4C06-A3F4-91E8C5B07D26}']
+    /// <summary>Скачивает страницу на сервере и возвращает её текст (вызывается из рабочего потока).</summary>
+    function Fetch(const AUrl: string): TFetchedPage;
     procedure Cancel;
   end;
 
@@ -101,8 +129,25 @@ type
     function ListConversations: TArray<TConversationInfo>;
     function CreateConversation(const ATitle: string): Int64;
     function LoadMessages(AConversationId: Int64): TArray<TChatMessage>;
+    /// <summary>Сообщение вместе со своими файлами (AMessage.Files): они привязываются к нему.</summary>
     procedure AddMessage(AConversationId: Int64; const AMessage: TChatMessage);
     procedure DeleteConversation(AConversationId: Int64);
+    /// <summary>Сохраняет файл диалога; к сообщению он привязывается в AddMessage (по Id из результата).</summary>
+    function AddFile(AConversationId: Int64; const AName: string; const AData: TBytes): TChatFileRef;
+    function LoadFileData(AFileId: Int64): TBytes;
+    /// <summary>Рабочий каталог диалога для песочницы: последняя версия каждого файла из живых сообщений.
+    /// Берутся самые новые, пока влезают в AMaxBytes и AMaxFiles (столько принимает песочница); не вошедшие
+    /// возвращаются в ASkipped как «имя (размер)».</summary>
+    function LoadWorkspace(AConversationId: Int64; AMaxBytes: Int64; AMaxFiles: Integer;
+      out ASkipped: TArray<string>): TArray<TSandboxFile>;
+    /// <summary>Удаляет ACount последних сообщений диалога (вместе с их файлами).</summary>
+    procedure DeleteLastMessages(AConversationId: Int64; ACount: Integer);
+    /// <summary>Удаляет файл, ещё не привязанный к сообщению (вытесненная версия или остаток неудачного сохранения).</summary>
+    procedure DeleteUnlinkedFile(AFileId: Int64);
+    /// <summary>Удаляет все непривязанные файлы диалога: вызывается, когда в диалоге нет идущего запроса.</summary>
+    procedure DeleteUnlinkedFiles(AConversationId: Int64);
+    /// <summary>Заменяет текст последнего сообщения пользователя (правка вопроса).</summary>
+    procedure UpdateLastUserMessage(AConversationId: Int64; const AContent: string);
   end;
 
 implementation

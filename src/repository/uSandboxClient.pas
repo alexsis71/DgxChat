@@ -7,6 +7,7 @@ uses
   System.Classes,
   System.JSON,
   System.StrUtils,
+  System.NetEncoding,
   System.SyncObjs,
   System.Net.HttpClient,
   System.Net.URLClient,
@@ -25,7 +26,7 @@ type
       var AAbort: Boolean);
   public
     constructor Create(const ASettings: TChatSettings);
-    function Run(const ACode: string; ANetwork: Boolean): TSandboxResult;
+    function Run(const ACode: string; ANetwork: Boolean; const AFiles: TArray<TSandboxFile>): TSandboxResult;
     procedure Cancel;
   end;
 
@@ -78,6 +79,8 @@ begin
 end;
 
 function FormatSandboxResult(const AResult: TSandboxResult): string;
+var
+  LFile: TSandboxFile;
 begin
   if AResult.TimedOut then
     Result := Format('Статус: timeout — выполнение прервано по таймауту (%d мс).', [AResult.DurationMs])
@@ -94,6 +97,15 @@ begin
     Result := Result + sLineBreak + 'Вывода нет: используй print(), чтобы увидеть результат.';
   if AResult.Truncated then
     Result := Result + sLineBreak + 'Вывод был обрезан сервером.';
+  if Length(AResult.Files) > 0 then
+  begin
+    Result := Result + sLineBreak + 'Файлы, созданные или изменённые кодом (сохранены в диалоге, пользователь открывает их кнопками под ответом): ';
+    for LFile in AResult.Files do
+      Result := Result + sLineBreak + '- ' + LFile.Name + ' (' + FormatFileSize(Length(LFile.Data)) + ')';
+  end;
+  if Length(AResult.SkippedFiles) > 0 then
+    Result := Result + sLineBreak + 'Не сохранены из-за размера или лимита числа файлов: ' +
+      string.Join(', ', AResult.SkippedFiles) + '. Сделай файл меньше или сохрани результат иначе.';
   // Модель должна знать, был ли у кода интернет: иначе она спишет сбой сети на свою ошибку
   if AResult.Network then
     Result := Result + sLineBreak + 'Код выполнялся с доступом в интернет (только публичные сайты).'
@@ -144,8 +156,17 @@ begin
   AAbort := IsCancelled;
 end;
 
-function TSandboxClient.Run(const ACode: string; ANetwork: Boolean): TSandboxResult;
+function TSandboxClient.Run(const ACode: string; ANetwork: Boolean; const AFiles: TArray<TSandboxFile>): TSandboxResult;
 var
+  LFilesJson: TJSONArray;
+  LFileJson: TJSONObject;
+  LFile: TSandboxFile;
+  LItems: TJSONArray;
+  LItem: TJSONValue;
+  LOut: TSandboxFile;
+  LName: string;
+  LBase64: string;
+  LSize: Int64;
   LHttp: THTTPClient;
   LResponse: IHTTPResponse;
   LRequestBody: TStringStream;
@@ -172,6 +193,18 @@ begin
     LBody.AddPair('code', ACode);
     if ANetwork then
       LBody.AddPair('network', TJSONBool.Create(True));
+    if Length(AFiles) > 0 then
+    begin
+      LFilesJson := TJSONArray.Create;
+      LBody.AddPair('files', LFilesJson);
+      for LFile in AFiles do
+      begin
+        LFileJson := TJSONObject.Create;
+        LFileJson.AddPair('name', LFile.Name);
+        LFileJson.AddPair('b64', TNetEncoding.Base64String.EncodeBytesToString(LFile.Data));
+        LFilesJson.AddElement(LFileJson);
+      end;
+    end;
     LRequestBody := TStringStream.Create(LBody.ToJSON, TEncoding.UTF8);
   finally
     LBody.Free;
@@ -199,6 +232,7 @@ begin
     case LResponse.StatusCode of
       200: ;
       401: raise EChatHttpException.Create(401, 'Песочница отклонила ключ (401)');
+      413: raise EChatHttpException.Create(413, 'Файлы диалога слишком велики для песочницы (413)');
       404: raise EChatHttpException.Create(404, 'Песочница не настроена на сервере (404)');
       429: raise EChatHttpException.Create(429, 'Песочница занята, попробуйте позже (429)');
     else
@@ -219,6 +253,22 @@ begin
       LJson.TryGetValue<Boolean>('timed_out', Result.TimedOut);
       LJson.TryGetValue<Boolean>('network', Result.Network);
       LJson.TryGetValue<Integer>('duration_ms', Result.DurationMs);
+      if LJson.TryGetValue<TJSONArray>('files', LItems) then
+        for LItem in LItems do
+          if LItem.TryGetValue<string>('name', LName) and LItem.TryGetValue<string>('b64', LBase64) then
+          begin
+            LOut.Name := LName;
+            LOut.Data := TNetEncoding.Base64String.DecodeStringToBytes(LBase64);
+            Result.Files := Result.Files + [LOut];
+          end;
+      if LJson.TryGetValue<TJSONArray>('files_skipped', LItems) then
+        for LItem in LItems do
+          if LItem.TryGetValue<string>('name', LName) then
+          begin
+            LSize := 0;
+            LItem.TryGetValue<Int64>('size', LSize);
+            Result.SkippedFiles := Result.SkippedFiles + [Format('%s (%s)', [LName, FormatFileSize(LSize)])];
+          end;
     finally
       LJson.Free;
     end;

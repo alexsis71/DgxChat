@@ -22,6 +22,17 @@ uses
   uMdText;
 
 type
+  /// <summary>Что известно о пузыре, на котором открыли меню (долгое нажатие или правая кнопка).</summary>
+  TBubbleMenuRequest = record
+    /// <summary>Текст пузыря вместе с источниками: то, что копируется в буфер.</summary>
+    Text: string;
+    Role: TChatRole;
+    /// <summary>Последний пузырь ленты.</summary>
+    IsLast: Boolean;
+    /// <summary>Последний вопрос пользователя.</summary>
+    IsLastUser: Boolean;
+  end;
+
   TChatBubble = class
   public
     Role: TChatRole;
@@ -38,6 +49,9 @@ type
     CodeNames: string;
     FileName: string;
     FileBase64: string;
+    /// <summary>Файлы, созданные кодом (кнопки «[Файл] имя — открыть»); содержимое открывается по Id.</summary>
+    AttachRefs: TArray<TChatFileRef>;
+    AttachButtons: TArray<TRectangle>;
     Progress: TProgressBar;
     /// <summary>Крутилка «модель думает»: слева от заголовка, пока ответа нет.</summary>
     Spinner: TArc;
@@ -63,6 +77,8 @@ type
     FOnOpenImage: TProc<string>;
     FOnOpenFile: TProc<string, string>;
     FOnOpenCode: TProc<string, string>;
+    FOnOpenAttachment: TProc<Int64, string>;
+    FOnBubbleMenu: TProc<TBubbleMenuRequest>;
     FLastCopyTick: UInt64;
     FLife: ILifetime;
     FScrollPending: Boolean;
@@ -71,6 +87,8 @@ type
     procedure CodeClick(Sender: TObject);
     procedure UpdateCodeButton(ABubble: TChatBubble);
     procedure FileClick(Sender: TObject);
+    procedure AttachClick(Sender: TObject);
+    procedure ShowBubbleMenu(Sender: TObject);
     procedure CopyBubble(Sender: TObject);
     procedure BubbleDblClick(Sender: TObject);
     procedure BubbleGesture(Sender: TObject; const EventInfo: TGestureEventInfo; var Handled: Boolean);
@@ -92,6 +110,11 @@ type
     procedure SetImage(ABubble: TChatBubble; const ABase64: string);
     /// <summary>Добавляет в пузырь кнопку файла (PDF); нажатие вызывает OnOpenFile(имя, base64).</summary>
     procedure SetFile(ABubble: TChatBubble; const AName, ABase64: string);
+    /// <summary>Заменяет кнопки файлов, созданных кодом; нажатие вызывает OnOpenAttachment(id, имя).</summary>
+    procedure SetFiles(ABubble: TChatBubble; const AFiles: TArray<TChatFileRef>);
+    /// <summary>Текст последнего пузыря пользователя (вместе с пометками о вложениях); пусто, если его нет.</summary>
+    function LastUserText: string;
+    procedure SetLastUserText(const AText: string);
     procedure SetFooter(ABubble: TChatBubble; const AText: string);
     procedure SetSources(ABubble: TChatBubble; const ASources: TArray<TSearchResult>);
     /// <summary>Убирает последний пузырь, если это ответ ассистента (для «Повторить»).</summary>
@@ -105,7 +128,11 @@ type
     property OnOpenFile: TProc<string, string> read FOnOpenFile write FOnOpenFile;
     /// <summary>Нажатие на «[Код] …»: вызывается с именем файла и текстом скрытого кода.</summary>
     property OnOpenCode: TProc<string, string> read FOnOpenCode write FOnOpenCode;
-    /// <summary>Долгое нажатие или двойной тап (двойной клик на ПК) по пузырю: передаёт его текст для копирования.</summary>
+    /// <summary>Нажатие на «[Файл] …»: идентификатор файла в базе и имя.</summary>
+    property OnOpenAttachment: TProc<Int64, string> read FOnOpenAttachment write FOnOpenAttachment;
+    /// <summary>Долгое нажатие или правая кнопка по пузырю: меню действий. Без обработчика долгое нажатие копирует текст.</summary>
+    property OnBubbleMenu: TProc<TBubbleMenuRequest> read FOnBubbleMenu write FOnBubbleMenu;
+    /// <summary>Двойной тап (двойной клик на ПК) по пузырю: передаёт его текст для копирования.</summary>
     property OnCopy: TProc<string> read FOnCopy write FOnCopy;
   end;
 
@@ -229,6 +256,12 @@ begin
     LBubbleH := LBubbleH + Length(ABubble.CodeButtons) * (FILE_BUTTON_HEIGHT + EXTRA_GAP);
   end;
 
+  if Length(ABubble.AttachButtons) > 0 then
+  begin
+    LBubbleW := Min(LBubbleMax, Max(LBubbleW, 240));
+    LBubbleH := LBubbleH + Length(ABubble.AttachButtons) * (FILE_BUTTON_HEIGHT + EXTRA_GAP);
+  end;
+
   if (ABubble.Progress <> nil) and ABubble.Progress.Visible then
     LBubbleH := LBubbleH + ABubble.Progress.Height + EXTRA_GAP;
 
@@ -276,11 +309,49 @@ end;
 procedure TChatView.BubbleGesture(Sender: TObject; const EventInfo: TGestureEventInfo;
   var Handled: Boolean);
 begin
-  if (EventInfo.GestureID = igiLongTap) or (EventInfo.GestureID = igiDoubleTap) then
+  if EventInfo.GestureID = igiLongTap then
+  begin
+    ShowBubbleMenu(Sender);
+    Handled := True;
+  end
+  else if EventInfo.GestureID = igiDoubleTap then
   begin
     CopyBubble(Sender);
     Handled := True;
   end;
+end;
+
+procedure TChatView.ShowBubbleMenu(Sender: TObject);
+var
+  LItem: TChatBubble;
+  LBubble: TChatBubble;
+  LRequest: TBubbleMenuRequest;
+  LIndex: Integer;
+begin
+  // Без обработчика меню остаётся прежнее поведение: долгое нажатие копирует
+  if not Assigned(FOnBubbleMenu) then
+  begin
+    CopyBubble(Sender);
+    Exit;
+  end;
+  LBubble := nil;
+  for LItem in FItems do
+    if LItem.Box = Sender then
+      LBubble := LItem;
+  if LBubble = nil then
+    Exit;
+  LRequest.Text := LBubble.Txt.Text + FormatSourcesBlock(LBubble.Sources);
+  LRequest.Role := LBubble.Role;
+  LRequest.IsLast := FItems.Last = LBubble;
+  LRequest.IsLastUser := False;
+  if LBubble.Role = crUser then
+  begin
+    LIndex := FItems.Count - 1;
+    while (LIndex >= 0) and (FItems[LIndex].Role <> crUser) do
+      Dec(LIndex);
+    LRequest.IsLastUser := (LIndex >= 0) and (FItems[LIndex] = LBubble);
+  end;
+  FOnBubbleMenu(LRequest);
 end;
 
 procedure TChatView.CopyBubble(Sender: TObject);
@@ -447,6 +518,67 @@ begin
     FOnOpenFile(LBubble.FileName, LBubble.FileBase64);
 end;
 
+procedure TChatView.AttachClick(Sender: TObject);
+var
+  LButton: TRectangle;
+  LBubble: TChatBubble;
+  LIndex: Integer;
+begin
+  LButton := Sender as TRectangle;
+  LBubble := TChatBubble(LButton.TagObject);
+  LIndex := StrToIntDef(LButton.TagString, -1);
+  if Assigned(FOnOpenAttachment) and (LIndex >= 0) and (LIndex <= High(LBubble.AttachRefs)) then
+    FOnOpenAttachment(LBubble.AttachRefs[LIndex].Id, LBubble.AttachRefs[LIndex].Name);
+end;
+
+procedure TChatView.SetFiles(ABubble: TChatBubble; const AFiles: TArray<TChatFileRef>);
+var
+  LButton: TRectangle;
+  LIndex: Integer;
+begin
+  for LButton in ABubble.AttachButtons do
+    LButton.Free;
+  ABubble.AttachButtons := nil;
+  ABubble.AttachRefs := AFiles;
+  for LIndex := 0 to High(AFiles) do
+  begin
+    LButton := CreateButton(ABubble.Box, '', clrPanel2, clrAccent2, AttachClick);
+    LButton.Align := TAlignLayout.Top;
+    LButton.Height := FILE_BUTTON_HEIGHT;
+    LButton.Margins.Rect := TRectF.Create(BUBBLE_PADDING, EXTRA_GAP, BUBBLE_PADDING, 0);
+    LButton.HitTest := True;
+    LButton.TagObject := ABubble;
+    LButton.TagString := IntToStr(LIndex);
+    ButtonText(LButton).Text := '[Файл] ' + AFiles[LIndex].Name + ' (' + FormatFileSize(AFiles[LIndex].Size) +
+      ')  —  открыть';
+    ABubble.AttachButtons := ABubble.AttachButtons + [LButton];
+  end;
+  LayoutBubble(ABubble);
+  ScrollToEnd;
+end;
+
+function TChatView.LastUserText: string;
+var
+  LIndex: Integer;
+begin
+  Result := '';
+  for LIndex := FItems.Count - 1 downto 0 do
+    if FItems[LIndex].Role = crUser then
+      Exit(FItems[LIndex].Txt.Text);
+end;
+
+procedure TChatView.SetLastUserText(const AText: string);
+var
+  LIndex: Integer;
+begin
+  for LIndex := FItems.Count - 1 downto 0 do
+    if FItems[LIndex].Role = crUser then
+    begin
+      SetText(FItems[LIndex], AText);
+      Exit;
+    end;
+end;
+
 procedure TChatView.SetFile(ABubble: TChatBubble; const AName, ABase64: string);
 begin
   if ABase64 = '' then
@@ -500,6 +632,9 @@ end;
 procedure TChatView.BubbleMouseDown(Sender: TObject; Button: TMouseButton; Shift: TShiftState; X, Y: Single);
 begin
   FTapPoint := TPointF.Create(X, Y);
+  // правая кнопка мыши на ПК — то же меню, что долгое нажатие на телефоне
+  if Button = TMouseButton.mbRight then
+    ShowBubbleMenu(Sender);
 end;
 
 procedure TChatView.BubbleClick(Sender: TObject);

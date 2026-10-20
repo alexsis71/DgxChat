@@ -18,6 +18,14 @@ type
     function LoadMessages(AConversationId: Int64): TArray<TChatMessage>;
     procedure AddMessage(AConversationId: Int64; const AMessage: TChatMessage);
     procedure DeleteConversation(AConversationId: Int64);
+    function AddFile(AConversationId: Int64; const AName: string; const AData: TBytes): TChatFileRef;
+    function LoadFileData(AFileId: Int64): TBytes;
+    function LoadWorkspace(AConversationId: Int64; AMaxBytes: Int64; AMaxFiles: Integer;
+      out ASkipped: TArray<string>): TArray<TSandboxFile>;
+    procedure DeleteLastMessages(AConversationId: Int64; ACount: Integer);
+    procedure DeleteUnlinkedFile(AFileId: Int64);
+    procedure DeleteUnlinkedFiles(AConversationId: Int64);
+    procedure UpdateLastUserMessage(AConversationId: Int64; const AContent: string);
   end;
 
 implementation
@@ -45,6 +53,40 @@ begin
 end;
 
 procedure TNullChatRepository.DeleteConversation(AConversationId: Int64);
+begin
+end;
+
+function TNullChatRepository.AddFile(AConversationId: Int64; const AName: string; const AData: TBytes): TChatFileRef;
+begin
+  // Без базы файлы не хранятся: вложение пользователя нельзя было бы передать коду
+  raise Exception.Create('История недоступна: файлы не сохраняются.');
+end;
+
+function TNullChatRepository.LoadFileData(AFileId: Int64): TBytes;
+begin
+  Result := nil;
+end;
+
+function TNullChatRepository.LoadWorkspace(AConversationId: Int64; AMaxBytes: Int64; AMaxFiles: Integer;
+  out ASkipped: TArray<string>): TArray<TSandboxFile>;
+begin
+  ASkipped := nil;
+  Result := nil;
+end;
+
+procedure TNullChatRepository.DeleteLastMessages(AConversationId: Int64; ACount: Integer);
+begin
+end;
+
+procedure TNullChatRepository.DeleteUnlinkedFile(AFileId: Int64);
+begin
+end;
+
+procedure TNullChatRepository.DeleteUnlinkedFiles(AConversationId: Int64);
+begin
+end;
+
+procedure TNullChatRepository.UpdateLastUserMessage(AConversationId: Int64; const AContent: string);
 begin
 end;
 

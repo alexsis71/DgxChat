@@ -155,6 +155,111 @@ begin
   WriteLn('PASS: SQLite persistence, deletion and migration; legacy=', ALegacy);
 end;
 
+procedure TestFiles;
+var
+  LDatabase: string;
+  LRepository: IChatRepository;
+  LId: Int64;
+  LFirst, LSecond, LReport, LExtra, LStale: TChatFileRef;
+  LIndex: Integer;
+  LMessage: TChatMessage;
+  LMessages: TArray<TChatMessage>;
+  LWorkspace: TArray<TSandboxFile>;
+  LSkipped: TArray<string>;
+  LV1, LV2, LRep: TBytes;
+begin
+  LDatabase := TPath.GetTempFileName;
+  TFile.Delete(LDatabase);
+  try
+    LRepository := TSqliteChatRepository.Create(LDatabase);
+    LId := LRepository.CreateConversation('files');
+    LV1 := TEncoding.UTF8.GetBytes('a,b'#10'1,2'#10);
+    LV2 := TEncoding.UTF8.GetBytes('a,b'#10'1,2'#10'3,4'#10);
+    LRep := TEncoding.UTF8.GetBytes('report body');
+
+    LFirst := LRepository.AddFile(LId, 'data.csv', LV1);
+    Check(LFirst.Size = Length(LV1), 'File ref has the size');
+    LMessage := TChatMessage.Create(crUser, 'look at the file');
+    LMessage.Files := [LFirst];
+    LRepository.AddMessage(LId, LMessage);
+
+    // файл без сообщения (оборванный запрос) в рабочий каталог не попадает
+    LRepository.AddFile(LId, 'lost.txt', TEncoding.UTF8.GetBytes('x'));
+    LSecond := LRepository.AddFile(LId, 'data.csv', LV2);
+    LReport := LRepository.AddFile(LId, 'report.txt', LRep);
+    LMessage := TChatMessage.Create(crAssistant, 'done');
+    LMessage.Files := [LSecond, LReport];
+    LRepository.AddMessage(LId, LMessage);
+
+    LRepository := nil;
+    LRepository := TSqliteChatRepository.Create(LDatabase);
+    LMessages := LRepository.LoadMessages(LId);
+    Check((Length(LMessages) = 2) and (Length(LMessages[0].Files) = 1) and (Length(LMessages[1].Files) = 2),
+      'Message files survive reopen');
+    Check((LMessages[0].Files[0].Id = LFirst.Id) and (LMessages[1].Files[1].Name = 'report.txt'), 'File refs are intact');
+    Check(Length(LRepository.LoadFileData(LFirst.Id)) = Length(LV1), 'File content is stored and returned');
+
+    LWorkspace := LRepository.LoadWorkspace(LId, 1024 * 1024, 8, LSkipped);
+    Check((Length(LWorkspace) = 2) and (Length(LSkipped) = 0), 'Workspace has latest versions only');
+    Check((LWorkspace[0].Name = 'data.csv') and (Length(LWorkspace[0].Data) = Length(LV2)), 'Workspace has the newest data.csv');
+    // лимит: самые новые файлы остаются, остальные уходят в список пропущенных
+    LWorkspace := LRepository.LoadWorkspace(LId, Length(LRep), 8, LSkipped);
+    Check((Length(LWorkspace) = 1) and (LWorkspace[0].Name = 'report.txt') and (Length(LSkipped) = 1),
+      'Workspace respects the size limit');
+
+    // правка вопроса и удаление ответа возвращают прежнюю версию файла
+    LRepository.UpdateLastUserMessage(LId, 'edited question');
+    LRepository.DeleteLastMessages(LId, 1);
+    LMessages := LRepository.LoadMessages(LId);
+    Check((Length(LMessages) = 1) and (LMessages[0].Content = 'edited question'), 'Edit and trim of the last messages');
+    Check(Length(LRepository.LoadFileData(LSecond.Id)) = 0, 'Files of a deleted message are deleted');
+    LWorkspace := LRepository.LoadWorkspace(LId, 1024 * 1024, 8, LSkipped);
+    Check((Length(LWorkspace) = 1) and (Length(LWorkspace[0].Data) = Length(LV1)), 'Older version is back after trim');
+
+    // накопление: после 9 файлов песочница не должна получать больше 8, а лишний уходит в список пропущенных (и после переоткрытия)
+    for LIndex := 1 to 8 do
+    begin
+      LExtra := LRepository.AddFile(LId, Format('f%d.txt', [LIndex]), LRep);
+      LMessage := TChatMessage.Create(crAssistant, 'file ' + IntToStr(LIndex));
+      LMessage.Files := [LExtra];
+      LRepository.AddMessage(LId, LMessage);
+    end;
+    LRepository := nil;
+    LRepository := TSqliteChatRepository.Create(LDatabase);
+    LWorkspace := LRepository.LoadWorkspace(LId, 1024 * 1024, 8, LSkipped);
+    Check((Length(LWorkspace) = 8) and (Length(LSkipped) = 1), 'Nine files: the newest eight are loaded, one is reported');
+    Check(LWorkspace[7].Name = 'f8.txt', 'The newest file is kept');
+
+    // вытесненная версия и остатки неудачных сохранений удаляются, привязанные файлы остаются
+    LStale := LRepository.AddFile(LId, 'report.csv', LRep);
+    LRepository.DeleteUnlinkedFile(LStale.Id);
+    Check(Length(LRepository.LoadFileData(LStale.Id)) = 0, 'A superseded unlinked file is deleted');
+    LRepository.DeleteUnlinkedFile(LFirst.Id);
+    Check(Length(LRepository.LoadFileData(LFirst.Id)) = Length(LV1), 'A linked file is not deleted as unlinked');
+    LStale := LRepository.AddFile(LId, 'lost.csv', LRep);
+    LRepository.DeleteUnlinkedFiles(LId);
+    Check(Length(LRepository.LoadFileData(LStale.Id)) = 0, 'Unlinked leftovers are deleted');
+    Check(Length(LRepository.LoadFileData(LFirst.Id)) = Length(LV1), 'Linked files survive the cleanup');
+
+    // исходный образец для правки хранится рядом с уменьшенным фото
+    LMessage := TChatMessage.Create(crUser, '/image blue');
+    LMessage.ImageBase64 := 'JPEGDATA';
+    LMessage.RefBase64 := 'PNGORIGINAL';
+    LRepository.AddMessage(LId, LMessage);
+    LMessages := LRepository.LoadMessages(LId);
+    Check((LMessages[High(LMessages)].RefBase64 = 'PNGORIGINAL') and (LMessages[High(LMessages)].ImageBase64 = 'JPEGDATA'),
+      'Reference image is stored separately from the vision photo');
+
+    LRepository.DeleteConversation(LId);
+    Check(Length(LRepository.LoadFileData(LFirst.Id)) = 0, 'Deleting the conversation deletes its files');
+    LRepository := nil;
+  finally
+    LRepository := nil;
+    if TFile.Exists(LDatabase) then TFile.Delete(LDatabase);
+  end;
+  WriteLn('PASS: conversation files, workspace, trim and edit');
+end;
+
 var
   LFixture, LImage: string;
 begin
@@ -166,6 +271,7 @@ begin
     TestRepository(LImage, False);
     TestRepository(LImage, True);
     TestRepository(LImage, True, 1);
+    TestFiles;
     WriteLn('ALL PASSED');
   except
     on E: Exception do

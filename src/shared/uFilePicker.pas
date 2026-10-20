@@ -9,8 +9,12 @@ type
   TPickedFileProc = reference to procedure(const AName: string; const ABytes: TBytes);
   TPickErrorProc = reference to procedure(const AMessage: string);
 
-/// <summary>Выбор PDF: на Android — системный выбор документа (Storage Access Framework, разрешения не нужны),
-/// на Windows — диалог открытия. Ровно один из колбэков вызывается в главном потоке.</summary>
+/// <summary>Выбор файла: на Android — системный выбор документа (Storage Access Framework, разрешения не нужны),
+/// на Windows — диалог открытия. Ровно один из колбэков вызывается в главном потоке.
+/// AMime — тип для Android ('application/pdf', '*/*'), AFilter — фильтр диалога Windows ('PDF|*.pdf').</summary>
+procedure PickFile(AMaxBytes: Integer; const AMime, AFilter: string; const AOnPicked: TPickedFileProc;
+  const AOnCancel: TProc; const AOnError: TPickErrorProc);
+/// <summary>Выбор PDF: то же, что PickFile для документов PDF.</summary>
 procedure PickPdf(AMaxBytes: Integer; const AOnPicked: TPickedFileProc; const AOnCancel: TProc;
   const AOnError: TPickErrorProc);
 
@@ -50,8 +54,8 @@ type
   public
     constructor Create;
     destructor Destroy; override;
-    procedure Start(AMaxBytes: Integer; const AOnPicked: TPickedFileProc; const AOnCancel: TProc;
-      const AOnError: TPickErrorProc);
+    procedure Start(AMaxBytes: Integer; const AMime: string; const AOnPicked: TPickedFileProc;
+      const AOnCancel: TProc; const AOnError: TPickErrorProc);
   end;
 
 var
@@ -69,8 +73,8 @@ begin
   inherited;
 end;
 
-procedure TAndroidPicker.Start(AMaxBytes: Integer; const AOnPicked: TPickedFileProc; const AOnCancel: TProc;
-  const AOnError: TPickErrorProc);
+procedure TAndroidPicker.Start(AMaxBytes: Integer; const AMime: string; const AOnPicked: TPickedFileProc;
+  const AOnCancel: TProc; const AOnError: TPickErrorProc);
 var
   LIntent: JIntent;
 begin
@@ -81,7 +85,7 @@ begin
   FActive := True;
   LIntent := TJIntent.JavaClass.init(TJIntent.JavaClass.ACTION_OPEN_DOCUMENT);
   LIntent.addCategory(TJIntent.JavaClass.CATEGORY_OPENABLE);
-  LIntent.setType(StringToJString('application/pdf'));
+  LIntent.setType(StringToJString(AMime));
   TAndroidHelper.Activity.startActivityForResult(LIntent, REQUEST_PICK_PDF);
 end;
 
@@ -121,7 +125,7 @@ var
   LRead: Integer;
 begin
   LResolver := TAndroidHelper.Context.getContentResolver;
-  LName := 'document.pdf';
+  LName := 'file';
   LCursor := LResolver.query(AUri, nil, nil, nil, nil);
   if LCursor <> nil then
     try
@@ -162,13 +166,13 @@ begin
 end;
 {$ENDIF}
 
-procedure PickPdf(AMaxBytes: Integer; const AOnPicked: TPickedFileProc; const AOnCancel: TProc;
-  const AOnError: TPickErrorProc);
+procedure PickFile(AMaxBytes: Integer; const AMime, AFilter: string; const AOnPicked: TPickedFileProc;
+  const AOnCancel: TProc; const AOnError: TPickErrorProc);
 {$IF DEFINED(ANDROID)}
 begin
   if GPicker = nil then
     GPicker := TAndroidPicker.Create;
-  GPicker.Start(AMaxBytes, AOnPicked, AOnCancel, AOnError);
+  GPicker.Start(AMaxBytes, AMime, AOnPicked, AOnCancel, AOnError);
 end;
 {$ELSE}
 var
@@ -177,7 +181,7 @@ var
 begin
   LDialog := TOpenDialog.Create(nil);
   try
-    LDialog.Filter := 'PDF|*.pdf';
+    LDialog.Filter := AFilter;
     if not LDialog.Execute then
     begin
       AOnCancel();
@@ -201,6 +205,12 @@ begin
   end;
 end;
 {$ENDIF}
+
+procedure PickPdf(AMaxBytes: Integer; const AOnPicked: TPickedFileProc; const AOnCancel: TProc;
+  const AOnError: TPickErrorProc);
+begin
+  PickFile(AMaxBytes, 'application/pdf', 'PDF|*.pdf', AOnPicked, AOnCancel, AOnError);
+end;
 
 {$IF DEFINED(ANDROID)}
 initialization

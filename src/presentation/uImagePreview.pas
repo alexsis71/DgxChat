@@ -11,7 +11,10 @@ type
     FImage: TImage;
     procedure BackClick(Sender: TObject);
     procedure ExportClick(Sender: TObject);
+    procedure UseClick(Sender: TObject);
+    procedure EditClick(Sender: TObject);
   public
+    /// <summary>Результат закрытия: mrYes — «В сообщение», mrRetry — «Изменить», mrOk — «Назад».</summary>
     constructor CreateImage(AOwner: TComponent; const ABase64: string);
   end;
 
@@ -22,7 +25,7 @@ uses System.Types, System.UITypes, System.NetEncoding, System.IOUtils,
   FMX.MediaLibrary, uChatUi;
 
 constructor TfrmImagePreview.CreateImage(AOwner: TComponent; const ABase64: string);
-var Top: TLayout; Button: TRectangle; Stream: TBytesStream;
+var Top, Bottom: TLayout; Button: TRectangle; Stream: TBytesStream;
 begin
   inherited CreateNew(AOwner);
   FBase64 := ABase64;
@@ -41,6 +44,19 @@ begin
   {$ENDIF}
   Button.Align := TAlignLayout.Right;
   Button.Width := 130;
+  // Повторное использование: прикрепить к следующему сообщению или взять образцом для правки
+  Bottom := TLayout.Create(Self);
+  Bottom.Parent := Self;
+  Bottom.Align := TAlignLayout.Bottom;
+  Bottom.Height := 56;
+  Button := CreateButton(Bottom, 'В сообщение', clrPanel2, clrAccent2, UseClick);
+  Button.Align := TAlignLayout.Left;
+  Button.Width := 150;
+  Button.Margins.Rect := TRectF.Create(8, 6, 0, 6);
+  Button := CreateButton(Bottom, 'Изменить', clrAccent, clrBg, EditClick);
+  Button.Align := TAlignLayout.Right;
+  Button.Width := 150;
+  Button.Margins.Rect := TRectF.Create(0, 6, 8, 6);
   FImage := TImage.Create(Self);
   FImage.Parent := Self;
   FImage.Align := TAlignLayout.Client;
@@ -53,6 +69,16 @@ end;
 procedure TfrmImagePreview.BackClick(Sender: TObject);
 begin
   ModalResult := mrOk;
+end;
+
+procedure TfrmImagePreview.UseClick(Sender: TObject);
+begin
+  ModalResult := mrYes;
+end;
+
+procedure TfrmImagePreview.EditClick(Sender: TObject);
+begin
+  ModalResult := mrRetry;
 end;
 
 procedure TfrmImagePreview.ExportClick(Sender: TObject);

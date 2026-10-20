@@ -59,6 +59,10 @@ type
     FBtnPhoto: TRectangle;
     FPendingImage: string;
     FFileFinal: Boolean;
+    /// <summary>Код создал файлы в текущем ответе (если текста нет, показываем «Файлы готовы»).</summary>
+    FRunFiles: Boolean;
+    /// <summary>В поле ввода правится последний вопрос: «Отправить» превращается в «Изменить».</summary>
+    FEditing: Boolean;
     FLife: ILifetime;
     FPhotoBusy: Boolean;
     FCameraAction: TTakePhotoFromCameraAction;
@@ -109,6 +113,7 @@ type
       const AThinkingOverride: string = '');
     procedure HideKeyboard;
     procedure OpenImage(const ABase64: string);
+    procedure UseImage(const ABase64: string; AEdit: Boolean);
     procedure AskNetworkApproval(const ACode: string; ADecide: TProc<TNetworkDecision>;
       ARegisterDismiss: TProc<TProc>);
     procedure PhotoClick(Sender: TObject);
@@ -116,6 +121,11 @@ type
     procedure TakeFromLibrary;
     procedure TakeFromFile;
     procedure AttachPdf;
+    procedure AttachAnyFile;
+    procedure UpdateAttachCaption;
+    procedure OpenAttachment(AId: Int64; const AName: string);
+    procedure BubbleMenu(const ARequest: TBubbleMenuRequest);
+    procedure SendEdit;
     procedure OpenFile(const AName, ABase64: string);
     procedure OpenCode(const AName, AText: string);
     procedure PhotoTaken(Image: TBitmap);
@@ -164,12 +174,17 @@ const
   // Токены размышлений на лету неизвестны (usage приходит в конце), оцениваем по длине: в среднем ~2,5 символа на токен
   CHARS_PER_TOKEN = 2.5;
   PHOTO_BUTTON = 44;
+  // Значки верхней панели и «+» вложения крупнее обычного текста кнопок
+  TOP_GLYPH_SIZE = 22;
+  PLUS_GLYPH_SIZE = 26;
+  // Столько принимает песочница на все файлы диалога вместе
+  MAX_ATTACH_BYTES = 8 * 1024 * 1024;
 
 resourcestring
   SSend = 'Отправить';
   SStop = 'Стоп';
   SRetry = 'Повторить';
-  SPhoto = 'Фото';
+  SPhoto = '+';
   SPhotoTitle = 'Вложение к вопросу';
   SPdfAttach = 'Прикрепить PDF';
   SPdfAttachSub = 'Модель получит текст документа';
@@ -220,6 +235,49 @@ resourcestring
   SHistoryUnavailable = 'История диалогов недоступна: ';
   SStopped = '(остановлено)';
   SLengthNote = '[Ответ обрезан: достигнут лимит токенов]';
+  SFileAttach = 'Прикрепить файл';
+  SFileAttachSub = 'Для обработки кодом: таблицы, тексты, документы';
+  SFileRemove = 'Убрать файлы';
+  SFileAttached = 'Файл прикреплён: %s';
+  SFilesPrefix = '[Файлы: %s]';
+  SFilesQuestion = 'Что в этих файлах?';
+  SFilesFilter = 'Все файлы|*.*';
+  SFileNeedsCode = 'Файлы обрабатываются кодом. Включите «Выполнение кода (Python)» в настройках.';
+  SMsgTitle = 'Сообщение';
+  SMsgCopy = 'Копировать';
+  SMsgRegen = 'Повторить ответ';
+  SMsgRegenSub = 'Другой ответ на тот же вопрос';
+  SMsgEdit = 'Изменить вопрос';
+  SMsgEditSub = 'Исправить текст и спросить заново';
+  SEditHint = 'Исправьте вопрос и нажмите «Изменить»';
+  SImageAttached = 'Изображение прикреплено к сообщению';
+  SImageEditHint = 'Опишите, что изменить, и нажмите «Отправить»';
+  SSendEdit = 'Изменить';
+
+function StartsWithAttachMark(const AText: string): Boolean;
+begin
+  Result := AText.StartsWith(Copy(SPdfPrefix, 1, Pos('%', SPdfPrefix) - 1)) or
+    AText.StartsWith(Copy(SFilesPrefix, 1, Pos('%', SFilesPrefix) - 1));
+end;
+
+/// <summary>У вопроса с вложениями первые строки — пометки «[PDF: …]» и «[Файлы: …]»: при правке текста они остаются.</summary>
+function KeepAttachPrefix(const AOld, ANew: string): string;
+var
+  LRest: string;
+  LPos: Integer;
+begin
+  Result := '';
+  LRest := AOld;
+  while StartsWithAttachMark(LRest) do
+  begin
+    LPos := LRest.IndexOf(sLineBreak);
+    if LPos < 0 then
+      Break;
+    Result := Result + LRest.Substring(0, LPos + Length(sLineBreak));
+    LRest := LRest.Substring(LPos + Length(sLineBreak));
+  end;
+  Result := Result + ANew;
+end;
 
 { TfrmMain }
 
@@ -269,6 +327,24 @@ begin
     begin
       CopyText(AText);
     end;
+  FView.OnOpenAttachment :=
+    procedure(AId: Int64; AName: string)
+    begin
+      OpenAttachment(AId, AName);
+    end;
+  FView.OnBubbleMenu :=
+    procedure(ARequest: TBubbleMenuRequest)
+    begin
+      BubbleMenu(ARequest);
+    end;
+  // Код создал файлы: кнопки появляются в текущем ответе сразу, не дожидаясь конца
+  FService.OnFilesCreated :=
+    procedure(const AFiles: TArray<TChatFileRef>)
+    begin
+      FRunFiles := True;
+      if FCurrentBubble <> nil then
+        FView.SetFiles(FCurrentBubble, AFiles);
+    end;
   UpdateModelCaption;
   UpdateThinkCaption;
   SetBusyUi(False);
@@ -301,6 +377,9 @@ begin
   FBtnModel := CreateButton(FTop, '', clrPanel2, clrAccent2, ModelClick);
   FBtnNew := CreateButton(FTop, '+', clrSidebar, clrAccent2, NewClick);
   FBtnSettings := CreateButton(FTop, '⚙', clrSidebar, clrAccent2, SettingsClick);
+  ButtonText(FBtnHistory).Font.Size := TOP_GLYPH_SIZE;
+  ButtonText(FBtnNew).Font.Size := TOP_GLYPH_SIZE;
+  ButtonText(FBtnSettings).Font.Size := TOP_GLYPH_SIZE;
 
   FBottom := CreateRect(Self, clrSidebar, TAlphaColorRec.Null, 0);
   FBottom.Align := TAlignLayout.Bottom;
@@ -311,7 +390,7 @@ begin
   FInput.OnChangeTracking := InputChanged;
   FBtnSend := CreateButton(FBottom, SSend, clrAccent, clrBg, SendClick);
   FBtnPhoto := CreateButton(FBottom, SPhoto, clrPanel2, clrAccent2, PhotoClick);
-  ButtonText(FBtnPhoto).Font.Size := 12;
+  ButtonText(FBtnPhoto).Font.Size := PLUS_GLYPH_SIZE;
   FBtnThink := CreateButton(FBottom, '', clrPanel2, clrAccent2, ThinkClick);
   ButtonText(FBtnThink).Font.Size := 12;
   FBtnQuick := CreateButton(FBottom, SQuickAnswer, clrAccent, clrBg, QuickClick);
@@ -479,10 +558,14 @@ procedure TfrmMain.ShowToast(const AText: string);
 const
   TOAST_WIDTH = 150;
   TOAST_HEIGHT = 36;
+var
+  LWidth: Single;
 begin
   (FToast.Children[0] as TText).Text := AText;
-  FToast.SetBounds((ClientWidth - TOAST_WIDTH) / 2,
-    ClientHeight - INPUT_BAR_HEIGHT - TOAST_HEIGHT - 12, TOAST_WIDTH, TOAST_HEIGHT);
+  // Длинные сообщения («Файл прикреплён: имя») шире стандартной плашки, но не шире экрана
+  LWidth := Min(ClientWidth - 24, Max(TOAST_WIDTH, Round(Length(AText) * 8.5) + 24));
+  FToast.SetBounds((ClientWidth - LWidth) / 2,
+    ClientHeight - INPUT_BAR_HEIGHT - TOAST_HEIGHT - 12, LWidth, TOAST_HEIGHT);
   FToast.Visible := True;
   FToast.BringToFront;
   FToastTimer.Enabled := False;
@@ -577,8 +660,11 @@ procedure TfrmMain.UpdateSendCaption;
 begin
   if FBusyUi then
     ButtonText(FBtnSend).Text := SStop
+  else if FEditing then
+    ButtonText(FBtnSend).Text := SSendEdit
   // «Повторить» вместо «Отправить», когда последний вопрос остался без ответа и поле пустое
-  else if (Trim(FInput.Text) = '') and (FPendingImage = '') and (FService <> nil) and (FService.DocumentName = '') and FService.CanRetry then
+  else if (Trim(FInput.Text) = '') and (FPendingImage = '') and (FService <> nil) and (FService.DocumentName = '') and
+    (FService.PendingFileCount = 0) and FService.CanRetry then
     ButtonText(FBtnSend).Text := SRetry
   else
     ButtonText(FBtnSend).Text := SSend;
@@ -591,7 +677,9 @@ end;
 
 procedure TfrmMain.ResetChatView;
 begin
+  FEditing := False;
   FService.ClearDocument;
+  FService.ClearFiles;
   ClearPhoto;
   // Запрос отсоединён (Detach), его завершение интерфейсу уже не придёт: всё, что оно возвращало, сбрасываем здесь
   FRenderTimer.Enabled := False;
@@ -662,6 +750,9 @@ var
   LBubble: TChatBubble;
   LBody: string;
   LSources: TArray<TSearchResult>;
+  LPrefix: string;
+  LNames: string;
+  LFile: TChatFileRef;
 begin
   if (AMessage.Role = crAssistant) and SplitSources(AMessage.Content, LBody, LSources) then
   begin
@@ -671,30 +762,50 @@ begin
   end
   else
   begin
+    LPrefix := '';
     if AMessage.DocName <> '' then
-      LBubble := FView.Add(AMessage.Role, Format(SPdfPrefix, [AMessage.DocName]) + sLineBreak + AMessage.Content)
-    else
-      LBubble := FView.Add(AMessage.Role, AMessage.Content);
+      LPrefix := Format(SPdfPrefix, [AMessage.DocName]) + sLineBreak;
+    if (AMessage.Role = crUser) and (Length(AMessage.Files) > 0) then
+    begin
+      LNames := '';
+      for LFile in AMessage.Files do
+      begin
+        if LNames <> '' then
+          LNames := LNames + ', ';
+        LNames := LNames + LFile.Name;
+      end;
+      LPrefix := LPrefix + Format(SFilesPrefix, [LNames]) + sLineBreak;
+    end;
+    LBubble := FView.Add(AMessage.Role, LPrefix + AMessage.Content);
     if AMessage.ImageBase64 <> '' then
       FView.SetImage(LBubble, AMessage.ImageBase64);
   end;
   if (AMessage.Role = crAssistant) and (AMessage.FileBase64 <> '') then
     FView.SetFile(LBubble, AMessage.FileName, AMessage.FileBase64);
+  if (AMessage.Role = crAssistant) and (Length(AMessage.Files) > 0) then
+    FView.SetFiles(LBubble, AMessage.Files);
 end;
 
 procedure TfrmMain.SendClick(Sender: TObject);
 var
   LText: string;
   LImage: string;
+  LHasAttachment: Boolean;
 begin
   if FService.Busy then
   begin
     FService.Cancel;
     Exit;
   end;
+  if FEditing then
+  begin
+    SendEdit;
+    Exit;
+  end;
 
   LText := Trim(FInput.Text);
-  if (LText = '') and (FPendingImage = '') and (FService.DocumentName = '') then
+  LHasAttachment := (FPendingImage <> '') or (FService.DocumentName <> '') or (FService.PendingFileCount > 0);
+  if (LText = '') and not LHasAttachment then
   begin
     // пустое поле + «Повторить»
     if FService.CanRetry then
@@ -703,10 +814,12 @@ begin
   end;
   if LText = '' then
   begin
-    if (FPendingImage = '') and (FService.DocumentName <> '') then
+    if FPendingImage <> '' then
+      LText := SPhotoQuestion
+    else if FService.DocumentName <> '' then
       LText := SPdfQuestion
     else
-      LText := SPhotoQuestion;
+      LText := SFilesQuestion;
   end;
   LImage := FPendingImage;
   FInput.Text := '';
@@ -721,13 +834,30 @@ end;
 procedure TfrmMain.ClearPhoto;
 begin
   FPendingImage := '';
+  if FService <> nil then
+    FService.ClearReference;
   FBtnPhoto.Fill.Bitmap.Bitmap.SetSize(0, 0);
   FBtnPhoto.Fill.Kind := TBrushKind.Solid;
   FBtnPhoto.Fill.Color := clrPanel2;
-  if (FService <> nil) and (FService.DocumentName <> '') then
+  UpdateAttachCaption;
+end;
+
+procedure TfrmMain.UpdateAttachCaption;
+begin
+  // Миниатюра фото важнее подписи
+  // «+» крупный значок, подписи «PDF» и «Файл» — обычным мелким текстом
+  ButtonText(FBtnPhoto).Font.Size := 12;
+  if FPendingImage <> '' then
+    ButtonText(FBtnPhoto).Text := ''
+  else if (FService <> nil) and (FService.DocumentName <> '') then
     ButtonText(FBtnPhoto).Text := 'PDF'
+  else if (FService <> nil) and (FService.PendingFileCount > 0) then
+    ButtonText(FBtnPhoto).Text := 'Файл'
   else
+  begin
     ButtonText(FBtnPhoto).Text := SPhoto;
+    ButtonText(FBtnPhoto).Font.Size := PLUS_GLYPH_SIZE;
+  end;
   UpdateSendCaption;
 end;
 
@@ -743,6 +873,7 @@ var
 begin
   if (ABitmap = nil) or ABitmap.IsEmpty then
     raise Exception.Create(SPhotoFailed);
+  FService.ClearReference;
   LBitmap := TBitmap.Create;
   try
     LBitmap.Assign(ABitmap);
@@ -895,13 +1026,16 @@ begin
     LEntries := LEntries + [TListEntry.Create('remove', SPhotoRemove, SPhotoRemoveSub, False)];
   if FService.DocumentName <> '' then
     LEntries := LEntries + [TListEntry.Create('removepdf', SPdfRemove, FService.DocumentName, False)];
+  if FService.PendingFileCount > 0 then
+    LEntries := LEntries + [TListEntry.Create('removefiles', SFileRemove, FService.PendingFileNames, False)];
   {$IF DEFINED(ANDROID) OR DEFINED(IOS)}
   LEntries := LEntries + [TListEntry.Create('camera', SPhotoCamera, SPhotoCameraSub, False),
     TListEntry.Create('library', SPhotoLibrary, '', False)];
   {$ELSE}
   LEntries := LEntries + [TListEntry.Create('file', SPhotoFile, '', False)];
   {$ENDIF}
-  LEntries := LEntries + [TListEntry.Create('pdf', SPdfAttach, SPdfAttachSub, False)];
+  LEntries := LEntries + [TListEntry.Create('pdf', SPdfAttach, SPdfAttachSub, False),
+    TListEntry.Create('attach', SFileAttach, SFileAttachSub, False)];
 
   LList := TfrmList.Create(Self);
   LList.Setup(SPhotoTitle, LEntries, False, '', nil);
@@ -934,8 +1068,15 @@ begin
               else
                 UpdateSendCaption;
             end
+            else if LKey = 'removefiles' then
+            begin
+              FService.ClearFiles;
+              UpdateAttachCaption;
+            end
             else if LKey = 'pdf' then
               AttachPdf
+            else if LKey = 'attach' then
+              AttachAnyFile
             else if LKey = 'file' then
               TakeFromFile;
           except
@@ -977,9 +1118,7 @@ begin
             Exit;
           end;
           // Фото в кнопке важнее подписи: пока фото прикреплено, миниатюра остаётся
-          if FPendingImage = '' then
-            ButtonText(FBtnPhoto).Text := 'PDF';
-          UpdateSendCaption;
+          UpdateAttachCaption;
           if ATruncated then
             ShowToast(Format(SPdfTruncated, [ADocName, APages]))
           else
@@ -998,6 +1137,136 @@ begin
       SetPhotoBusy(False);
       ShowMessage(AMessage);
     end);
+end;
+
+procedure TfrmMain.AttachAnyFile;
+var
+  LLife: ILifetime;
+begin
+  // Файлы читает код в песочнице: без него прикреплять нечего
+  if not FService.CodeEnabled then
+  begin
+    ShowMessage(SFileNeedsCode);
+    Exit;
+  end;
+  LLife := FLife;
+  SetPhotoBusy(True);
+  PickFile(MAX_ATTACH_BYTES, '*/*', SFilesFilter,
+    procedure(const AName: string; const ABytes: TBytes)
+    var
+      LError: string;
+    begin
+      if not LLife.Alive then
+        Exit;
+      SetPhotoBusy(False);
+      LError := FService.AttachFile(AName, ABytes);
+      if LError <> '' then
+      begin
+        ShowMessage(LError);
+        Exit;
+      end;
+      UpdateAttachCaption;
+      ShowToast(Format(SFileAttached, [AName]));
+    end,
+    procedure
+    begin
+      if LLife.Alive then
+        SetPhotoBusy(False);
+    end,
+    procedure(const AMessage: string)
+    begin
+      if not LLife.Alive then
+        Exit;
+      SetPhotoBusy(False);
+      ShowMessage(AMessage);
+    end);
+end;
+
+procedure TfrmMain.OpenAttachment(AId: Int64; const AName: string);
+var
+  LBytes: TBytes;
+  LExt: string;
+begin
+  try
+    LBytes := FService.LoadFileData(AId);
+    if Length(LBytes) = 0 then
+      raise Exception.Create('файл не найден в истории');
+    LExt := ExtractFileExt(AName);
+    if LExt = '' then
+      LExt := '.*';
+    ExportFile(FScroll, LBytes, AName, 'Файл|*' + LExt);
+  except
+    on E: Exception do
+      ShowMessage('Не удалось открыть файл: ' + E.Message);
+  end;
+end;
+
+procedure TfrmMain.BubbleMenu(const ARequest: TBubbleMenuRequest);
+var
+  LList: TfrmList;
+  LEntries: TArray<TListEntry>;
+  LText: string;
+begin
+  LText := ARequest.Text;
+  LEntries := [TListEntry.Create('copy', SMsgCopy, '', False)];
+  // Повтор и правка — только пока ничего не генерируется
+  if not FService.Busy then
+  begin
+    if ARequest.IsLast and (ARequest.Role = crAssistant) and FService.CanRegenerate then
+      LEntries := LEntries + [TListEntry.Create('regen', SMsgRegen, SMsgRegenSub, False)];
+    if ARequest.IsLastUser and FService.CanEditLast then
+      LEntries := LEntries + [TListEntry.Create('edit', SMsgEdit, SMsgEditSub, False)];
+  end;
+  LList := TfrmList.Create(Self);
+  LList.Setup(SMsgTitle, LEntries, False, '', nil);
+  ShowModalAndFree(LList,
+    procedure(AResult: TModalResult)
+    var
+      LKey: string;
+    begin
+      if AResult <> mrOk then
+        Exit;
+      LKey := LList.SelectedKey;
+      if LKey = 'copy' then
+        CopyText(LText)
+      else if (LKey = 'regen') and (not FService.Busy) and FService.CanRegenerate then
+        StartRequest('', True)
+      else if (LKey = 'edit') and (not FService.Busy) and FService.CanEditLast then
+      begin
+        // Фокус в поле не ставим: окно меню ещё закрывается
+        FEditing := True;
+        FInput.Text := FService.LastUserText;
+        UpdateSendCaption;
+        ShowToast(SEditHint);
+      end;
+    end);
+end;
+
+procedure TfrmMain.SendEdit;
+var
+  LText: string;
+  LError: string;
+begin
+  FEditing := False;
+  LText := Trim(FInput.Text);
+  // Пустое поле — отказ от правки
+  if LText = '' then
+  begin
+    UpdateSendCaption;
+    Exit;
+  end;
+  LError := FService.EditLastUser(LText);
+  if LError <> '' then
+  begin
+    ShowMessage(LError);
+    UpdateSendCaption;
+    Exit;
+  end;
+  FInput.Text := '';
+  // Ответ на старый вопрос убираем; пузырь вопроса получает новый текст, пометки о вложениях остаются
+  FView.RemoveLastAssistant;
+  FView.SetLastUserText(KeepAttachPrefix(FView.LastUserText, LText));
+  StartRequest('', True);
 end;
 
 procedure TfrmMain.OpenCode(const AName, AText: string);
@@ -1055,14 +1324,70 @@ begin
 end;
 
 procedure TfrmMain.OpenImage(const ABase64: string);
-var Preview: TfrmImagePreview;
+var
+  Preview: TfrmImagePreview;
+  LImage: string;
 begin
+  LImage := ABase64;
   try
     Preview := TfrmImagePreview.CreateImage(Self, ABase64);
-    ShowModalAndFree(Preview, procedure(AResult: TModalResult) begin end);
+    ShowModalAndFree(Preview,
+      procedure(AResult: TModalResult)
+      begin
+        // Работает для любого изображения ленты: фото пользователя, результат генерации, сохранённая история
+        if AResult = mrYes then
+          UseImage(LImage, False)
+        else if AResult = mrRetry then
+          UseImage(LImage, True);
+      end);
   except
     on E: Exception do ShowMessage('Не удалось открыть изображение: ' + E.Message);
   end;
+end;
+
+procedure TfrmMain.UseImage(const ABase64: string; AEdit: Boolean);
+var
+  LStream: TBytesStream;
+  LBitmap: TBitmap;
+  LText: string;
+begin
+  try
+    LStream := TBytesStream.Create(TNetEncoding.Base64String.DecodeStringToBytes(ABase64));
+    try
+      LBitmap := TBitmap.Create;
+      try
+        LBitmap.LoadFromStream(LStream);
+        // Для vision — то же вложение, что снимок: уменьшение до предела и JPEG
+        AttachBitmap(LBitmap);
+      finally
+        LBitmap.Free;
+      end;
+    finally
+      LStream.Free;
+    end;
+  except
+    on E: Exception do
+    begin
+      ShowMessage(E.Message);
+      Exit;
+    end;
+  end;
+  // Правка текста вопроса в поле прерывается: к сообщению теперь относится изображение
+  FEditing := False;
+  if not AEdit then
+  begin
+    UpdateSendCaption;
+    ShowToast(SImageAttached);
+    Exit;
+  end;
+  // «Изменить»: образцом служит исходная картинка (PNG с прозрачностью, полный размер); она не идёт в vision
+  FService.AttachReference(ABase64);
+  // Пользователь описывает правку командой /image
+  LText := Trim(FInput.Text);
+  if not IsImageCommand(LText) then
+    FInput.Text := Trim('/image ' + LText) + ' ';
+  UpdateSendCaption;
+  ShowToast(SImageEditHint);
 end;
 
 procedure TfrmMain.HideKeyboard;
@@ -1091,19 +1416,24 @@ var
   LImageProgress: TImageProgressProc;
   LFileReceived: TGeneratedFileProc;
   LDocName: string;
+  LFileNames: string;
+  LPrefix: string;
 begin
   HideKeyboard;
   // Имя вложения запоминаем до отправки: сервис сбрасывает его, когда вопрос ушёл в историю
   LDocName := FService.DocumentName;
+  LFileNames := FService.PendingFileNames;
   if ARetry then
     FView.RemoveLastAssistant
   else
   begin
     var LUserBubble: TChatBubble;
+    LPrefix := '';
     if LDocName <> '' then
-      LUserBubble := FView.Add(crUser, Format(SPdfPrefix, [LDocName]) + sLineBreak + AText)
-    else
-      LUserBubble := FView.Add(crUser, AText);
+      LPrefix := Format(SPdfPrefix, [LDocName]) + sLineBreak;
+    if LFileNames <> '' then
+      LPrefix := LPrefix + Format(SFilesPrefix, [LFileNames]) + sLineBreak;
+    LUserBubble := FView.Add(crUser, LPrefix + AText);
     if AImage <> '' then
       FView.SetImage(LUserBubble, AImage);
   end;
@@ -1113,6 +1443,7 @@ begin
   FImageRequest := IsImageCommand(AText);
   FImageFinal := False;
   FFileFinal := False;
+  FRunFiles := False;
   FCurrentBubble.Txt.Color := clrText;
   FRenderDirty := False;
   FShown := 0;
@@ -1198,6 +1529,8 @@ begin
             FView.SetText(FCurrentBubble, 'Изображение создано.')
           else if FFileFinal then
             FView.SetText(FCurrentBubble, 'PDF создан.')
+          else if FRunFiles then
+            FView.SetText(FCurrentBubble, 'Файлы готовы.')
           else if AFinish = cfStopped then
             FView.SetText(FCurrentBubble, SStopped)
           else

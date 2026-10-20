@@ -7,6 +7,8 @@ uses
   System.Classes,
   System.IOUtils,
   System.DateUtils,
+  System.NetEncoding,
+  System.Variants,
   System.Generics.Collections,
   Data.DB,
   FireDAC.Stan.Intf,
@@ -44,6 +46,14 @@ type
     function LoadMessages(AConversationId: Int64): TArray<TChatMessage>;
     procedure AddMessage(AConversationId: Int64; const AMessage: TChatMessage);
     procedure DeleteConversation(AConversationId: Int64);
+    function AddFile(AConversationId: Int64; const AName: string; const AData: TBytes): TChatFileRef;
+    function LoadFileData(AFileId: Int64): TBytes;
+    function LoadWorkspace(AConversationId: Int64; AMaxBytes: Int64; AMaxFiles: Integer;
+      out ASkipped: TArray<string>): TArray<TSandboxFile>;
+    procedure DeleteLastMessages(AConversationId: Int64; ACount: Integer);
+    procedure DeleteUnlinkedFile(AFileId: Int64);
+    procedure DeleteUnlinkedFiles(AConversationId: Int64);
+    procedure UpdateLastUserMessage(AConversationId: Int64; const AContent: string);
   end;
 
 implementation
@@ -148,8 +158,50 @@ begin
     end;
   end;
 
+  // v4: файлы диалога (вложения пользователя и результаты кода). message_id пуст, пока файл не привязан к сохранённому
+  // сообщению; такие файлы в рабочий каталог не попадают. Удаление сообщения удаляет и его файлы.
+  if LVersion < 4 then
+  begin
+    FConnection.StartTransaction;
+    try
+      FConnection.ExecSQL('ALTER TABLE messages ADD COLUMN files_json TEXT NOT NULL DEFAULT ' + QuotedStr(''));
+      FConnection.ExecSQL(
+        'CREATE TABLE IF NOT EXISTS files (' +
+        'id INTEGER PRIMARY KEY AUTOINCREMENT, ' +
+        'conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE, ' +
+        'message_id INTEGER REFERENCES messages(id) ON DELETE CASCADE, ' +
+        'name TEXT NOT NULL, ' +
+        'size INTEGER NOT NULL, ' +
+        'data_base64 TEXT NOT NULL, ' +
+        'created_at INTEGER NOT NULL)');
+      FConnection.ExecSQL('PRAGMA user_version = 4');
+      FConnection.Commit;
+    except
+      FConnection.Rollback;
+      raise;
+    end;
+  end;
+
+  // v5: образец для правки картинки в исходном виде (PNG с прозрачностью, полный размер); для vision остаётся image_base64
+  if LVersion < 5 then
+  begin
+    FConnection.StartTransaction;
+    try
+      FConnection.ExecSQL('ALTER TABLE messages ADD COLUMN ref_base64 TEXT NOT NULL DEFAULT ' + QuotedStr(''));
+      FConnection.ExecSQL('PRAGMA user_version = 5');
+      FConnection.Commit;
+    except
+      FConnection.Rollback;
+      raise;
+    end;
+  end;
+
   FConnection.ExecSQL(
     'CREATE INDEX IF NOT EXISTS ix_messages_conversation ON messages (conversation_id)');
+  FConnection.ExecSQL(
+    'CREATE INDEX IF NOT EXISTS ix_files_conversation ON files (conversation_id)');
+  FConnection.ExecSQL(
+    'CREATE INDEX IF NOT EXISTS ix_files_message ON files (message_id)');
 end;
 
 function TSqliteChatRepository.NowUnix: Int64;
@@ -205,7 +257,7 @@ begin
   LQuery := TFDQuery.Create(nil);
   try
     LQuery.Connection := FConnection;
-    LQuery.SQL.Text := 'SELECT role, content, image_base64, doc_name, doc_text, file_name, file_base64 FROM messages WHERE conversation_id = :id ORDER BY id';
+    LQuery.SQL.Text := 'SELECT role, content, image_base64, doc_name, doc_text, file_name, file_base64, files_json, ref_base64 FROM messages WHERE conversation_id = :id ORDER BY id';
     LQuery.ParamByName('id').AsLargeInt := AConversationId;
     LQuery.Open;
     while not LQuery.Eof do
@@ -218,6 +270,8 @@ begin
       LMessage.DocText := LQuery.FieldByName('doc_text').AsString;
       LMessage.FileName := LQuery.FieldByName('file_name').AsString;
       LMessage.FileBase64 := LQuery.FieldByName('file_base64').AsString;
+      LMessage.Files := ChatFilesFromJson(LQuery.FieldByName('files_json').AsString);
+      LMessage.RefBase64 := LQuery.FieldByName('ref_base64').AsString;
       LList.Add(LMessage);
       LQuery.Next;
     end;
@@ -231,14 +285,24 @@ end;
 procedure TSqliteChatRepository.AddMessage(AConversationId: Int64; const AMessage: TChatMessage);
 var
   LNow: Int64;
+  LMessageId: Int64;
+  LFile: TChatFileRef;
 begin
   LNow := NowUnix;
   FConnection.StartTransaction;
   try
     FConnection.ExecSQL(
-      'INSERT INTO messages (conversation_id, role, content, created_at, image_base64, doc_name, doc_text, file_name, file_base64) VALUES (:c, :r, :t, :n, :i, :dn, :dt, :fn, :fb)',
+      'INSERT INTO messages (conversation_id, role, content, created_at, image_base64, doc_name, doc_text, file_name, file_base64, files_json, ref_base64) VALUES (:c, :r, :t, :n, :i, :dn, :dt, :fn, :fb, :fj, :rb)',
       [AConversationId, Ord(AMessage.Role), AMessage.Content, LNow, AMessage.ImageBase64,
-       AMessage.DocName, AMessage.DocText, AMessage.FileName, AMessage.FileBase64]);
+       AMessage.DocName, AMessage.DocText, AMessage.FileName, AMessage.FileBase64,
+       ChatFilesToJson(AMessage.Files), AMessage.RefBase64]);
+    if Length(AMessage.Files) > 0 then
+    begin
+      LMessageId := FConnection.ExecSQLScalar('SELECT last_insert_rowid()');
+      for LFile in AMessage.Files do
+        FConnection.ExecSQL('UPDATE files SET message_id = :m WHERE id = :f AND conversation_id = :c',
+          [LMessageId, LFile.Id, AConversationId]);
+    end;
     FConnection.ExecSQL('UPDATE conversations SET updated_at = :u WHERE id = :id',
       [LNow, AConversationId]);
     FConnection.Commit;
@@ -252,6 +316,100 @@ procedure TSqliteChatRepository.DeleteConversation(AConversationId: Int64);
 begin
   FConnection.ExecSQL('DELETE FROM messages WHERE conversation_id = :id', [AConversationId]);
   FConnection.ExecSQL('DELETE FROM conversations WHERE id = :id', [AConversationId]);
+end;
+
+function TSqliteChatRepository.AddFile(AConversationId: Int64; const AName: string;
+  const AData: TBytes): TChatFileRef;
+begin
+  FConnection.ExecSQL(
+    'INSERT INTO files (conversation_id, name, size, data_base64, created_at) VALUES (:c, :n, :s, :d, :t)',
+    [AConversationId, AName, Length(AData), TNetEncoding.Base64String.EncodeBytesToString(AData), NowUnix]);
+  Result.Id := FConnection.ExecSQLScalar('SELECT last_insert_rowid()');
+  Result.Name := AName;
+  Result.Size := Length(AData);
+end;
+
+function TSqliteChatRepository.LoadFileData(AFileId: Int64): TBytes;
+var
+  LEncoded: string;
+begin
+  LEncoded := VarToStr(FConnection.ExecSQLScalar('SELECT data_base64 FROM files WHERE id = :id', [AFileId]));
+  if LEncoded = '' then
+    Exit(nil);
+  Result := TNetEncoding.Base64String.DecodeStringToBytes(LEncoded);
+end;
+
+function TSqliteChatRepository.LoadWorkspace(AConversationId: Int64; AMaxBytes: Int64; AMaxFiles: Integer;
+  out ASkipped: TArray<string>): TArray<TSandboxFile>;
+var
+  LQuery: TFDQuery;
+  LList: TList<TSandboxFile>;
+  LFile: TSandboxFile;
+  LTotal: Int64;
+  LSize: Int64;
+  LName: string;
+begin
+  ASkipped := nil;
+  LTotal := 0;
+  LList := TList<TSandboxFile>.Create;
+  LQuery := TFDQuery.Create(nil);
+  try
+    LQuery.Connection := FConnection;
+    // Последняя версия каждого имени среди файлов сохранённых сообщений; самые новые идут первыми
+    LQuery.SQL.Text :=
+      'SELECT f.id, f.name, f.size FROM files f ' +
+      'WHERE f.conversation_id = :c AND f.message_id IS NOT NULL AND f.id = (' +
+      'SELECT MAX(g.id) FROM files g WHERE g.conversation_id = f.conversation_id AND g.name = f.name ' +
+      'AND g.message_id IS NOT NULL) ORDER BY f.id DESC';
+    LQuery.ParamByName('c').AsLargeInt := AConversationId;
+    LQuery.Open;
+    while not LQuery.Eof do
+    begin
+      LName := LQuery.FieldByName('name').AsString;
+      LSize := LQuery.FieldByName('size').AsLargeInt;
+      if (LTotal + LSize > AMaxBytes) or (LList.Count >= AMaxFiles) then
+        ASkipped := ASkipped + [Format('%s (%s)', [LName, FormatFileSize(LSize)])]
+      else
+      begin
+        Inc(LTotal, LSize);
+        LFile.Name := LName;
+        LFile.Data := LoadFileData(LQuery.FieldByName('id').AsLargeInt);
+        LList.Insert(0, LFile);
+      end;
+      LQuery.Next;
+    end;
+    Result := LList.ToArray;
+  finally
+    LQuery.Free;
+    LList.Free;
+  end;
+end;
+
+procedure TSqliteChatRepository.DeleteUnlinkedFile(AFileId: Int64);
+begin
+  FConnection.ExecSQL('DELETE FROM files WHERE id = :id AND message_id IS NULL', [AFileId]);
+end;
+
+procedure TSqliteChatRepository.DeleteUnlinkedFiles(AConversationId: Int64);
+begin
+  FConnection.ExecSQL('DELETE FROM files WHERE conversation_id = :c AND message_id IS NULL', [AConversationId]);
+end;
+
+procedure TSqliteChatRepository.DeleteLastMessages(AConversationId: Int64; ACount: Integer);
+begin
+  if ACount <= 0 then
+    Exit;
+  // файлы удалённых сообщений уходят каскадом
+  FConnection.ExecSQL(
+    'DELETE FROM messages WHERE id IN (SELECT id FROM messages WHERE conversation_id = :c ORDER BY id DESC LIMIT :n)',
+    [AConversationId, ACount]);
+end;
+
+procedure TSqliteChatRepository.UpdateLastUserMessage(AConversationId: Int64; const AContent: string);
+begin
+  FConnection.ExecSQL(
+    'UPDATE messages SET content = :t WHERE id = (SELECT MAX(id) FROM messages WHERE conversation_id = :c AND role = :r)',
+    [AContent, AConversationId, Ord(crUser)]);
 end;
 
 end.
