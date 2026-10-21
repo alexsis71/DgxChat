@@ -8,7 +8,9 @@
   POST /image        {"url": "https://..."}         -> {"url", "name", "mime", "width", "height", "b64", "vision_b64"} (картинка)
   GET  /health
 
-/run принимает {"files": [{"name", "b64"}]} (файлы кладутся в рабочий каталог контейнера) и возвращает
+/files/<sha256> (PUT, тело — байты файла, можно со сжатием Content-Encoding: deflate) кладёт файл в кэш по хешу;
+/run принимает {"files": [{"name", "sha256", "size"}]} (файлы из кэша; нет в кэше — 412 со списком недостающих хешей)
+или прежний вид {"files": [{"name", "b64"}]} (файлы кладутся в рабочий каталог контейнера) и возвращает
 {"files": [{"name", "size", "b64"}], "files_skipped": [...]} — новые и изменённые кодом файлы.
 
 Всё исполняется в одноразовом Docker-контейнере: без сети, с лимитами памяти/CPU/процессов,
@@ -31,15 +33,18 @@ import argparse
 import base64
 import binascii
 import collections
+import hashlib
 import hmac
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import uuid
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -69,6 +74,11 @@ FILES_TAIL_BYTES = MAX_OUTPUT_TOTAL_BYTES * 4 // 3 + 512 * 1024
 MAX_RUN_BODY = MAX_CODE_BYTES * 2 + MAX_INPUT_BYTES * 3 // 2 + 64 * 1024
 FETCH_TIMEOUT = 25.0
 MAX_FETCH_RESULT_BYTES = 256 * 1024
+# Кэш файлов по sha256: файл диалога приходит на сервер один раз, дальше запуски ссылаются на хеш
+CACHE_MAX_BYTES = 4 * 1024 * 1024 * 1024
+CACHE_TTL_S = 7 * 24 * 3600
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+COMPRESS_MIN_BYTES = 8 * 1024
 MAX_IMAGE_RESULT_BYTES = 12 * 1024 * 1024
 IMAGE_TIMEOUT = 35.0
 MAX_URL_LENGTH = 2000
@@ -150,28 +160,110 @@ def safe_file_name(name):
     return "/".join(parts)[:MAX_FILE_NAME]
 
 
-def parse_input_files(raw):
-    """Проверяет файлы запроса. Возвращает (список, None) или (None, (статус, сообщение))."""
+class FileCache:
+    """Файлы по sha256 на диске. Лишнее убирается по давности (mtime): старше CACHE_TTL_S и сверх лимита размера."""
+
+    def __init__(self, directory, max_bytes=CACHE_MAX_BYTES, ttl=CACHE_TTL_S):
+        self.directory = Path(directory)
+        self.max_bytes = max_bytes
+        self.ttl = ttl
+        self.lock = threading.Lock()
+        self.directory.mkdir(parents=True, exist_ok=True)
+        self.evict()
+
+    def path(self, sha):
+        return self.directory / sha
+
+    def has(self, sha, size=None):
+        try:
+            info = self.path(sha).stat()
+        except OSError:
+            return False
+        return size is None or info.st_size == size
+
+    def read(self, sha):
+        path = self.path(sha)
+        data = path.read_bytes()
+        try:
+            os.utime(path)  # обращение продлевает жизнь файла
+        except OSError:
+            pass
+        return data
+
+    def store(self, sha, data):
+        with self.lock:
+            tmp = self.directory / (sha + "." + uuid.uuid4().hex[:8] + ".part")
+            tmp.write_bytes(data)
+            os.replace(tmp, self.path(sha))
+        self.evict()
+
+    def evict(self):
+        with self.lock:
+            now = time.time()
+            files = []
+            for entry in self.directory.iterdir():
+                try:
+                    info = entry.stat()
+                except OSError:
+                    continue
+                if entry.name.endswith(".part") and now - info.st_mtime > 3600:
+                    entry.unlink(missing_ok=True)
+                elif SHA256_RE.match(entry.name):
+                    files.append((info.st_mtime, info.st_size, entry))
+            files.sort(key=lambda f: f[0])
+            total = sum(f[1] for f in files)
+            for mtime, size, entry in files:
+                if now - mtime > self.ttl or total > self.max_bytes:
+                    entry.unlink(missing_ok=True)
+                    total -= size
+
+
+def parse_input_files(raw, cache=None):
+    """Проверяет файлы запроса. Возвращает (список {name, b64}, None) или (None, (статус, сообщение[, дополнение])).
+
+    Элемент — {name, b64} (файл в теле) или {name, sha256, size} (файл из кэша). Если из кэша чего-то нет, ответ 412
+    со списком недостающих хешей: приложение загрузит их через PUT /files/<sha256> и повторит запрос."""
     if raw is None:
         return [], None
     if not isinstance(raw, list) or len(raw) > MAX_INPUT_FILES:
         return None, (413, "too many files")
-    result, total = {}, 0
+    result, total, missing = {}, 0, []
     for item in raw:
-        if not isinstance(item, dict) or not isinstance(item.get("b64"), str):
+        if not isinstance(item, dict):
             return None, (400, "bad file")
         name = safe_file_name(item.get("name"))
         if not name:
             return None, (400, "bad file name")
-        try:
-            size = len(base64.b64decode(item["b64"], validate=True))
-        except (binascii.Error, ValueError):
-            return None, (400, "bad base64")
+        if isinstance(item.get("b64"), str):
+            try:
+                size = len(base64.b64decode(item["b64"], validate=True))
+            except (binascii.Error, ValueError):
+                return None, (400, "bad base64")
+            payload = item["b64"]
+        else:
+            sha, size = item.get("sha256"), item.get("size")
+            if (cache is None or not isinstance(sha, str) or not SHA256_RE.match(sha)
+                    or not isinstance(size, int) or isinstance(size, bool) or size < 0 or size > MAX_INPUT_BYTES):
+                return None, (400, "bad file")
+            payload = None
+            if not cache.has(sha, size):
+                if sha not in missing:
+                    missing.append(sha)
         total += size
         if total > MAX_INPUT_BYTES:
             return None, (413, "files too large")
-        result[name] = {"name": name, "b64": item["b64"]}
-    return list(result.values()), None
+        result[name] = {"name": name, "b64": payload, "sha": None if payload is not None else item["sha256"]}
+    if missing:
+        return None, (412, "missing files", {"missing": missing})
+    files = []
+    for entry in result.values():
+        if entry["b64"] is None:
+            try:
+                entry["b64"] = base64.b64encode(cache.read(entry["sha"])).decode("ascii")
+            except OSError:
+                return None, (412, "missing files", {"missing": [entry["sha"]]})
+        files.append({"name": entry["name"], "b64": entry["b64"]})
+    return files, None
 
 
 def classify(exit_code: int, timed_out: bool, overflow: bool = False) -> str:
@@ -191,6 +283,7 @@ class Runner:
     def __init__(self, args):
         self.args = args
         self.slots = threading.BoundedSemaphore(args.concurrency)
+        self.cache = FileCache(os.path.expanduser(args.cache_dir), int(args.cache_max_gb * 1024 ** 3))
 
     # ---- низкий уровень -------------------------------------------------------------------
     def _exec(self, cmd, stdin: bytes, timeout, on_timeout=None, cwd=None,
@@ -434,8 +527,15 @@ def make_handler(runner: Runner, token: str = ""):
 
         def _send(self, status, payload):
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            deflated = False
+            # крупные ответы (файлы результата в base64) сжимаем, если клиент это принимает: канал до клиента медленный
+            if len(body) > COMPRESS_MIN_BYTES and "deflate" in (self.headers.get("Accept-Encoding") or ""):
+                body = zlib.compress(body, 3)
+                deflated = True
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
+            if deflated:
+                self.send_header("Content-Encoding", "deflate")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -473,10 +573,52 @@ def make_handler(runner: Runner, token: str = ""):
                                  "network": runner.args.allow_network or runner.args.network_on_request,
                                  "network_mode": ("always" if runner.args.allow_network else
                                                   "on_request" if runner.args.network_on_request else "off"),
-                                 "pdf": True, "files": True, "timeout_s": runner.args.timeout,
+                                 "pdf": True, "files": True, "file_cache": True, "timeout_s": runner.args.timeout,
                                  "fetch": runner.network_for(True) != "none"})
             else:
                 self._send(404, {"error": "not found"})
+
+        def _drain(self, length):
+            """Умеренно большое тело вычитываем и выбрасываем: иначе клиент получит обрыв соединения вместо ответа."""
+            remaining = length if 0 < length <= 4 * MAX_INPUT_BYTES else 0
+            while remaining > 0:
+                chunk = self.rfile.read(min(remaining, READ_CHUNK))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+
+        def do_PUT(self):
+            """PUT /files/<sha256>: байты файла в кэш; тело может быть сжато (Content-Encoding: deflate)."""
+            if not self._authorized():
+                return
+            match = re.match(r"^/files/([0-9a-f]{64})$", self.path)
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                return self._send(400, {"error": "bad length"})
+            if not match:
+                self._drain(length)
+                return self._send(404, {"error": "not found"})
+            sha = match.group(1)
+            # тело читаем до конца даже при отказе: иначе клиент получит обрыв вместо понятного ответа
+            if length <= 0 or length > MAX_INPUT_BYTES + 4096:
+                self._drain(length)
+                return self._send(413, {"error": "body too large"})
+            body = self.rfile.read(length)
+            if (self.headers.get("Content-Encoding") or "").lower() == "deflate":
+                try:
+                    decoder = zlib.decompressobj()
+                    body = decoder.decompress(body, MAX_INPUT_BYTES + 1)
+                    if decoder.unconsumed_tail or len(body) > MAX_INPUT_BYTES:
+                        return self._send(413, {"error": "file too large"})
+                except zlib.error:
+                    return self._send(400, {"error": "bad compressed body"})
+            elif len(body) > MAX_INPUT_BYTES:
+                return self._send(413, {"error": "file too large"})
+            if hashlib.sha256(body).hexdigest() != sha:
+                return self._send(400, {"error": "hash mismatch"})
+            runner.cache.store(sha, body)
+            self._send(200, {"stored": True, "size": len(body)})
 
         def do_POST(self):
             if not self._authorized():
@@ -490,9 +632,10 @@ def make_handler(runner: Runner, token: str = ""):
                     return self._send(400, {"error": "code is required"})
                 if len(code.encode("utf-8")) > MAX_CODE_BYTES:
                     return self._send(413, {"error": "code too large"})
-                files, problem = parse_input_files(data.get("files"))
+                files, problem = parse_input_files(data.get("files"), runner.cache)
                 if problem:
-                    return self._send(problem[0], {"error": problem[1]})
+                    extra = problem[2] if len(problem) > 2 else {}
+                    return self._send(problem[0], dict({"error": problem[1]}, **extra))
                 result = runner.run(code, data.get("network") is True, files)
                 return self._send(429 if result.get("error") == "busy" else 200, result)
 
@@ -553,6 +696,9 @@ def main():
     p.add_argument("--image", default="dgx-sandbox:latest")
     p.add_argument("--timeout", type=float, default=20.0)
     p.add_argument("--memory", default="1g")
+    p.add_argument("--cache-dir", default="~/.cache/dgx-sandbox/files",
+                   help="кэш файлов диалога по sha256 (PUT /files/<sha256>)")
+    p.add_argument("--cache-max-gb", type=float, default=4.0, help="предел размера кэша файлов")
     p.add_argument("--cpus", type=float, default=1.0)
     p.add_argument("--concurrency", type=int, default=2)
     p.add_argument("--allow-network", action="store_true",

@@ -12,6 +12,8 @@ from pathlib import Path
 
 SERVER = Path(__file__).resolve().parent.parent / "tools" / "sandbox" / "sandbox_server.py"
 PORT = 18020
+import tempfile as _tempfile
+CACHE = _tempfile.mkdtemp(prefix="sbx-cache-")  # кэш файлов тестовых серверов, а не домашний каталог
 
 
 def call(path, payload=None):
@@ -23,6 +25,97 @@ def call(path, payload=None):
             return r.status, json.loads(r.read())
     except urllib.error.HTTPError as e:
         return e.code, json.loads(e.read())
+
+
+def put_file(sha, body, encoding=None, port=None):
+    req = urllib.request.Request(f"http://127.0.0.1:{port or PORT}/files/{sha}", data=body, method="PUT")
+    if encoding:
+        req.add_header("Content-Encoding", encoding)
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            return r.status, json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read())
+
+
+def call_deflate(path, payload):
+    """POST с Accept-Encoding: deflate: возвращает (статус, ответ, был ли ответ сжат)."""
+    import zlib
+    req = urllib.request.Request(f"http://127.0.0.1:{PORT}{path}", data=json.dumps(payload).encode(), method="POST")
+    req.add_header("Accept-Encoding", "deflate")
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            raw, packed = r.read(), r.headers.get("Content-Encoding") == "deflate"
+            return r.status, json.loads(zlib.decompress(raw) if packed else raw), packed
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read()), False
+
+
+def check_cache():
+    """Кэш файлов: загрузка по хешу (в том числе сжатая), запуск по ссылкам, 412 с недостающими, вытеснение."""
+    import hashlib
+    import zlib
+    data = ("a,b\n" + "1,один\n" * 5000).encode()
+    sha = hashlib.sha256(data).hexdigest()
+    ref = {"name": "table.csv", "sha256": sha, "size": len(data)}
+    code = "print(len(open('table.csv', encoding='utf-8').read()))"
+
+    # файла нет в кэше: 412 и список недостающих хешей, код не запускался
+    status, r = call("/run", {"code": code, "files": [ref]})
+    assert status == 412 and r["missing"] == [sha], (status, r)
+
+    # хеш не совпадает с телом, битое сжатие, чужой путь и лишний размер
+    assert put_file(sha, b"other")[0] == 400
+    assert put_file(sha, b"not zlib", encoding="deflate")[0] == 400
+    assert put_file("zz" * 32, data)[0] == 404
+    assert put_file(sha, b"x" * (17 * 1024 * 1024))[0] == 413
+
+    # сжатая загрузка (zlib): ужимается и распаковывается на сервере
+    packed = zlib.compress(data, 1)
+    assert len(packed) < len(data) // 10
+    status, r = put_file(sha, packed, encoding="deflate")
+    assert status == 200 and r["size"] == len(data), (status, r)
+
+    # теперь запуск по ссылке работает и видит файл
+    status, r = call("/run", {"code": code, "files": [ref]})
+    assert status == 200 and r["stdout"].strip() == str(len(data.decode())), (status, r)
+    # то же с неверным размером в ссылке считается отсутствующим файлом
+    status, r = call("/run", {"code": code, "files": [dict(ref, size=len(data) + 1)]})
+    assert status == 412, (status, r)
+    # плохие ссылки
+    assert call("/run", {"code": code, "files": [{"name": "a", "sha256": "xyz", "size": 1}]})[0] == 400
+    assert call("/run", {"code": code, "files": [{"name": "a", "sha256": sha}]})[0] == 400
+    assert call("/run", {"code": code, "files": [dict(ref, size=100 * 1024 * 1024)]})[0] == 400
+
+    # крупный ответ сжимается, если клиент принимает deflate; без заголовка приходит как раньше
+    big = "open('out.csv','w').write('x,y\\n' + '1,2\\n' * 100000)"
+    status, r, packed_reply = call_deflate("/run", {"code": big})
+    assert status == 200 and packed_reply and r["files"][0]["name"] == "out.csv", (status, packed_reply)
+    status, r = call("/run", {"code": big})
+    assert status == 200 and r["files"][0]["name"] == "out.csv"
+
+    # вытеснение: сначала старые файлы, лимит размера и срок жизни
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("sandbox_server", SERVER)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    import os
+    import tempfile
+    import time
+    with tempfile.TemporaryDirectory() as tmp:
+        cache = mod.FileCache(tmp, max_bytes=250, ttl=3600)
+        hashes = []
+        for i in range(4):
+            blob = bytes([i]) * 100
+            h = hashlib.sha256(blob).hexdigest()
+            cache.store(h, blob)
+            os.utime(cache.path(h), (time.time() - 100 + i, time.time() - 100 + i))
+            hashes.append(h)
+        cache.evict()
+        assert not cache.has(hashes[0]) and not cache.has(hashes[1]) and cache.has(hashes[3]), "самые старые уходят первыми"
+        os.utime(cache.path(hashes[3]), (time.time() - 7200, time.time() - 7200))
+        cache.evict()
+        assert not cache.has(hashes[3]), "старше срока жизни удаляется"
 
 
 def call_auth(token, path="/health", payload=None, port=None):
@@ -42,7 +135,7 @@ def check_token():
     import tempfile
     token = "t" * 40
     # не-loopback без токена: сервер обязан отказаться стартовать
-    refused = subprocess.run([sys.executable, str(SERVER), "--unsafe-local", "--host", "0.0.0.0", "--port", str(PORT + 2)],
+    refused = subprocess.run([sys.executable, str(SERVER), "--unsafe-local", "--cache-dir", CACHE, "--host", "0.0.0.0", "--port", str(PORT + 2)],
                              capture_output=True, text=True, timeout=20)
     assert refused.returncode != 0 and "token" in refused.stderr.lower(), refused.stderr
     with tempfile.TemporaryDirectory() as tmp:
@@ -50,10 +143,10 @@ def check_token():
         tfile.write_text(token + "\n", encoding="utf-8")
         short = Path(tmp) / "short"
         short.write_text("abc", encoding="utf-8")
-        bad = subprocess.run([sys.executable, str(SERVER), "--unsafe-local", "--token-file", str(short), "--port", str(PORT + 2)],
+        bad = subprocess.run([sys.executable, str(SERVER), "--unsafe-local", "--cache-dir", CACHE, "--token-file", str(short), "--port", str(PORT + 2)],
                              capture_output=True, text=True, timeout=20)
         assert bad.returncode != 0, "короткий токен должен отвергаться"
-        proc = subprocess.Popen([sys.executable, str(SERVER), "--unsafe-local", "--port", str(PORT + 1),
+        proc = subprocess.Popen([sys.executable, str(SERVER), "--unsafe-local", "--cache-dir", CACHE, "--port", str(PORT + 1),
                                  "--token-file", str(tfile), "--timeout", "2"])
         try:
             for _ in range(100):
@@ -82,7 +175,7 @@ def check_network_modes():
 
     def runner(**kw):
         base = dict(concurrency=1, unsafe_local=True, network_name="dgx-sandbox-net",
-                    allow_network=False, network_on_request=False)
+                    allow_network=False, network_on_request=False, cache_dir=CACHE, cache_max_gb=1.0)
         base.update(kw)
         return mod.Runner(argparse.Namespace(**base))
 
@@ -102,7 +195,8 @@ def check_output_limits():
     spec = importlib.util.spec_from_file_location("sandbox_server", SERVER)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    runner = mod.Runner(argparse.Namespace(concurrency=2, unsafe_local=True, timeout=20.0))
+    runner = mod.Runner(argparse.Namespace(concurrency=2, unsafe_local=True, timeout=20.0, cache_dir=CACHE,
+                                           cache_max_gb=1.0))
 
     def child(code):
         return [sys.executable, "-I", "-c", code]
@@ -206,7 +300,7 @@ def main():
     check_token()
     check_network_modes()
     check_output_limits()
-    proc = subprocess.Popen([sys.executable, str(SERVER), "--unsafe-local", "--port", str(PORT),
+    proc = subprocess.Popen([sys.executable, str(SERVER), "--unsafe-local", "--cache-dir", CACHE, "--port", str(PORT),
                              "--timeout", "2"])
     try:
         for _ in range(50):
@@ -233,6 +327,7 @@ def main():
         assert call("/run", {"nope": 1})[0] == 400
         assert call("/nope", {})[0] == 404
         check_files()
+        check_cache()
         try:
             import pypdf  # noqa: F401
             import reportlab  # noqa: F401

@@ -2,7 +2,8 @@
 # Обновляет маршрут /llm/sandbox/* в Caddy на Synology под файлы и чтение страниц:
 #   - /run принимает файлы пользователя: лимит тела до 32MB (файлы до 16 МБ в base64 ~ 22 МБ; было 128KB, потом 12MB);
 #   - маршрут POST /fetch (чтение страницы по ссылке для инструмента fetch_url) добавляется, если его ещё нет.
-#   - маршрут POST /image (картинка со страницы для инструмента show_image) добавляется, если его ещё нет.
+#   - маршрут POST /image (картинка со страницы для инструмента show_image) добавляется, если его ещё нет;
+#   - маршрут PUT /files/<sha256> (загрузка файла в кэш песочницы; тело до 32MB) добавляется, если его ещё нет.
 # Запуск на NAS от root:   sudo sh ~/caddy-bundle/caddy-update-files-route.sh
 # Проверка без root и без изменений:   DRY_RUN=1 sh ~/caddy-bundle/caddy-update-files-route.sh
 # Делает резервную копию Caddyfile, проверяет новый конфиг (caddy validate) и только потом делает reload;
@@ -108,6 +109,42 @@ ds888.dscloud.me:8002 {"""
             sys.exit("не нашёл ровно одно место правки для /image (Caddyfile изменён?):\n" + part)
     out = out.replace(FETCH_MATCH, IMAGE_MATCH, 1).replace(FALLBACK, IMAGE + FALLBACK, 1)
 
+# 4. маршрут PUT /files/* (кэш файлов песочницы: файл загружается один раз, дальше запуски ссылаются на хеш)
+if "@sbx_files" not in out:
+    IMAGE_MATCH2 = """	@sbx_image {
+		method POST
+		path /image
+	}
+"""
+    FILES_MATCH = IMAGE_MATCH2 + """	@sbx_files {
+		method PUT
+		path_regexp ^/files/[0-9a-f]{64}$
+	}
+"""
+    FALLBACK2 = """	handle {
+		respond "Not found" 404
+	}
+}
+
+ds888.dscloud.me:8002 {"""
+    FILES = """	handle @sbx_files {
+		request_body {
+			max_size 32MB
+		}
+		reverse_proxy 10.8.0.10:8020 {
+			header_up Authorization "Bearer {file./var/packages/caddy/var/secrets/dgx-sandbox-token}"
+			transport http {
+				dial_timeout 5s
+				response_header_timeout 300s
+			}
+		}
+	}
+"""
+    for part in (IMAGE_MATCH2, FALLBACK2):
+        if out.count(part) != 1:
+            sys.exit("не нашёл ровно одно место правки для /files (Caddyfile изменён?):\n" + part)
+    out = out.replace(IMAGE_MATCH2, FILES_MATCH, 1).replace(FALLBACK2, FILES + FALLBACK2, 1)
+
 open(os.environ["OUT"], "w", encoding="utf-8").write(out)
 print("изменений нет" if out == src else "правки внесены во временную копию")
 PY
@@ -138,7 +175,7 @@ chmod 644 "$CF"
 echo "бэкап: $BACKUP"
 
 if "$CADDY" reload --config "$CF" --adapter caddyfile; then
-  echo "caddy перезагружен: /llm/sandbox/run принимает файлы (до 32 МБ), маршрут /llm/sandbox/fetch есть"
+  echo "caddy перезагружен: /llm/sandbox/run (тело до 32 МБ), маршруты /fetch, /image и PUT /files/<sha256> есть"
 else
   echo "reload не удался, возвращаю прежний Caddyfile" >&2
   cp -p "$BACKUP" "$CF"
