@@ -58,6 +58,9 @@ type
     function Run(const ACode: string; ANetwork: Boolean; const AFiles: TArray<TSandboxFile>): TSandboxResult;
     /// <summary>Обработчик строки состояния («Загружаю файлы: 1 из 2…»); вызывается из любого потока.</summary>
     procedure SetStatusHandler(const AHandler: TProc<string>);
+    /// <summary>Ключ сессии диалога на сервере: служебные файлы кода (имя с «_») живут там между запусками и клиенту
+    /// не возвращаются. Пустая строка — без сессии.</summary>
+    procedure SetSession(const AKey: string);
     procedure Cancel;
   end;
 
@@ -154,6 +157,10 @@ type
     ['{9A41C6E2-0B7F-4D35-8E19-5F2A7C3B1D04}']
     function ListConversations: TArray<TConversationInfo>;
     function CreateConversation(const ATitle: string): Int64;
+    procedure RenameConversation(AConversationId: Int64; const ATitle: string);
+    /// <summary>Устойчивый ключ диалога для сессии песочницы: id и время создания (id после переустановки приложения
+    /// повторяются, а время — нет).</summary>
+    function ConversationKey(AConversationId: Int64): string;
     function LoadMessages(AConversationId: Int64): TArray<TChatMessage>;
     /// <summary>Сообщение вместе со своими файлами (AMessage.Files): они привязываются к нему.</summary>
     procedure AddMessage(AConversationId: Int64; const AMessage: TChatMessage);

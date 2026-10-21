@@ -631,6 +631,7 @@ var
   LButton: TRectangle;
   LImage: TImage;
   LIndex: Integer;
+  LVisible: TArray<TChatFileRef>;
 begin
   for LButton in ABubble.AttachButtons do
     LButton.Free;
@@ -638,13 +639,18 @@ begin
   for LImage in ABubble.AttachImages do
     LImage.Free;
   ABubble.AttachImages := nil;
-  ABubble.AttachRefs := AFiles;
+  // служебные файлы кода (_cache_*) пользователю не показываем
+  LVisible := nil;
   for LIndex := 0 to High(AFiles) do
+    if not IsHiddenFileName(AFiles[LIndex].Name) then
+      LVisible := LVisible + [AFiles[LIndex]];
+  ABubble.AttachRefs := LVisible;
+  for LIndex := 0 to High(LVisible) do
   begin
     // Картинки (график из кода, картинка со страницы) показываем миниатюрой, остальное — кнопкой
     LImage := nil;
-    if IsImageFileName(AFiles[LIndex].Name) then
-      LImage := CreateFileThumbnail(ABubble, AFiles[LIndex].Id, LIndex);
+    if IsImageFileName(LVisible[LIndex].Name) then
+      LImage := CreateFileThumbnail(ABubble, LVisible[LIndex].Id, LIndex);
     if LImage <> nil then
     begin
       ABubble.AttachImages := ABubble.AttachImages + [LImage];
@@ -658,7 +664,7 @@ begin
     LButton.HitTest := True;
     LButton.TagObject := ABubble;
     LButton.TagString := IntToStr(LIndex);
-    ButtonText(LButton).Text := '[Файл] ' + AFiles[LIndex].Name + ' (' + FormatFileSize(AFiles[LIndex].Size) +
+    ButtonText(LButton).Text := '[Файл] ' + LVisible[LIndex].Name + ' (' + FormatFileSize(LVisible[LIndex].Size) +
       ')  —  открыть';
     ABubble.AttachButtons := ABubble.AttachButtons + [LButton];
   end;

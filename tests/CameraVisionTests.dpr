@@ -151,6 +151,11 @@ begin
     LId := LRepository.CreateConversation('after rollback');
     LRepository.AddMessage(LId, LMessage);
     Check(Length(LRepository.LoadMessages(LId)) = 1, 'Connection usable after rollback');
+    LRepository.RenameConversation(LId, 'Новое название');
+    Check((Length(LRepository.ListConversations) > 0) and (LRepository.ListConversations[0].Title = 'Новое название'),
+      'Conversation rename is stored');
+    Check(LRepository.ConversationKey(LId).StartsWith(IntToStr(LId) + '-') and not LRepository.ConversationKey(LId).EndsWith('-0'),
+      'Conversation key carries creation time');
     LRepository := nil;
   finally
     LRepository := nil;

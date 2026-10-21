@@ -15,6 +15,8 @@ type
   public
     function ListConversations: TArray<TConversationInfo>;
     function CreateConversation(const ATitle: string): Int64;
+    procedure RenameConversation(AConversationId: Int64; const ATitle: string);
+    function ConversationKey(AConversationId: Int64): string;
     function LoadMessages(AConversationId: Int64): TArray<TChatMessage>;
     procedure AddMessage(AConversationId: Int64; const AMessage: TChatMessage);
     procedure DeleteConversation(AConversationId: Int64);
@@ -41,6 +43,15 @@ function TNullChatRepository.CreateConversation(const ATitle: string): Int64;
 begin
   Inc(FNextId);
   Result := FNextId;
+end;
+
+procedure TNullChatRepository.RenameConversation(AConversationId: Int64; const ATitle: string);
+begin
+end;
+
+function TNullChatRepository.ConversationKey(AConversationId: Int64): string;
+begin
+  Result := IntToStr(AConversationId) + '-0';
 end;
 
 function TNullChatRepository.LoadMessages(AConversationId: Int64): TArray<TChatMessage>;

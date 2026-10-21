@@ -102,6 +102,10 @@ function ChatFilesFromJson(const AJson: string): TArray<TChatFileRef>;
 function FormatFileSize(ASize: Int64): string;
 /// <summary>Файл-картинка по расширению (.jpg, .jpeg, .png, .webp, .gif).</summary>
 function IsImageFileName(const AName: string): Boolean;
+/// <summary>Служебный файл кода (имя начинается с «_», например _helpers.py, _cache_data.pkl): сервер хранит его в сессии
+/// диалога и подкладывает коду в следующих запусках, клиенту он не возвращается. Если всё же пришёл (старый сервер, запрос
+/// без сессии), пользователю не показывается.</summary>
+function IsHiddenFileName(const AName: string): Boolean;
 /// <summary>Блок «Источники: [n] заголовок — ссылка» — одинаков для базы, контекста модели и копирования.</summary>
 function FormatSourcesBlock(const ASources: TArray<TSearchResult>): string;
 
@@ -179,6 +183,11 @@ var
 begin
   LExt := LowerCase(ExtractFileExt(AName));
   Result := (LExt = '.jpg') or (LExt = '.jpeg') or (LExt = '.png') or (LExt = '.webp') or (LExt = '.gif');
+end;
+
+function IsHiddenFileName(const AName: string): Boolean;
+begin
+  Result := AName.StartsWith('_');
 end;
 
 function FormatFileSize(ASize: Int64): string;

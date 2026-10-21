@@ -33,6 +33,7 @@ type
     FSettings: TChatSettings;
     FCancelFlag: Integer;
     FStatusHandler: TProc<string>;
+    FSession: string;
     /// <summary>Имена-хеши, которые стоит сжимать при загрузке (заполняется перед загрузкой, читается из потоков).</summary>
     FCompressible: TStringList;
     function IsCancelled: Boolean;
@@ -49,6 +50,7 @@ type
     destructor Destroy; override;
     function Run(const ACode: string; ANetwork: Boolean; const AFiles: TArray<TSandboxFile>): TSandboxResult;
     procedure SetStatusHandler(const AHandler: TProc<string>);
+    procedure SetSession(const AKey: string);
     procedure Cancel;
   end;
 
@@ -265,6 +267,11 @@ begin
   FStatusHandler := AHandler;
 end;
 
+procedure TSandboxClient.SetSession(const AKey: string);
+begin
+  FSession := AKey;
+end;
+
 procedure TSandboxClient.PutFile(const AHash: string; const AData: TBytes);
 var
   LHttp: THTTPClient;
@@ -441,6 +448,8 @@ begin
   LBody := TJSONObject.Create;
   try
     LBody.AddPair('code', ACode);
+    if FSession <> '' then
+      LBody.AddPair('session', FSession);
     if ANetwork then
       LBody.AddPair('network', TJSONBool.Create(True));
     if Length(AFiles) > 0 then

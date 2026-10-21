@@ -43,6 +43,8 @@ type
     destructor Destroy; override;
     function ListConversations: TArray<TConversationInfo>;
     function CreateConversation(const ATitle: string): Int64;
+    procedure RenameConversation(AConversationId: Int64; const ATitle: string);
+    function ConversationKey(AConversationId: Int64): string;
     function LoadMessages(AConversationId: Int64): TArray<TChatMessage>;
     procedure AddMessage(AConversationId: Int64; const AMessage: TChatMessage);
     procedure DeleteConversation(AConversationId: Int64);
@@ -247,6 +249,23 @@ begin
   Result := FConnection.ExecSQLScalar('SELECT last_insert_rowid()');
 end;
 
+procedure TSqliteChatRepository.RenameConversation(AConversationId: Int64; const ATitle: string);
+begin
+  // updated_at не трогаем: переименование не должно поднимать диалог в списке истории
+  FConnection.ExecSQL('UPDATE conversations SET title = :t WHERE id = :id', [ATitle, AConversationId]);
+end;
+
+function TSqliteChatRepository.ConversationKey(AConversationId: Int64): string;
+var
+  LCreated: Variant;
+begin
+  LCreated := FConnection.ExecSQLScalar('SELECT created_at FROM conversations WHERE id = :id', [AConversationId]);
+  if VarIsNull(LCreated) or VarIsEmpty(LCreated) then
+    Result := IntToStr(AConversationId) + '-0'
+  else
+    Result := IntToStr(AConversationId) + '-' + IntToStr(Int64(LCreated));
+end;
+
 function TSqliteChatRepository.LoadMessages(AConversationId: Int64): TArray<TChatMessage>;
 var
   LQuery: TFDQuery;
@@ -355,12 +374,14 @@ begin
   LQuery := TFDQuery.Create(nil);
   try
     LQuery.Connection := FConnection;
-    // Последняя версия каждого имени среди файлов сохранённых сообщений; самые новые идут первыми
+    // Последняя версия каждого имени среди файлов сохранённых сообщений. Сначала файлы пользователя (данные, ради которых
+    // идёт разговор), затем созданные ответами; внутри группы самые новые первыми. Так графики и картинки из ответов
+    // не вытесняют прикреплённые данные.
     LQuery.SQL.Text :=
-      'SELECT f.id, f.name, f.size FROM files f ' +
+      'SELECT f.id, f.name, f.size FROM files f JOIN messages m ON m.id = f.message_id ' +
       'WHERE f.conversation_id = :c AND f.message_id IS NOT NULL AND f.id = (' +
       'SELECT MAX(g.id) FROM files g WHERE g.conversation_id = f.conversation_id AND g.name = f.name ' +
-      'AND g.message_id IS NOT NULL) ORDER BY f.id DESC';
+      'AND g.message_id IS NOT NULL) ORDER BY (m.role = 1) DESC, f.id DESC';
     LQuery.ParamByName('c').AsLargeInt := AConversationId;
     LQuery.Open;
     while not LQuery.Eof do

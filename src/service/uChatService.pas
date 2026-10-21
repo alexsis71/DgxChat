@@ -87,12 +87,19 @@ type
     /// <summary>Файлы, прикреплённые к следующему вопросу: уходят вместе с ним в диалог и в рабочий каталог кода.</summary>
     FPendingFiles: TList<TSandboxFile>;
     FPendingReference: string;
+    /// <summary>Поколение запроса названия: ответ устаревшего запроса не перезаписывает более нового.</summary>
+    FTitleGeneration: Integer;
+    /// <summary>Последнее присвоенное моделью название текущего диалога: подсказка для следующего пересчёта.</summary>
+    FAutoTitle: string;
     FOnFilesCreated: TFilesCreatedProc;
     procedure StartRequest(const AText, AImage, AThinkingOverride: string; AAddUser: Boolean;
       const AOnDelta, AOnReasoning, AOnStatus: TChatDeltaProc; const AOnDone: TChatDoneProc;
       const AOnImage: TGeneratedImageProc; const AOnProgress: TImageProgressProc;
       const AOnFile: TGeneratedFileProc);
     function BuildTitle(const AText: string): string;
+    /// <summary>Главный поток: после каждого ответа просит модель в фоне назвать диалог по смыслу (смысл уточняется по ходу
+    /// разговора) и переименовывает его. Любой сбой молчаливый: остаётся прежнее название.</summary>
+    procedure StartAutoTitle(AConversationId: Int64);
     function GetBusy: Boolean;
     /// <summary>Идемпотентно завершает запрос: сохраняет ответ, освобождает «занято», уведомляет интерфейс.</summary>
     procedure CompleteRequest(ARequest: TChatRequest; AFinish: TChatFinish; const AError: string);
@@ -194,6 +201,8 @@ uses
 
 const
   TITLE_MAX_LENGTH = 40;
+  AUTO_TITLE_MAX_LENGTH = 60;
+  AUTO_TITLE_SOURCE_CHARS = 600;
   // Поиск ограничен MAX_SEARCHES, код — MAX_CODE_RUNS; круги нужны на цикл «код → ошибка → исправление»
   MAX_TOOL_ROUNDS = 10;
   MAX_CODE_RUNS = 8;
@@ -209,11 +218,13 @@ const
   // Сколько картинок из прошлых ответов возвращается модели вместе с историей (по файлам-картинкам этих ответов)
   MAX_RESTORED_IMAGES = 3;
   MAX_FETCHES = 3;
-  // Файлы диалога для кода: до 16 МБ суммарно (столько принимает песочница), вложений за раз не больше пяти
-  MAX_WORKSPACE_BYTES = 16 * 1024 * 1024;
+  // Файлы диалога для кода: до 32 МБ суммарно и 16 файлов (столько принимает песочница; файлы едут через кэш по хешу),
+  // вложений за раз не больше пяти и вместе до 16 МБ
+  MAX_WORKSPACE_BYTES = 32 * 1024 * 1024;
+  MAX_ATTACH_BYTES = 16 * 1024 * 1024;
   MAX_ATTACH_FILES = 5;
   // Столько файлов принимает /run (MAX_INPUT_FILES в sandbox_server.py): лишнее сервер отклонил бы целиком (413)
-  MAX_WORKSPACE_FILES = 8;
+  MAX_WORKSPACE_FILES = 16;
   // Образец для правки картинки в исходном виде: больше — остаётся уменьшенный JPEG
   MAX_REFERENCE_BYTES = 8 * 1024 * 1024;
 
@@ -251,8 +262,18 @@ resourcestring
   SWorkspaceNote =
     'Файлы диалога лежат в рабочем каталоге песочницы run_python: %s. Читай их по имени. Результат, который нужен ' +
     'пользователю файлом (таблица, документ, график), сохраняй в рабочий каталог: приложение отдаст его пользователю.';
+  // Каждый запуск run_python идёт в новом контейнере: переменные не сохраняются, а файлы рабочего каталога — да.
+  SCodeReuseGuide =
+    'Каждый запуск run_python начинается с чистого интерпретатора: переменные между запусками не сохраняются, файлы ' +
+    'рабочего каталога сохраняются. Если подготовка данных (загрузка, очистка, фильтры, расчёт показателей) нужна в ' +
+    'нескольких запусках, один раз сохрани её функциями в файл _helpers.py и дальше делай import _helpers, а не пиши ' +
+    'заново. Долгий или тяжёлый промежуточный результат (большая таблица) сохраняй через df.to_pickle(''_cache_имя.pkl'') ' +
+    'и читай pd.read_pickle. Файлы, имя которых начинается с «_», служебные: они хранятся на сервере между запусками ' +
+    'этого диалога (видны коду по имени), пользователю не показываются и в ответе о них упоминать не надо. Для разового ' +
+    'расчёта этого не нужно; не создавай служебных файлов без пользы. Не рассчитывай на переменные прошлых запусков. ' +
+    'Результат кода получай только вызовом run_python: не пиши «Результат» и вывод программы сам.';
   SWorkspaceSkipped = ' Не поместились в лимит и недоступны коду: %s.';
-  SWorkspaceDropped = 'Рабочий каталог переполнен (не больше 8 файлов и 16 МБ): из него убраны самые старые файлы %s. ' +
+  SWorkspaceDropped = 'Рабочий каталог переполнен (не больше 16 файлов и 32 МБ): из него убраны самые старые файлы %s. ' +
     'Они остаются в диалоге у пользователя, но следующие запуски кода их не увидят.';
   SSearchGuide =
     'Сегодня %s. У тебя есть инструмент web_search для поиска в интернете. ' +
@@ -489,6 +510,14 @@ begin
     end;
   end;
 
+  // После каждого ответа: название по смыслу вместо обрезка первого вопроса, смысл может уточняться
+  if (AFinish = cfComplete) and (LError = '') and not ARequest.Detached and (ARequest.Reply <> '') then
+    try
+      StartAutoTitle(ARequest.ConversationId);
+    except
+      // название необязательно
+    end;
+
   if not ARequest.Detached then
     ARequest.OnDone(AFinish, LError);
 end;
@@ -600,6 +629,7 @@ begin
   ClearReference;
   FHistory.Clear;
   FConversationId := 0;
+  FAutoTitle := '';
 end;
 
 function TChatService.OpenConversation(AId: Int64): TArray<TChatMessage>;
@@ -612,6 +642,7 @@ begin
   FHistory.Clear;
   FHistory.AddRange(Result);
   FConversationId := AId;
+  FAutoTitle := '';
 end;
 
 function TChatService.Conversations: TArray<TConversationInfo>;
@@ -722,6 +753,108 @@ begin
           if LLife.Alive then
             ADone(LModels, LError);
         end);
+    end);
+end;
+
+function CleanModelTitle(const AText: string): string;
+var
+  LLines: TArray<string>;
+  LLine: string;
+begin
+  Result := '';
+  LLines := AText.Split([#10, #13]);
+  for LLine in LLines do
+    if Trim(LLine) <> '' then
+    begin
+      Result := Trim(LLine);
+      Break;
+    end;
+  Result := Result.Replace('«', '').Replace('»', '').Replace('"', '').Replace('*', '').Replace('#', '');
+  Result := Trim(Result).TrimRight(['.', ' ']);
+  if Result.StartsWith('Название:', True) then
+    Result := Trim(Result.Substring(9));
+  if Result.Length > AUTO_TITLE_MAX_LENGTH then
+    Result := Result.Substring(0, AUTO_TITLE_MAX_LENGTH).TrimRight([' ', ',', ';', ':', '-']) + '…';
+end;
+
+procedure TChatService.StartAutoTitle(AConversationId: Int64);
+var
+  LClient: IChatClient;
+  LLife: ILifetime;
+  LPrompt: string;
+  LGeneration: Integer;
+  LFirst: string;
+  LLastUser: string;
+  LLastAnswer: string;
+  LIndex: Integer;
+begin
+  LFirst := '';
+  LLastUser := '';
+  LLastAnswer := '';
+  for LIndex := 0 to FHistory.Count - 1 do
+    if FHistory[LIndex].Role = crUser then
+    begin
+      if LFirst = '' then
+        LFirst := FHistory[LIndex].Content;
+      LLastUser := FHistory[LIndex].Content;
+    end
+    else if FHistory[LIndex].Role = crAssistant then
+      LLastAnswer := FHistory[LIndex].Content;
+  if (LLastUser = '') or (LLastAnswer = '') then
+    Exit;
+  LClient := TOpenAiChatClient.Create(FSettingsStore.Load);
+  LLife := FLife;
+  Inc(FTitleGeneration);
+  LGeneration := FTitleGeneration;
+  LPrompt := 'Придумай короткое название для этого чата по смыслу: 2–6 слов, на языке вопросов, без кавычек и точки в конце. ' +
+    'Разговор мог сместиться или уточниться: название отражает, о чём он сейчас в целом. ' +
+    'Называй по теме, а не по служебным просьбам вроде «повтори», «продолжи», «проверь», «ещё раз»: если последний вопрос ' +
+    'только такой, возьми тему из предыдущих. ';
+  if FAutoTitle <> '' then
+    LPrompt := LPrompt + 'Текущее название: «' + FAutoTitle + '». Если оно всё ещё точное, повтори его без изменений. ';
+  LPrompt := LPrompt + 'Ответь только названием.' + sLineBreak + sLineBreak +
+    'Начало разговора: ' + Copy(LFirst, 1, AUTO_TITLE_SOURCE_CHARS);
+  if LLastUser <> LFirst then
+    LPrompt := LPrompt + sLineBreak + sLineBreak + 'Последний вопрос: ' + Copy(LLastUser, 1, AUTO_TITLE_SOURCE_CHARS);
+  LPrompt := LPrompt + sLineBreak + sLineBreak + 'Последний ответ: ' + Copy(LLastAnswer, 1, AUTO_TITLE_SOURCE_CHARS);
+  TTask.Run(
+    procedure
+    var
+      LText: string;
+      LTitle: string;
+      LCalls: TArray<TToolCall>;
+    begin
+      LText := '';
+      try
+        if LClient.StreamChat([TChatMessage.Create(crUser, LPrompt)],
+          procedure(const AChunk: string)
+          begin
+            LText := LText + AChunk;
+          end,
+          procedure(const AChunk: string)
+          begin
+            // размышления модели для названия не нужны
+          end, False, LCalls) <> cfComplete then
+          Exit;
+        LTitle := CleanModelTitle(LText);
+        if LTitle = '' then
+          Exit;
+        TThread.Queue(nil,
+          procedure
+          begin
+            if (not LLife.Alive) or (LGeneration <> FTitleGeneration) then
+              Exit;
+            try
+              FRepository.RenameConversation(AConversationId, LTitle);
+              if FConversationId = AConversationId then
+                FAutoTitle := LTitle;
+            except
+              // название необязательно
+            end;
+          end);
+      except
+        // название необязательно
+      end;
     end);
 end;
 
@@ -883,8 +1016,8 @@ begin
       LReplace := LIndex
     else
       Inc(LTotal, Length(FPendingFiles[LIndex].Data));
-  if LTotal > MAX_WORKSPACE_BYTES then
-    Exit(Format(SFileTooBig, [MAX_WORKSPACE_BYTES div (1024 * 1024)]));
+  if LTotal > MAX_ATTACH_BYTES then
+    Exit(Format(SFileTooBig, [MAX_ATTACH_BYTES div (1024 * 1024)]));
   if LReplace >= 0 then
     FPendingFiles[LReplace] := LFile
   else if FPendingFiles.Count >= MAX_ATTACH_FILES then
@@ -1126,6 +1259,7 @@ var
   LWorkspace: TArray<TSandboxFile>;
   LWorkspaceSkipped: TArray<string>;
   LWorkspaceNote: string;
+  LSessionKey: string;
   LPendingFile: TSandboxFile;
 begin
   if FActive <> nil then
@@ -1198,6 +1332,13 @@ begin
     end;
   end;
   FConversationId := LConversationId;
+  // Ключ сессии песочницы: вычисляется здесь, в главном потоке (репозиторий не для рабочих потоков)
+  LSessionKey := '';
+  try
+    LSessionKey := FRepository.ConversationKey(FConversationId);
+  except
+    // без сессии служебные файлы вернутся как обычные
+  end;
   if AAddUser then
   begin
     FHistory.Add(LUserMessage);
@@ -1265,6 +1406,8 @@ begin
     LSystemPrompt := Trim(LSystemPrompt + sLineBreak + sLineBreak + Format(SSearchGuide, [TodayRussian]));
   if LWorkspaceNote <> '' then
     LSystemPrompt := Trim(LSystemPrompt + sLineBreak + sLineBreak + LWorkspaceNote);
+  if LCodeOn then
+    LSystemPrompt := Trim(LSystemPrompt + sLineBreak + sLineBreak + SCodeReuseGuide);
   if LSystemPrompt <> '' then
     LMessages := [TChatMessage.Create(crSystem, LSystemPrompt)] + LMessages;
 
@@ -1393,6 +1536,7 @@ begin
         LImageCount := 0;
         LCodeCount := 0;
         // загрузка файлов в песочницу идёт минутами по медленному каналу: прогресс показываем в строке состояния
+        LSandbox.SetSession(LSessionKey);
         LSandbox.SetStatusHandler(
           procedure(AStatus: string)
           begin
