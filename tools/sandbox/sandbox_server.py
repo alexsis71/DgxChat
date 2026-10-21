@@ -4,7 +4,8 @@
   POST /run          {"code": "..."}                -> результат выполнения Python
   POST /pdf/extract  {"pdf_base64": "..."}          -> {"pages", "text", "truncated"}
   POST /pdf/create   {"title": "...", "content": ""} -> {"pdf_base64", "pages"}
-  POST /fetch        {"url": "https://..."}         -> {"url", "title", "text", "truncated"} (страница как текст)
+  POST /fetch        {"url": "https://..."}         -> {"url", "title", "text", "truncated", "images"} (страница как текст)
+  POST /image        {"url": "https://..."}         -> {"url", "name", "mime", "width", "height", "b64", "vision_b64"} (картинка)
   GET  /health
 
 /run принимает {"files": [{"name", "b64"}]} (файлы кладутся в рабочий каталог контейнера) и возвращает
@@ -55,12 +56,12 @@ MAX_CONTENT_BYTES = 200 * 1024
 PDF_TIMEOUT = 30.0
 WORKER_DIR = Path(__file__).resolve().parent / "worker"
 IMAGE_WORKER_DIR = "/opt/sandbox"
-# Файлы пользователя для кода: суммарно до 8 МБ (до base64) на запуск; в ответ — до 8 файлов и 8 МБ
+# Файлы пользователя для кода: суммарно до 16 МБ (до base64) на запуск; в ответ — до 8 файлов и 16 МБ
 MAX_INPUT_FILES = 8
-MAX_INPUT_BYTES = 8 * 1024 * 1024
+MAX_INPUT_BYTES = 16 * 1024 * 1024
 MAX_OUTPUT_FILES = 8
-MAX_OUTPUT_FILE_BYTES = 6 * 1024 * 1024
-MAX_OUTPUT_TOTAL_BYTES = 8 * 1024 * 1024
+MAX_OUTPUT_FILE_BYTES = 16 * 1024 * 1024
+MAX_OUTPUT_TOTAL_BYTES = 16 * 1024 * 1024
 MAX_FILE_NAME = 200
 MAX_WALK_FILES = 300
 # Файлы выходят хвостом stdout (после маркера): хвост хранится отдельно, а в счёт «убегающего» вывода не идёт
@@ -68,6 +69,8 @@ FILES_TAIL_BYTES = MAX_OUTPUT_TOTAL_BYTES * 4 // 3 + 512 * 1024
 MAX_RUN_BODY = MAX_CODE_BYTES * 2 + MAX_INPUT_BYTES * 3 // 2 + 64 * 1024
 FETCH_TIMEOUT = 25.0
 MAX_FETCH_RESULT_BYTES = 256 * 1024
+MAX_IMAGE_RESULT_BYTES = 12 * 1024 * 1024
+IMAGE_TIMEOUT = 35.0
 MAX_URL_LENGTH = 2000
 
 # Запускается внутри контейнера как `python -I -c BOOT`: кладёт файлы пользователя в рабочий каталог, выполняет код
@@ -303,7 +306,7 @@ class Runner:
         cmd = ["docker", "run", "--rm", "-i", "--name", name,
                "--network", network, "--memory", a.memory, "--memory-swap", a.memory,
                "--cpus", str(a.cpus), "--pids-limit", "64", "--read-only",
-               "--tmpfs", "/work:rw,size=64m,mode=1777", "--workdir", "/work",
+               "--tmpfs", "/work:rw,size=192m,mode=1777", "--workdir", "/work",
                "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
                "--user", "65534:65534", "-e", "PYTHONDONTWRITEBYTECODE=1", "-e", "HOME=/work",
                a.image] + tail
@@ -493,7 +496,7 @@ def make_handler(runner: Runner, token: str = ""):
                 result = runner.run(code, data.get("network") is True, files)
                 return self._send(429 if result.get("error") == "busy" else 200, result)
 
-            if self.path == "/fetch":
+            if self.path in ("/fetch", "/image"):
                 data = self._read_json(8192)
                 if data is None:
                     return
@@ -506,6 +509,9 @@ def make_handler(runner: Runner, token: str = ""):
                 if net == "none":
                     return self._send(503, {"error": "network disabled"})
                 payload = json.dumps({"url": url.strip()}).encode()
+                if self.path == "/image":
+                    return self._worker_reply(runner.worker(
+                        "fetch_image.py", payload, MAX_IMAGE_RESULT_BYTES, network=net, timeout=IMAGE_TIMEOUT))
                 return self._worker_reply(runner.worker(
                     "fetch_url.py", payload, MAX_FETCH_RESULT_BYTES, network=net, timeout=FETCH_TIMEOUT))
 
@@ -546,7 +552,7 @@ def main():
     p.add_argument("--port", type=int, default=8020)
     p.add_argument("--image", default="dgx-sandbox:latest")
     p.add_argument("--timeout", type=float, default=20.0)
-    p.add_argument("--memory", default="512m")
+    p.add_argument("--memory", default="1g")
     p.add_argument("--cpus", type=float, default=1.0)
     p.add_argument("--concurrency", type=int, default=2)
     p.add_argument("--allow-network", action="store_true",

@@ -17,6 +17,8 @@ MAX_BYTES = 3 * 1024 * 1024
 MAX_CHARS = 30_000
 MAX_REDIRECTS = 5
 MAX_PDF_PAGES = 40
+MAX_PAGE_IMAGES = 20
+MIN_IMAGE_SIDE = 80
 ALLOWED_PORTS = {80, 443, 8080, 8443}
 CONNECT_TIMEOUT = 8
 READ_TIMEOUT = 15
@@ -53,7 +55,7 @@ def check_public(url):
             raise ValueError("адрес не публичный")
 
 
-def download(url):
+def download(url, max_bytes=MAX_BYTES):
     import requests
 
     session = requests.Session()
@@ -75,7 +77,7 @@ def download(url):
     for chunk in response.iter_content(65536):
         size += len(chunk)
         chunks.append(chunk)
-        if size >= MAX_BYTES:
+        if size >= max_bytes:
             clipped = True
             break
     response.close()
@@ -97,11 +99,45 @@ def tidy(text):
     return "\n".join(out).strip()
 
 
-def html_to_text(content):
+def find_images(soup, base_url):
+    """Картинки страницы: og:image и <img> (src, data-src, srcset), без значков, пикселей и data:-ссылок."""
+    found, seen = [], set()
+
+    def add(raw, alt, width=None, height=None):
+        if not raw or raw.startswith("data:"):
+            return
+        absolute = urljoin(base_url, raw.strip())
+        if not absolute.lower().startswith(("http://", "https://")) or absolute in seen:
+            return
+        path = urlsplit(absolute).path.lower()
+        if path.endswith((".svg", ".ico")):
+            return
+        # размеры из атрибутов (если есть): значки и счётчики не интересны
+        for value in (width, height):
+            digits = re.sub(r"\D", "", value or "")
+            if digits and int(digits) < MIN_IMAGE_SIDE:
+                return
+        seen.add(absolute)
+        found.append({"url": absolute, "alt": (alt or "").strip()[:160]})
+
+    for meta in soup.find_all("meta", attrs={"property": "og:image"}):
+        add(meta.get("content"), "основное изображение страницы")
+    for img in soup.find_all("img"):
+        raw = img.get("src") or img.get("data-src") or img.get("data-original")
+        if not raw and img.get("srcset"):
+            raw = img["srcset"].split(",")[0].strip().split(" ")[0]
+        add(raw, img.get("alt") or img.get("title"), img.get("width"), img.get("height"))
+        if len(found) >= MAX_PAGE_IMAGES:
+            break
+    return found[:MAX_PAGE_IMAGES]
+
+
+def html_to_text(content, base_url=""):
     from bs4 import BeautifulSoup
 
     soup = BeautifulSoup(content, "lxml")
     title = (soup.title.get_text(" ", strip=True) if soup.title else "")[:300]
+    images = find_images(soup, base_url) if base_url else []
     for tag in soup(DROP_TAGS):
         tag.decompose()
     # переводы строк — только между блоками: ссылки и выделения внутри абзаца остаются в одной строке
@@ -118,7 +154,7 @@ def html_to_text(content):
         whole = tidy(body.get_text(""))
         if len(whole) > len(text):
             text = whole
-    return title, text
+    return title, text, images
 
 
 def pdf_to_text(content):
@@ -130,7 +166,7 @@ def pdf_to_text(content):
     parts = []
     for number, page in enumerate(reader.pages[:MAX_PDF_PAGES], start=1):
         parts.append(f"[Страница {number}]\n{(page.extract_text() or '').strip()}")
-    return "", "\n\n".join(parts)
+    return "", "\n\n".join(parts), []
 
 
 def main():
@@ -147,11 +183,12 @@ def main():
 
     kind = content_type.split(";")[0].strip().lower()
     title = ""
+    images = []
     try:
         if kind in ("text/html", "application/xhtml+xml") or (not kind and content[:100].lstrip().startswith(b"<")):
-            title, text = html_to_text(content)
+            title, text, images = html_to_text(content, final_url)
         elif kind == "application/pdf" or content[:5] == b"%PDF-":
-            title, text = pdf_to_text(content)
+            title, text, images = pdf_to_text(content)
         elif kind.startswith("text/") or kind in ("application/json", "application/xml", "application/rss+xml",
                                                   "application/atom+xml", "application/javascript"):
             charset = "utf-8"
@@ -173,7 +210,7 @@ def main():
     if not text:
         fail("на странице нет текста (возможно, содержимое подгружается скриптами)")
     json.dump({"url": final_url, "status": status, "content_type": kind, "title": title,
-               "text": text[:MAX_CHARS], "chars": len(text), "truncated": truncated},
+               "text": text[:MAX_CHARS], "chars": len(text), "truncated": truncated, "images": images},
               sys.stdout, ensure_ascii=False)
 
 

@@ -1,7 +1,8 @@
 #!/bin/sh
 # Обновляет маршрут /llm/sandbox/* в Caddy на Synology под файлы и чтение страниц:
-#   - /run принимает файлы пользователя: лимит тела 128KB -> 12MB (сервер сам ограничивает 8 МБ файлов);
-#   - новый маршрут POST /fetch (чтение страницы по ссылке для инструмента fetch_url).
+#   - /run принимает файлы пользователя: лимит тела до 32MB (файлы до 16 МБ в base64 ~ 22 МБ; было 128KB, потом 12MB);
+#   - маршрут POST /fetch (чтение страницы по ссылке для инструмента fetch_url) добавляется, если его ещё нет.
+#   - маршрут POST /image (картинка со страницы для инструмента show_image) добавляется, если его ещё нет.
 # Запуск на NAS от root:   sudo sh ~/caddy-bundle/caddy-update-files-route.sh
 # Проверка без root и без изменений:   DRY_RUN=1 sh ~/caddy-bundle/caddy-update-files-route.sh
 # Делает резервную копию Caddyfile, проверяет новый конфиг (caddy validate) и только потом делает reload;
@@ -22,39 +23,38 @@ WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 
 CF="$CF" OUT="$WORK/Caddyfile.new" python3 - <<'PY'
-import os, sys
+import os, re, sys
 
 src = open(os.environ["CF"], encoding="utf-8").read()
-if "@sbx_fetch" in src:
-    open(os.environ["OUT"], "w", encoding="utf-8").write(src)
-    print("маршрут /fetch уже есть: Caddyfile не меняется")
-    sys.exit(0)
+out = src
 
-RUN_OLD = """	handle @sbx_run {
-		request_body {
-			max_size 128KB
-		}"""
-RUN_NEW = """	handle @sbx_run {
-		request_body {
-			max_size 12MB
-		}"""
-MATCH_OLD = """	@sbx_pdf_create {
+# 1. лимит тела у /run
+pattern = re.compile(r"(handle @sbx_run \{\s*request_body \{\s*max_size )(\S+)")
+found = pattern.findall(out)
+if len(found) != 1:
+    sys.exit("не нашёл ровно один блок handle @sbx_run (Caddyfile изменён?)")
+if found[0][1] != "32MB":
+    out = pattern.sub(lambda m: m.group(1) + "32MB", out, count=1)
+
+# 2. маршрут /fetch
+if "@sbx_fetch" not in out:
+    MATCH_OLD = """	@sbx_pdf_create {
 		method POST
 		path /pdf/create
 	}
 """
-MATCH_NEW = MATCH_OLD + """	@sbx_fetch {
+    MATCH_NEW = MATCH_OLD + """	@sbx_fetch {
 		method POST
 		path /fetch
 	}
 """
-FALLBACK_OLD = """	handle {
+    FALLBACK_OLD = """	handle {
 		respond "Not found" 404
 	}
 }
 
 ds888.dscloud.me:8002 {"""
-FETCH = """	handle @sbx_fetch {
+    FETCH = """	handle @sbx_fetch {
 		request_body {
 			max_size 8KB
 		}
@@ -67,13 +67,49 @@ FETCH = """	handle @sbx_fetch {
 		}
 	}
 """
-for part in (RUN_OLD, MATCH_OLD, FALLBACK_OLD):
-    if src.count(part) != 1:
-        sys.exit("не нашёл ровно одно место правки (Caddyfile изменён?):\n" + part)
-out = src.replace(RUN_OLD, RUN_NEW, 1).replace(MATCH_OLD, MATCH_NEW, 1)
-out = out.replace(FALLBACK_OLD, FETCH + FALLBACK_OLD, 1)
+    for part in (MATCH_OLD, FALLBACK_OLD):
+        if out.count(part) != 1:
+            sys.exit("не нашёл ровно одно место правки (Caddyfile изменён?):\n" + part)
+    out = out.replace(MATCH_OLD, MATCH_NEW, 1).replace(FALLBACK_OLD, FETCH + FALLBACK_OLD, 1)
+
+# 3. маршрут /image (картинка со страницы для инструмента show_image)
+if "@sbx_image" not in out:
+    FETCH_MATCH = """	@sbx_fetch {
+		method POST
+		path /fetch
+	}
+"""
+    IMAGE_MATCH = FETCH_MATCH + """	@sbx_image {
+		method POST
+		path /image
+	}
+"""
+    FALLBACK = """	handle {
+		respond "Not found" 404
+	}
+}
+
+ds888.dscloud.me:8002 {"""
+    IMAGE = """	handle @sbx_image {
+		request_body {
+			max_size 8KB
+		}
+		reverse_proxy 10.8.0.10:8020 {
+			header_up Authorization "Bearer {file./var/packages/caddy/var/secrets/dgx-sandbox-token}"
+			transport http {
+				dial_timeout 5s
+				response_header_timeout 60s
+			}
+		}
+	}
+"""
+    for part in (FETCH_MATCH, FALLBACK):
+        if out.count(part) != 1:
+            sys.exit("не нашёл ровно одно место правки для /image (Caddyfile изменён?):\n" + part)
+    out = out.replace(FETCH_MATCH, IMAGE_MATCH, 1).replace(FALLBACK, IMAGE + FALLBACK, 1)
+
 open(os.environ["OUT"], "w", encoding="utf-8").write(out)
-print("правки внесены во временную копию")
+print("изменений нет" if out == src else "правки внесены во временную копию")
 PY
 
 if cmp -s "$CF" "$WORK/Caddyfile.new"; then
@@ -102,7 +138,7 @@ chmod 644 "$CF"
 echo "бэкап: $BACKUP"
 
 if "$CADDY" reload --config "$CF" --adapter caddyfile; then
-  echo "caddy перезагружен: /llm/sandbox/run принимает файлы (до 12 МБ), добавлен /llm/sandbox/fetch"
+  echo "caddy перезагружен: /llm/sandbox/run принимает файлы (до 32 МБ), маршрут /llm/sandbox/fetch есть"
 else
   echo "reload не удался, возвращаю прежний Caddyfile" >&2
   cp -p "$BACKUP" "$CF"

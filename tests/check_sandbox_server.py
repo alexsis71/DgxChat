@@ -170,7 +170,7 @@ def check_files():
     assert names == ["out/a.txt"], names
 
     # крупный выходной файл пропускается с пометкой, остальные доходят; вывод кода цел
-    code = "open('big.bin', 'wb').write(b'x' * (7 * 1024 * 1024))\nopen('small.txt', 'w').write('ok')\nprint('done')"
+    code = "open('big.bin', 'wb').write(b'x' * (17 * 1024 * 1024))\nopen('small.txt', 'w').write('ok')\nprint('done')"
     status, r = call("/run", {"code": code})
     assert r["stdout"].strip() == "done" and [f["name"] for f in r["files"]] == ["small.txt"], r
     assert [f["name"] for f in r["files_skipped"]] == ["big.bin"], r
@@ -189,7 +189,7 @@ def check_files():
     assert call("/run", {"code": "1", "files": [{"name": "a", "b64": "!!"}]})[0] == 400
     assert call("/run", {"code": "1", "files": [{"name": "..", "b64": ""}]})[0] == 400
     assert call("/run", {"code": "1", "files": [{"name": "a%d" % i, "b64": ""} for i in range(9)]})[0] == 413
-    big = b64(b"\0" * (4 * 1024 * 1024 + 256 * 1024))
+    big = b64(b"\0" * (8 * 1024 * 1024 + 512 * 1024))
     assert call("/run", {"code": "1", "files": [{"name": "a", "b64": big}, {"name": "b", "b64": big}]})[0] == 413
 
     # /fetch без сети отвечает 503, плохие адреса — 400
@@ -197,6 +197,9 @@ def check_files():
     assert call("/fetch", {"url": "file:///etc/passwd"})[0] == 400
     assert call("/fetch", {"url": "http://a b/"})[0] == 400
     assert call("/fetch", {})[0] == 400
+    assert call("/image", {"url": "https://example.com/a.png"})[0] == 503
+    assert call("/image", {"url": "ftp://example.com/a.png"})[0] == 400
+    assert call("/image", {})[0] == 400
 
 
 def main():
