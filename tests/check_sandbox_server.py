@@ -51,6 +51,101 @@ def call_deflate(path, payload):
         return e.code, json.loads(e.read()), False
 
 
+def check_sessions():
+    """Служебные файлы (имя с «_») живут на сервере в сессии диалога и клиенту не возвращаются."""
+    sess = "7-1000"
+    write = ("open('_cache_a.pkl','wb').write(b'cached-bytes')\n"
+             "open('_helpers.py','w').write('VALUE = 42\\n')\n"
+             "open('result.txt','w').write('visible')\n"
+             "print('written')")
+    status, r = call("/run", {"code": write, "session": sess})
+    assert status == 200 and [f["name"] for f in r["files"]] == ["result.txt"], r
+
+    # следующий запуск той же сессии видит служебные файлы, но не возвращает их, пока они не менялись
+    read = ("import _helpers\nprint(_helpers.VALUE, open('_cache_a.pkl','rb').read())")
+    status, r = call("/run", {"code": read, "session": sess})
+    assert status == 200 and "42 b'cached-bytes'" in r["stdout"] and r["files"] == [], r
+
+    # изменение служебного файла остаётся на сервере
+    status, r = call("/run", {"code": "open('_cache_a.pkl','ab').write(b'+more')", "session": sess})
+    assert status == 200 and r["files"] == [], r
+    status, r = call("/run", {"code": "print(open('_cache_a.pkl','rb').read())", "session": sess})
+    assert "cached-bytes+more" in r["stdout"], r
+
+    # другая сессия и запрос без сессии их не видят
+    status, r = call("/run", {"code": "import os; print(sorted(f for f in os.listdir('.') if f.startswith('_')))",
+                              "session": "8-1000"})
+    assert status == 200 and r["stdout"].strip() == "[]", r
+    status, r = call("/run", {"code": "import os; print(sorted(f for f in os.listdir('.') if f.startswith('_')))"})
+    assert r["stdout"].strip() == "[]", r
+
+    # без сессии служебные файлы возвращаются как обычные (клиент без сессии ничего не теряет)
+    status, r = call("/run", {"code": "open('_x.txt','w').write('x')"})
+    assert [f["name"] for f in r["files"]] == ["_x.txt"], r
+
+    # удаление кодом убирает файл и из сессии
+    status, r = call("/run", {"code": "import os; os.remove('_helpers.py')", "session": sess})
+    assert status == 200, r
+    status, r = call("/run", {"code": "import os; print(sorted(f for f in os.listdir('.') if f.startswith('_')))",
+                              "session": sess})
+    assert r["stdout"].strip() == "['_cache_a.pkl']", r
+
+    # обход каталога ограничен 300 файлами, но служебные файлы от этого не теряются
+    sess2 = "9-2000"
+    call("/run", {"code": "open('_helpers.py','w').write('X = 1\\n')", "session": sess2})
+    status, r = call("/run", {"code": "for i in range(350): open('f%d.txt' % i, 'w').write('x')", "session": sess2})
+    assert status == 200, r
+    status, r = call("/run", {"code": "import _helpers; print(_helpers.X)", "session": sess2})
+    assert r["stdout"].strip() == "1", r
+
+    # лимит служебных файлов считается по всему набору сессии, а не по изменениям одного запуска
+    sess3 = "10-3000"
+    chunk = "open('%s','wb').write(b'0' * (12 * 1024 * 1024))"
+    for name in ("_a.bin", "_b.bin", "_c.bin"):
+        call("/run", {"code": chunk % name, "session": sess3})
+    status, r = call("/run", {"code": "import os; print(sorted(f for f in os.listdir('.') if f.startswith('_')))",
+                              "session": sess3})
+    assert r["stdout"].strip() == "['_a.bin', '_b.bin']", r
+    status, r = call("/run", {"code": chunk % "_c.bin", "session": sess3})
+    assert any(f["name"] == "_c.bin" for f in r["files_skipped"]), r
+
+    # перекрывающиеся запросы одной сессии идут по очереди и не теряют файлы друг друга
+    import threading
+    sess4 = "11-4000"
+    results = {}
+
+    def slow():
+        results["slow"] = call("/run", {"code": "import time; time.sleep(1.5)", "session": sess4})
+
+    thread = threading.Thread(target=slow)
+    thread.start()
+    time.sleep(0.4)
+    call("/run", {"code": "open('_late.py','w').write('V = 7\\n')", "session": sess4})
+    thread.join()
+    status, r = call("/run", {"code": "import _late; print(_late.V)", "session": sess4})
+    assert r["stdout"].strip() == "7", r
+
+    # плохой ключ сессии
+    for bad in ("../x", "7", "a-b", 5, ""):
+        assert call("/run", {"code": "1", "session": bad})[0] == 400, bad
+
+    # вытеснение: сессия старше срока жизни удаляется
+    import importlib.util
+    import os
+    import tempfile
+    spec = importlib.util.spec_from_file_location("sandbox_server", SERVER)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    with tempfile.TemporaryDirectory() as tmp:
+        store = mod.SessionStore(tmp, max_bytes=10**9, ttl=3600)
+        store.apply("1-1", [{"name": "_a", "b64": "AA=="}], ["_a"])
+        store.apply("2-2", [{"name": "_b", "b64": "AA=="}], ["_b"])
+        old = time.time() - 7200
+        os.utime(os.path.join(tmp, "1-1"), (old, old))
+        store.evict()
+        assert not os.path.exists(os.path.join(tmp, "1-1")) and os.path.exists(os.path.join(tmp, "2-2"))
+
+
 def check_cache():
     """Кэш файлов: загрузка по хешу (в том числе сжатая), запуск по ссылкам, 412 с недостающими, вытеснение."""
     import hashlib
@@ -282,9 +377,10 @@ def check_files():
     assert call("/run", {"code": "1", "files": "x"})[0] == 413
     assert call("/run", {"code": "1", "files": [{"name": "a", "b64": "!!"}]})[0] == 400
     assert call("/run", {"code": "1", "files": [{"name": "..", "b64": ""}]})[0] == 400
-    assert call("/run", {"code": "1", "files": [{"name": "a%d" % i, "b64": ""} for i in range(9)]})[0] == 413
-    big = b64(b"\0" * (8 * 1024 * 1024 + 512 * 1024))
-    assert call("/run", {"code": "1", "files": [{"name": "a", "b64": big}, {"name": "b", "b64": big}]})[0] == 413
+    assert call("/run", {"code": "1", "files": [{"name": "a%d" % i, "b64": ""} for i in range(17)]})[0] == 413
+    # суммарный размер ссылок на кэш: три файла по 16 МБ больше 32 МБ на запуск
+    refs = [{"name": n, "sha256": ("%d" % k) * 64, "size": 16 * 1024 * 1024} for k, n in enumerate("abc")]
+    assert call("/run", {"code": "1", "files": refs})[0] == 413
 
     # /fetch без сети отвечает 503, плохие адреса — 400
     assert call("/fetch", {"url": "https://example.com/"})[0] == 503
@@ -328,6 +424,7 @@ def main():
         assert call("/nope", {})[0] == 404
         check_files()
         check_cache()
+        check_sessions()
         try:
             import pypdf  # noqa: F401
             import reportlab  # noqa: F401

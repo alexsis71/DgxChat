@@ -33,11 +33,13 @@ import argparse
 import base64
 import binascii
 import collections
+import contextlib
 import hashlib
 import hmac
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -61,16 +63,24 @@ MAX_CONTENT_BYTES = 200 * 1024
 PDF_TIMEOUT = 30.0
 WORKER_DIR = Path(__file__).resolve().parent / "worker"
 IMAGE_WORKER_DIR = "/opt/sandbox"
-# Файлы пользователя для кода: суммарно до 16 МБ (до base64) на запуск; в ответ — до 8 файлов и 16 МБ
-MAX_INPUT_FILES = 8
+# Файлы пользователя для кода: до 16 файлов, каждый до 16 МБ, суммарно до 32 МБ на запуск (через кэш по sha256 они
+# не едут в каждом запросе); в ответ — до 8 файлов и 16 МБ
+MAX_INPUT_FILES = 16
 MAX_INPUT_BYTES = 16 * 1024 * 1024
+MAX_INPUT_TOTAL_BYTES = 32 * 1024 * 1024
 MAX_OUTPUT_FILES = 8
 MAX_OUTPUT_FILE_BYTES = 16 * 1024 * 1024
 MAX_OUTPUT_TOTAL_BYTES = 16 * 1024 * 1024
 MAX_FILE_NAME = 200
 MAX_WALK_FILES = 300
 # Файлы выходят хвостом stdout (после маркера): хвост хранится отдельно, а в счёт «убегающего» вывода не идёт
-FILES_TAIL_BYTES = MAX_OUTPUT_TOTAL_BYTES * 4 // 3 + 512 * 1024
+# Служебные файлы кода (имя начинается с «_», например _helpers.py, _cache_data.pkl) остаются на сервере в сессии диалога
+# и подкладываются коду в следующих запусках, но клиенту не возвращаются
+MAX_SERVICE_TOTAL_BYTES = 32 * 1024 * 1024
+SESSION_TTL_S = 7 * 24 * 3600
+SESSION_MAX_BYTES = 2 * 1024 * 1024 * 1024
+SESSION_KEY_RE = re.compile(r"^[0-9]{1,18}-[0-9]{1,12}$")
+FILES_TAIL_BYTES = (MAX_OUTPUT_TOTAL_BYTES + MAX_SERVICE_TOTAL_BYTES) * 4 // 3 + 512 * 1024
 MAX_RUN_BODY = MAX_CODE_BYTES * 2 + MAX_INPUT_BYTES * 3 // 2 + 64 * 1024
 FETCH_TIMEOUT = 25.0
 MAX_FETCH_RESULT_BYTES = 256 * 1024
@@ -100,9 +110,36 @@ for item in req.get("files") or []:
         handle.write(base64.b64decode(item["b64"]))
     info = os.stat(path)
     before[rel] = (info.st_size, info.st_mtime_ns)
-proc = subprocess.run([sys.executable, "-I", "-"], input=req["code"].encode("utf-8"))
+# -I не кладёт рабочий каталог в sys.path: добавляем его в конец (стандартные модули главнее), чтобы работал import _helpers
+runner = "import sys, os, __main__; sys.path.append(os.getcwd()); exec(compile(sys.stdin.read(), '<stdin>', 'exec'), __main__.__dict__)"
+proc = subprocess.run([sys.executable, "-I", "-c", runner], input=req["code"].encode("utf-8"))
 code = proc.returncode if proc.returncode >= 0 else 128 - proc.returncode
 found, skipped, total, seen = [], [], 0, 0
+# Служебные файлы (корень, имя с «_») разбираем отдельно от ограниченного обхода: список present должен быть полным,
+# иначе сервер счёл бы «пропавшими» файлы, до которых обход не дошёл. Лимит считается по всему набору, не только по новым.
+svc = []
+for name in sorted(os.listdir(root)):
+    if name.startswith("_"):
+        try:
+            info = os.lstat(os.path.join(root, name))
+        except OSError:
+            continue
+        if stat.S_ISREG(info.st_mode):
+            svc.append((name, info))
+present = [name for name, info in svc]
+service_total = sum(info.st_size for name, info in svc if before.get(name) == (info.st_size, info.st_mtime_ns))
+svc_found = []
+for name, info in svc:
+    if before.get(name) == (info.st_size, info.st_mtime_ns):
+        continue
+    if info.st_size > %(file)d or service_total + info.st_size > %(service)d:
+        skipped.append({"name": name, "size": info.st_size})
+        continue
+    service_total += info.st_size
+    with open(os.path.join(root, name), "rb") as handle:
+        data = handle.read()
+    svc_found.append({"name": name, "size": len(data), "b64": base64.b64encode(data).decode("ascii")})
+found = list(svc_found)
 for folder, dirs, names in os.walk(root):
     dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d != "__pycache__")
     for name in sorted(names):
@@ -119,9 +156,11 @@ for folder, dirs, names in os.walk(root):
         if not stat.S_ISREG(info.st_mode):
             continue
         rel = os.path.relpath(path, root).replace(os.sep, "/")
+        if "/" not in rel and rel.startswith("_"):
+            continue
         if before.get(rel) == (info.st_size, info.st_mtime_ns):
             continue
-        if info.st_size > %(file)d or total + info.st_size > %(total)d or len(found) >= %(count)d:
+        if info.st_size > %(file)d or total + info.st_size > %(total)d or len(found) - len(svc_found) >= %(count)d:
             skipped.append({"name": rel, "size": info.st_size})
             continue
         with open(path, "rb") as handle:
@@ -129,12 +168,12 @@ for folder, dirs, names in os.walk(root):
         total += len(data)
         found.append({"name": rel, "size": len(data), "b64": base64.b64encode(data).decode("ascii")})
 sys.stdout.flush()
-block = "\n@@DGX-FILES:" + req["nonce"] + "@@\n" + json.dumps({"files": found, "skipped": skipped}) + "\n"
+block = "\n@@DGX-FILES:" + req["nonce"] + "@@\n" + json.dumps({"files": found, "skipped": skipped, "present": present}) + "\n"
 sys.stdout.buffer.write(block.encode("utf-8"))
 sys.stdout.buffer.flush()
 sys.exit(code)
 """ % {"walk": MAX_WALK_FILES, "file": MAX_OUTPUT_FILE_BYTES, "total": MAX_OUTPUT_TOTAL_BYTES,
-       "count": MAX_OUTPUT_FILES}
+       "count": MAX_OUTPUT_FILES, "service": MAX_SERVICE_TOTAL_BYTES}
 
 
 def clip(data: bytes, seen: int = -1, overflow: bool = False) -> str:
@@ -158,6 +197,98 @@ def safe_file_name(name):
         return ""
     parts = [p for p in name.replace("\\", "/").split("/") if p not in ("", ".", "..")]
     return "/".join(parts)[:MAX_FILE_NAME]
+
+
+def is_service_name(name):
+    """Служебный файл кода: в корне рабочего каталога, имя начинается с «_»."""
+    return isinstance(name, str) and "/" not in name and name.startswith("_")
+
+
+class SessionStore:
+    """Служебные файлы кода по сессиям диалогов: каталог на сессию, только файлы корня с именем «_…».
+
+    Живут между запусками, клиенту не отдаются. Лишнее убирается по давности: старше SESSION_TTL_S и сверх лимита."""
+
+    def __init__(self, directory, max_bytes=SESSION_MAX_BYTES, ttl=SESSION_TTL_S):
+        self.directory = Path(directory)
+        self.max_bytes = max_bytes
+        self.ttl = ttl
+        self.lock = threading.Lock()
+        self.directory.mkdir(parents=True, exist_ok=True)
+        self.evict()
+
+    def _dir(self, key):
+        return self.directory / key
+
+    def load(self, key):
+        """Файлы сессии для подкладывания в рабочий каталог: [{name, b64}]."""
+        result, folder = [], self._dir(key)
+        with self.lock:
+            if not folder.is_dir():
+                return result
+            for entry in sorted(folder.iterdir()):
+                if entry.is_file() and is_service_name(entry.name) and not entry.name.endswith(".part"):
+                    try:
+                        result.append({"name": entry.name, "b64": base64.b64encode(entry.read_bytes()).decode("ascii")})
+                    except OSError:
+                        continue
+            try:
+                os.utime(folder)  # обращение продлевает жизнь сессии
+            except OSError:
+                pass
+        return result
+
+    def apply(self, key, changed, present):
+        """changed — [{name, b64}] изменённые за запуск служебные файлы; present — имена, что остались в каталоге.
+        Файлы сессии, которых больше нет в present, удаляются (код их удалил)."""
+        folder = self._dir(key)
+        with self.lock:
+            folder.mkdir(parents=True, exist_ok=True)
+            keep = set(present or []) | {c["name"] for c in changed}
+            for entry in folder.iterdir():
+                if entry.is_file() and entry.name not in keep:
+                    entry.unlink(missing_ok=True)
+            for item in changed:
+                name = item["name"]
+                if not is_service_name(name):
+                    continue
+                tmp = folder / (name + "." + uuid.uuid4().hex[:8] + ".part")
+                tmp.write_bytes(base64.b64decode(item["b64"]))
+                os.replace(tmp, folder / name)
+            try:
+                os.utime(folder)
+            except OSError:
+                pass
+        self.evict()
+
+    def evict(self):
+        with self.lock:
+            now = time.time()
+            sessions = []
+            for folder in self.directory.iterdir():
+                if not folder.is_dir():
+                    continue
+                size = 0
+                for entry in folder.iterdir():
+                    try:
+                        info = entry.stat()
+                    except OSError:
+                        continue
+                    if entry.name.endswith(".part") and now - info.st_mtime > 3600:
+                        entry.unlink(missing_ok=True)
+                        continue
+                    size += info.st_size
+                try:
+                    mtime = folder.stat().st_mtime
+                except OSError:
+                    continue
+                sessions.append((mtime, size, folder))
+            sessions.sort(key=lambda f: f[0])
+            total = sum(f[1] for f in sessions)
+            for mtime, size, folder in sessions:
+                if now - mtime > self.ttl or total > self.max_bytes:
+                    shutil.rmtree(folder, ignore_errors=True)
+                    total -= size
 
 
 class FileCache:
@@ -250,7 +381,7 @@ def parse_input_files(raw, cache=None):
                 if sha not in missing:
                     missing.append(sha)
         total += size
-        if total > MAX_INPUT_BYTES:
+        if total > MAX_INPUT_TOTAL_BYTES:
             return None, (413, "files too large")
         result[name] = {"name": name, "b64": payload, "sha": None if payload is not None else item["sha256"]}
     if missing:
@@ -284,6 +415,10 @@ class Runner:
         self.args = args
         self.slots = threading.BoundedSemaphore(args.concurrency)
         self.cache = FileCache(os.path.expanduser(args.cache_dir), int(args.cache_max_gb * 1024 ** 3))
+        # служебные файлы кода по диалогам лежат рядом с кэшем: <cache-dir>-sessions
+        self.sessions = SessionStore(os.path.expanduser(args.cache_dir).rstrip("/\\") + "-sessions")
+        self._session_locks = {}
+        self._session_guard = threading.Lock()
 
     # ---- низкий уровень -------------------------------------------------------------------
     def _exec(self, cmd, stdin: bytes, timeout, on_timeout=None, cwd=None,
@@ -434,19 +569,47 @@ class Runner:
         return self.slots.acquire(blocking=False)
 
     # ---- операции ---------------------------------------------------------------------------
-    def run(self, code: str, network: bool = False, files=None) -> dict:
+    @contextlib.contextmanager
+    def _session_lock(self, key):
+        """Запуски одной сессии идут по очереди: иначе перекрывающиеся запросы теряют служебные файлы друг друга
+        (например, запрос, брошенный клиентом, но ещё выполняющийся, удалил бы свежий файл следующего)."""
+        if not key:
+            yield
+            return
+        with self._session_guard:
+            entry = self._session_locks.setdefault(key, [threading.Lock(), 0])
+            entry[1] += 1
+        try:
+            with entry[0]:
+                yield
+        finally:
+            with self._session_guard:
+                entry[1] -= 1
+                if entry[1] == 0:
+                    self._session_locks.pop(key, None)
+
+    def run(self, code: str, network: bool = False, files=None, session=None) -> dict:
+        with self._session_lock(session):
+            return self._run(code, network, files, session)
+
+    def _run(self, code: str, network: bool = False, files=None, session=None) -> dict:
         if not self._acquire():
             return {"error": "busy"}
         try:
             network = self.network_for(network)
             nonce = uuid.uuid4().hex
             marker = ("\n@@DGX-FILES:" + nonce + "@@\n").encode()
-            request = json.dumps({"code": code, "files": files or [], "nonce": nonce}).encode("utf-8")
+            files = list(files or [])
+            if session:
+                # служебные файлы прошлых запусков диалога; одноимённый файл из запроса главнее
+                taken = {f["name"] for f in files}
+                files += [f for f in self.sessions.load(session) if f["name"] not in taken]
+            request = json.dumps({"code": code, "files": files, "nonce": nonce}).encode("utf-8")
             res = self._run_isolated(
                 ["python", "-I", "-c", BOOT], ["-c", BOOT], request, self.args.timeout, network,
                 tail_keep=FILES_TAIL_BYTES, marker=marker)
             exit_code = -1 if res.timed_out else res.returncode
-            out_len, out_files, skipped = res.seen_out, [], []
+            out_len, out_files, skipped, present = res.seen_out, [], [], None
             at = res.tail.rfind(marker) if res.tail else -1
             if at >= 0:
                 # всё после маркера — блок файлов, а не вывод программы
@@ -454,7 +617,16 @@ class Runner:
                 try:
                     block = json.loads(res.tail[at + len(marker):])
                     out_files, skipped = block.get("files") or [], block.get("skipped") or []
+                    present = block.get("present")
                 except ValueError:
+                    pass
+            if session and present is not None:
+                # служебные файлы остаются на сервере, клиенту их не отдаём
+                changed = [f for f in out_files if is_service_name(f.get("name"))]
+                out_files = [f for f in out_files if not is_service_name(f.get("name"))]
+                try:
+                    self.sessions.apply(session, changed, present)
+                except OSError:
                     pass
             over_out = res.overflow and out_len > MAX_STREAM_BYTES
             return {
@@ -632,11 +804,14 @@ def make_handler(runner: Runner, token: str = ""):
                     return self._send(400, {"error": "code is required"})
                 if len(code.encode("utf-8")) > MAX_CODE_BYTES:
                     return self._send(413, {"error": "code too large"})
+                session = data.get("session")
+                if session is not None and not (isinstance(session, str) and SESSION_KEY_RE.match(session)):
+                    return self._send(400, {"error": "bad session"})
                 files, problem = parse_input_files(data.get("files"), runner.cache)
                 if problem:
                     extra = problem[2] if len(problem) > 2 else {}
                     return self._send(problem[0], dict({"error": problem[1]}, **extra))
-                result = runner.run(code, data.get("network") is True, files)
+                result = runner.run(code, data.get("network") is True, files, session)
                 return self._send(429 if result.get("error") == "busy" else 200, result)
 
             if self.path in ("/fetch", "/image"):
