@@ -156,6 +156,7 @@
         <DCCReference Include="src\repository\uPageClient.pas"/>
         <DCCReference Include="src\shared\uHttpRetry.pas"/>
         <DCCReference Include="src\shared\uImageHeader.pas"/>
+        <DCCReference Include="src\shared\uTransferCodec.pas"/>
         <DCCReference Include="src\shared\uImageVision.pas"/>
         <DCCReference Include="src\shared\uFileExport.pas"/>
         <DCCReference Include="src\shared\uFilePicker.pas"/>

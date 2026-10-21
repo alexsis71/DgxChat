@@ -13,6 +13,7 @@ uses
   uChatVision in '..\src\shared\uChatVision.pas',
   uHttpRetry in '..\src\shared\uHttpRetry.pas',
   uImageHeader in '..\src\shared\uImageHeader.pas',
+  uTransferCodec in '..\src\shared\uTransferCodec.pas',
   uSqliteChatRepository in '..\src\repository\uSqliteChatRepository.pas';
 
 procedure Check(AValue: Boolean; const AName: string);
@@ -158,6 +159,33 @@ begin
   WriteLn('PASS: SQLite persistence, deletion and migration; legacy=', ALegacy);
 end;
 
+procedure TestTransferCodec;
+var
+  LData, LPacked, LBack: TBytes;
+  LText: string;
+  LIndex: Integer;
+begin
+  Check(Sha256Hex(TEncoding.UTF8.GetBytes('abc')) = 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad',
+    'SHA-256 of abc');
+  Check(Sha256Hex(nil) = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855', 'SHA-256 of empty data');
+
+  // текст сжимается в разы и разворачивается без потерь (в том числе кириллица)
+  LText := '';
+  for LIndex := 1 to 2000 do
+    LText := LText + 'строка,значение,' + IntToStr(LIndex) + #10;
+  LData := TEncoding.UTF8.GetBytes(LText);
+  LPacked := DeflateBytes(LData);
+  Check(Length(LPacked) < Length(LData) div 4, 'Text data shrinks at least fourfold');
+  LBack := InflateBytes(LPacked);
+  Check((Length(LBack) = Length(LData)) and (Sha256Hex(LBack) = Sha256Hex(LData)), 'Deflate and inflate round trip');
+
+  Check(IsCompressibleName('data.CSV') and IsCompressibleName('notes.txt') and IsCompressibleName('a.json'),
+    'Text files are compressed');
+  Check(not IsCompressibleName('table.xlsx') and not IsCompressibleName('doc.pdf') and not IsCompressibleName('photo.jpg') and
+    not IsCompressibleName('archive.zip') and not IsCompressibleName('noextension'), 'Already compressed files are not');
+  WriteLn('PASS: transfer codec (sha256, deflate, names)');
+end;
+
 procedure TestImageHeader;
 
   function Png(AWidth, AHeight: Integer): TBytes;
@@ -176,7 +204,7 @@ procedure TestImageHeader;
 
 var
   LBytes: TBytes;
-  LWidth, LHeight: Integer;
+  LWidth, LHeight, LBits: Integer;
   LRejected: Boolean;
 begin
   Check(TryReadImageSize(Png(640, 480), LWidth, LHeight) and (LWidth = 640) and (LHeight = 480), 'PNG size from the header');
@@ -213,6 +241,24 @@ begin
     on Exception do LRejected := True;
   end;
   Check(LRejected, 'Unknown data is rejected');
+
+  // WebP lossless (VP8L) 4000×5000: 28 бит размеров, высота не должна обрезаться до 14+ бит
+  SetLength(LBytes, 64);
+  LBytes[0] := $52; LBytes[1] := $49; LBytes[2] := $46; LBytes[3] := $46;
+  LBytes[8] := $57; LBytes[9] := $45; LBytes[10] := $42; LBytes[11] := $50;
+  LBytes[12] := $56; LBytes[13] := $50; LBytes[14] := $38; LBytes[15] := $4C;
+  LBytes[20] := $2F;
+  LBits := (3999) or (4999 shl 14);
+  LBytes[21] := LBits and $FF; LBytes[22] := (LBits shr 8) and $FF;
+  LBytes[23] := (LBits shr 16) and $FF; LBytes[24] := (LBits shr 24) and $FF;
+  Check(TryReadImageSize(LBytes, LWidth, LHeight) and (LWidth = 4000) and (LHeight = 5000), 'Lossless WebP full height');
+  LRejected := False;
+  try
+    EnsureDecodable(LBytes);
+  except
+    on Exception do LRejected := True;
+  end;
+  Check(LRejected, 'A 20 megapixel lossless WebP is rejected');
   WriteLn('PASS: image size from headers');
 end;
 
@@ -415,6 +461,7 @@ begin
     TestFiles;
     TestRetry;
     TestImageHeader;
+    TestTransferCodec;
     WriteLn('ALL PASSED');
   except
     on E: Exception do

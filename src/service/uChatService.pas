@@ -1392,6 +1392,18 @@ begin
       try
         LImageCount := 0;
         LCodeCount := 0;
+        // загрузка файлов в песочницу идёт минутами по медленному каналу: прогресс показываем в строке состояния
+        LSandbox.SetStatusHandler(
+          procedure(AStatus: string)
+          begin
+            TThread.Queue(nil,
+              procedure
+              begin
+                if (not LLife.Alive) or LRequest.Finalized or LRequest.Detached then
+                  Exit;
+                LRequest.OnStatus(AStatus);
+              end);
+          end);
         LPdfCount := 0;
         LFetchCount := 0;
         LShowCount := 0;

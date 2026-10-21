@@ -24,6 +24,7 @@ uses
   uPageClient in 'src\repository\uPageClient.pas',
   uHttpRetry in 'src\shared\uHttpRetry.pas',
   uImageHeader in 'src\shared\uImageHeader.pas',
+  uTransferCodec in 'src\shared\uTransferCodec.pas',
   uImageVision in 'src\shared\uImageVision.pas',
   uFileExport in 'src\shared\uFileExport.pas',
   uFilePicker in 'src\shared\uFilePicker.pas',

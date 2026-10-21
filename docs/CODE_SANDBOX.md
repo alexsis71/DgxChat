@@ -120,6 +120,12 @@ sudo sh ~/dgx-sandbox/tools/sandbox/systemd/install-network-autostart.sh remove 
   пересобрать (добавлены `openpyxl`, `xlsxwriter`, `python-docx`, `pillow` и `worker/fetch_url.py`).
 * **Маршрут Caddy.** `/run` принимает до 32 МБ тела (16 МБ файлов в base64 это ~22 МБ): на NAS выполните `sudo sh ~/caddy-bundle/caddy-update-files-route.sh`
   (скрипт — `tools/sandbox/caddy-update-files-route.sh`; `DRY_RUN=1` показывает правку без изменений, делает бэкап и проверку).
+* **Кэш файлов и сжатие.** Канал до DGX медленный (~0,25 МБ/с на поток), поэтому файл не пересылается в каждом запросе.
+  Клиент считает sha256 файла и отправляет в `/run` только ссылки `{name, sha256, size}`; сервер хранит файлы в
+  `~/.cache/dgx-sandbox/files` (`--cache-dir`, `--cache-max-gb`, по умолчанию 4 ГБ; старые вытесняются, срок жизни — неделя).
+  Если файла в кэше нет, `/run` отвечает 412 со списком недостающих хешей: клиент загружает их `PUT /files/<sha256>`
+  (параллельно; текстовые форматы — csv, txt, json… — сжимаются zlib, `Content-Encoding: deflate`) и повторяет запуск.
+  Ответы сервера тоже сжимаются, если клиент прислал `Accept-Encoding: deflate`. Маршрут `PUT /files/*` добавляет тот же скрипт Caddy.
 
 ## Чтение страниц (`fetch_url`)
 

@@ -56,6 +56,8 @@ type
     /// <summary>ANetwork — просьба дать коду интернет; сервер вправе отказать (см. TSandboxResult.Network).</summary>
     /// <summary>AFiles — файлы диалога: они кладутся в рабочий каталог перед запуском.</summary>
     function Run(const ACode: string; ANetwork: Boolean; const AFiles: TArray<TSandboxFile>): TSandboxResult;
+    /// <summary>Обработчик строки состояния («Загружаю файлы: 1 из 2…»); вызывается из любого потока.</summary>
+    procedure SetStatusHandler(const AHandler: TProc<string>);
     procedure Cancel;
   end;
 
