@@ -94,10 +94,10 @@ begin
     end
     else if (ABytes[12] = $56) and (ABytes[13] = $50) and (ABytes[14] = $38) and (ABytes[15] = $4C) then
     begin
-      // VP8L: после байта-сигнатуры 14 бит ширины-1 и 14 бит высоты-1
+      // VP8L: после байта-сигнатуры 14 бит ширины-1 и 14 бит высоты-1 (28 бит: четыре байта, старшие 4 бита высоты в 4-м)
       LBits := ReadLittleEndian(ABytes, 21, 3);
       AWidth := (LBits and $3FFF) + 1;
-      AHeight := ((LBits shr 14) and $3FFF) + 1;
+      AHeight := (((LBits shr 14) and $3FF) or ((Integer(ABytes[24]) and $F) shl 10)) + 1;
       Result := True;
     end;
     Exit;
