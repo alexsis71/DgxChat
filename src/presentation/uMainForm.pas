@@ -161,6 +161,7 @@ uses
   uNullChatRepository,
   uFileExport,
   uFilePicker,
+  uImageHeader,
   uPdfClient,
   uSettingsForm,
   uListForm;
@@ -182,7 +183,7 @@ const
   TOP_GLYPH_SIZE = 22;
   PLUS_GLYPH_SIZE = 26;
   // Столько принимает песочница на все файлы диалога вместе
-  MAX_ATTACH_BYTES = 8 * 1024 * 1024;
+  MAX_ATTACH_BYTES = 16 * 1024 * 1024;
 
 resourcestring
   SSend = 'Отправить';
@@ -242,7 +243,7 @@ resourcestring
   SFileAttach = 'Прикрепить файл';
   SFileAttachSub = 'Для обработки кодом: таблицы, тексты, документы';
   SFileRemove = 'Убрать файлы';
-  SFileAttached = 'Файл прикреплён: %s';
+  SFileAttached = 'Прикреплено файлов: %d. Новый: %s';
   SFilesPrefix = '[Файлы: %s]';
   SFilesQuestion = 'Что в этих файлах?';
   SFilesFilter = 'Все файлы|*.*';
@@ -257,6 +258,14 @@ resourcestring
   SImageAttached = 'Изображение прикреплено к сообщению';
   SImageEditHint = 'Опишите, что изменить, и нажмите «Отправить»';
   SSendEdit = 'Изменить';
+
+function IfThenFiles(ACount: Integer): string;
+begin
+  if ACount = 1 then
+    Result := 'Файл'
+  else
+    Result := 'Файлы';
+end;
 
 function StartsWithAttachMark(const AText: string): Boolean;
 begin
@@ -335,6 +344,11 @@ begin
     procedure(AId: Int64; AName: string)
     begin
       OpenAttachment(AId, AName);
+    end;
+  FView.OnLoadFile :=
+    function(AId: Int64): TBytes
+    begin
+      Result := FService.LoadFileData(AId);
     end;
   FView.OnBubbleMenu :=
     procedure(ARequest: TBubbleMenuRequest)
@@ -857,9 +871,16 @@ begin
   if FPendingImage <> '' then
     ButtonText(FBtnPhoto).Text := ''
   else if (FService <> nil) and (FService.DocumentName <> '') then
-    ButtonText(FBtnPhoto).Text := 'PDF'
+  begin
+    // PDF и файлы вместе: под «PDF» второй строкой число файлов
+    ButtonText(FBtnPhoto).Text := 'PDF';
+    if FService.PendingFileCount > 0 then
+      ButtonText(FBtnPhoto).Text := 'PDF' + sLineBreak + '+' + IntToStr(FService.PendingFileCount);
+  end
   else if (FService <> nil) and (FService.PendingFileCount > 0) then
-    ButtonText(FBtnPhoto).Text := 'Файл'
+    // «Файл 1», «Файлы 3»: число прикреплённых файлов второй строкой
+    ButtonText(FBtnPhoto).Text := IfThenFiles(FService.PendingFileCount) + sLineBreak +
+      IntToStr(FService.PendingFileCount)
   else
   begin
     ButtonText(FBtnPhoto).Text := SPhoto;
@@ -1173,7 +1194,7 @@ begin
         Exit;
       end;
       UpdateAttachCaption;
-      ShowToast(Format(SFileAttached, [AName]));
+      ShowToast(Format(SFileAttached, [FService.PendingFileCount, AName]));
     end,
     procedure
     begin
@@ -1360,12 +1381,16 @@ end;
 
 procedure TfrmMain.UseImage(const ABase64: string; AEdit: Boolean);
 var
+  LBytes: TBytes;
   LStream: TBytesStream;
   LBitmap: TBitmap;
   LText: string;
 begin
   try
-    LStream := TBytesStream.Create(TNetEncoding.Base64String.DecodeStringToBytes(ABase64));
+    LBytes := TNetEncoding.Base64String.DecodeStringToBytes(ABase64);
+    // размер по заголовку: огромное изображение не декодируем целиком
+    EnsureDecodable(LBytes);
+    LStream := TBytesStream.Create(LBytes);
     try
       LBitmap := TBitmap.Create;
       try

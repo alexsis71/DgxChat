@@ -12,6 +12,7 @@ uses
   uChatExceptions in '..\src\shared\uChatExceptions.pas',
   uChatVision in '..\src\shared\uChatVision.pas',
   uHttpRetry in '..\src\shared\uHttpRetry.pas',
+  uImageHeader in '..\src\shared\uImageHeader.pas',
   uSqliteChatRepository in '..\src\repository\uSqliteChatRepository.pas';
 
 procedure Check(AValue: Boolean; const AName: string);
@@ -155,6 +156,64 @@ begin
     if TFile.Exists(LDatabase) then TFile.Delete(LDatabase);
   end;
   WriteLn('PASS: SQLite persistence, deletion and migration; legacy=', ALegacy);
+end;
+
+procedure TestImageHeader;
+
+  function Png(AWidth, AHeight: Integer): TBytes;
+  var
+    LIndex: Integer;
+  begin
+    SetLength(Result, 64);
+    Result[0] := $89; Result[1] := $50; Result[2] := $4E; Result[3] := $47;
+    Result[12] := $49; Result[13] := $48; Result[14] := $44; Result[15] := $52;
+    for LIndex := 0 to 3 do
+    begin
+      Result[16 + LIndex] := (AWidth shr ((3 - LIndex) * 8)) and $FF;
+      Result[20 + LIndex] := (AHeight shr ((3 - LIndex) * 8)) and $FF;
+    end;
+  end;
+
+var
+  LBytes: TBytes;
+  LWidth, LHeight: Integer;
+  LRejected: Boolean;
+begin
+  Check(TryReadImageSize(Png(640, 480), LWidth, LHeight) and (LWidth = 640) and (LHeight = 480), 'PNG size from the header');
+
+  // JPEG: SOI, затем сегмент SOF0 (высота 300, ширина 500)
+  SetLength(LBytes, 64);
+  LBytes[0] := $FF; LBytes[1] := $D8;
+  LBytes[2] := $FF; LBytes[3] := $C0; LBytes[4] := 0; LBytes[5] := 17; LBytes[6] := 8;
+  LBytes[7] := 300 shr 8; LBytes[8] := 300 and $FF; LBytes[9] := 500 shr 8; LBytes[10] := 500 and $FF;
+  Check(TryReadImageSize(LBytes, LWidth, LHeight) and (LWidth = 500) and (LHeight = 300), 'JPEG size from SOF0');
+
+  // GIF: ширина 320, высота 200 little-endian
+  SetLength(LBytes, 64);
+  LBytes[0] := $47; LBytes[1] := $49; LBytes[2] := $46; LBytes[3] := $38;
+  LBytes[6] := 320 and $FF; LBytes[7] := 320 shr 8; LBytes[8] := 200; LBytes[9] := 0;
+  Check(TryReadImageSize(LBytes, LWidth, LHeight) and (LWidth = 320) and (LHeight = 200), 'GIF size');
+
+  Check(not TryReadImageSize(TEncoding.UTF8.GetBytes('<html>this is not an image at all, just text....</html>'), LWidth, LHeight),
+    'Unknown format is not recognized');
+
+  // обычная картинка проходит; 10000×10000 (вес файла ~100 КБ, в памяти ~380 МБ) и неизвестный формат отклоняются
+  EnsureDecodable(Png(4000, 4000));
+  LRejected := False;
+  try
+    EnsureDecodable(Png(10000, 10000));
+  except
+    on Exception do LRejected := True;
+  end;
+  Check(LRejected, 'A huge bitmap is rejected before decoding');
+  LRejected := False;
+  try
+    EnsureDecodable(TEncoding.UTF8.GetBytes('plain text that is long enough to pass the length check...'));
+  except
+    on Exception do LRejected := True;
+  end;
+  Check(LRejected, 'Unknown data is rejected');
+  WriteLn('PASS: image size from headers');
 end;
 
 procedure TestRetry;
@@ -355,6 +414,7 @@ begin
     TestRepository(LImage, True, 1);
     TestFiles;
     TestRetry;
+    TestImageHeader;
     WriteLn('ALL PASSED');
   except
     on E: Exception do

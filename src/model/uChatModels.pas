@@ -100,6 +100,8 @@ function ChatFilesToJson(const AFiles: TArray<TChatFileRef>): string;
 function ChatFilesFromJson(const AJson: string): TArray<TChatFileRef>;
 /// <summary>«512 Б», «12 КБ», «3,4 МБ».</summary>
 function FormatFileSize(ASize: Int64): string;
+/// <summary>Файл-картинка по расширению (.jpg, .jpeg, .png, .webp, .gif).</summary>
+function IsImageFileName(const AName: string): Boolean;
 /// <summary>Блок «Источники: [n] заголовок — ссылка» — одинаков для базы, контекста модели и копирования.</summary>
 function FormatSourcesBlock(const ASources: TArray<TSearchResult>): string;
 
@@ -169,6 +171,14 @@ begin
   finally
     LValue.Free;
   end;
+end;
+
+function IsImageFileName(const AName: string): Boolean;
+var
+  LExt: string;
+begin
+  LExt := LowerCase(ExtractFileExt(AName));
+  Result := (LExt = '.jpg') or (LExt = '.jpeg') or (LExt = '.png') or (LExt = '.webp') or (LExt = '.gif');
 end;
 
 function FormatFileSize(ASize: Int64): string;

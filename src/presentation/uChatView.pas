@@ -52,6 +52,8 @@ type
     /// <summary>Файлы, созданные кодом (кнопки «[Файл] имя — открыть»); содержимое открывается по Id.</summary>
     AttachRefs: TArray<TChatFileRef>;
     AttachButtons: TArray<TRectangle>;
+    /// <summary>Файлы-картинки показываются миниатюрами (график из кода, картинка со страницы), остальные — кнопками.</summary>
+    AttachImages: TArray<TImage>;
     Progress: TProgressBar;
     /// <summary>Крутилка «модель думает»: слева от заголовка, пока ответа нет.</summary>
     Spinner: TArc;
@@ -78,6 +80,7 @@ type
     FOnOpenFile: TProc<string, string>;
     FOnOpenCode: TProc<string, string>;
     FOnOpenAttachment: TProc<Int64, string>;
+    FOnLoadFile: TFunc<Int64, TBytes>;
     FOnBubbleMenu: TProc<TBubbleMenuRequest>;
     FLastCopyTick: UInt64;
     FLastMenuTick: UInt64;
@@ -89,6 +92,8 @@ type
     procedure UpdateCodeButton(ABubble: TChatBubble);
     procedure FileClick(Sender: TObject);
     procedure AttachClick(Sender: TObject);
+    procedure AttachImageClick(Sender: TObject);
+    function CreateFileThumbnail(ABubble: TChatBubble; AFileId: Int64; AIndex: Integer): TImage;
     procedure ShowBubbleMenu(Sender: TObject);
     procedure CopyBubble(Sender: TObject);
     procedure BubbleDblClick(Sender: TObject);
@@ -131,6 +136,8 @@ type
     property OnOpenCode: TProc<string, string> read FOnOpenCode write FOnOpenCode;
     /// <summary>Нажатие на «[Файл] …»: идентификатор файла в базе и имя.</summary>
     property OnOpenAttachment: TProc<Int64, string> read FOnOpenAttachment write FOnOpenAttachment;
+    /// <summary>Содержимое файла диалога по Id: нужно, чтобы показать файлы-картинки миниатюрами.</summary>
+    property OnLoadFile: TFunc<Int64, TBytes> read FOnLoadFile write FOnLoadFile;
     /// <summary>Долгое нажатие или правая кнопка по пузырю: меню действий. Без обработчика долгое нажатие копирует текст.</summary>
     property OnBubbleMenu: TProc<TBubbleMenuRequest> read FOnBubbleMenu write FOnBubbleMenu;
     /// <summary>Двойной тап (двойной клик на ПК) по пузырю: передаёт его текст для копирования.</summary>
@@ -146,6 +153,7 @@ uses
   System.NetEncoding,
   uChatUi,
   uChatVision, uImageGeneration,
+  uImageHeader,
   uOpenUrl;
 
 const
@@ -159,6 +167,11 @@ const
   LINK_HEIGHT = 26;
   FOOT_HEIGHT = 18;
   FILE_BUTTON_HEIGHT = 40;
+  FILE_IMAGE_HEIGHT = 180;
+  // Порядок элементов с Align=Top задаёт Position.Y (при равных значениях они выстраиваются в обратном порядке создания):
+  // кнопки кода, файлы и картинки получают возрастающие Y, чтобы шли сверху вниз так, как созданы
+  CODE_BUTTON_Y = 500;
+  ATTACH_Y = 2000;
   EXTRA_GAP = 8;
   URL_SEPARATOR = ' — ';
 
@@ -261,6 +274,12 @@ begin
   begin
     LBubbleW := Min(LBubbleMax, Max(LBubbleW, 240));
     LBubbleH := LBubbleH + Length(ABubble.AttachButtons) * (FILE_BUTTON_HEIGHT + EXTRA_GAP);
+  end;
+
+  if Length(ABubble.AttachImages) > 0 then
+  begin
+    LBubbleW := Min(LBubbleMax, Max(LBubbleW, 240));
+    LBubbleH := LBubbleH + Length(ABubble.AttachImages) * (FILE_IMAGE_HEIGHT + EXTRA_GAP);
   end;
 
   if (ABubble.Progress <> nil) and ABubble.Progress.Visible then
@@ -506,6 +525,7 @@ begin
     LButton := CreateButton(ABubble.Box, '', clrPanel2, clrAccent2, CodeClick);
     LButton.Align := TAlignLayout.Top;
     LButton.Height := FILE_BUTTON_HEIGHT;
+    LButton.Position.Y := CODE_BUTTON_Y + LIndex;
     LButton.Margins.Rect := TRectF.Create(BUBBLE_PADDING, EXTRA_GAP, BUBBLE_PADDING, 0);
     LButton.HitTest := True;
     LButton.TagObject := ABubble;
@@ -538,20 +558,102 @@ begin
     FOnOpenAttachment(LBubble.AttachRefs[LIndex].Id, LBubble.AttachRefs[LIndex].Name);
 end;
 
+function TChatView.CreateFileThumbnail(ABubble: TChatBubble; AFileId: Int64; AIndex: Integer): TImage;
+var
+  LBytes: TBytes;
+  LStream: TBytesStream;
+  LBitmap: TBitmap;
+  LThumbnail: TBitmap;
+begin
+  Result := nil;
+  if not Assigned(FOnLoadFile) then
+    Exit;
+  try
+    LBytes := FOnLoadFile(AFileId);
+    if Length(LBytes) = 0 then
+      Exit;
+    // Размер проверяем по заголовку, до декодирования: файл в сотню килобайт может распаковаться в сотни мегабайт
+    EnsureDecodable(LBytes);
+    LStream := TBytesStream.Create(LBytes);
+    try
+      LBitmap := TBitmap.Create;
+      try
+        // размер проверен по заголовку (не больше MAX_DECODE_PIXELS), дальше остаётся только уменьшенная копия
+        LBitmap.LoadFromStream(LStream);
+        LThumbnail := LBitmap.CreateThumbnail(640, 360);
+        try
+          Result := TImage.Create(ABubble.Box);
+          Result.Parent := ABubble.Box;
+          Result.Align := TAlignLayout.Top;
+          Result.Height := FILE_IMAGE_HEIGHT;
+          Result.Position.Y := ATTACH_Y + AIndex;
+          Result.Margins.Rect := TRectF.Create(BUBBLE_PADDING, EXTRA_GAP, BUBBLE_PADDING, 0);
+          Result.WrapMode := TImageWrapMode.Fit;
+          Result.HitTest := True;
+          Result.TagObject := ABubble;
+          Result.TagString := IntToStr(AIndex);
+          Result.OnClick := AttachImageClick;
+          Result.Bitmap.Assign(LThumbnail);
+        finally
+          LThumbnail.Free;
+        end;
+      finally
+        LBitmap.Free;
+      end;
+    finally
+      LStream.Free;
+    end;
+  except
+    // файл не картинка или повреждён: вместо миниатюры будет кнопка
+    FreeAndNil(Result);
+  end;
+end;
+
+procedure TChatView.AttachImageClick(Sender: TObject);
+var
+  LImage: TImage;
+  LBubble: TChatBubble;
+  LIndex: Integer;
+  LBytes: TBytes;
+begin
+  LImage := Sender as TImage;
+  LBubble := TChatBubble(LImage.TagObject);
+  LIndex := StrToIntDef(LImage.TagString, -1);
+  if (LIndex < 0) or (LIndex > High(LBubble.AttachRefs)) or not Assigned(FOnLoadFile) or not Assigned(FOnOpenImage) then
+    Exit;
+  LBytes := FOnLoadFile(LBubble.AttachRefs[LIndex].Id);
+  if Length(LBytes) > 0 then
+    FOnOpenImage(TNetEncoding.Base64String.EncodeBytesToString(LBytes));
+end;
+
 procedure TChatView.SetFiles(ABubble: TChatBubble; const AFiles: TArray<TChatFileRef>);
 var
   LButton: TRectangle;
+  LImage: TImage;
   LIndex: Integer;
 begin
   for LButton in ABubble.AttachButtons do
     LButton.Free;
   ABubble.AttachButtons := nil;
+  for LImage in ABubble.AttachImages do
+    LImage.Free;
+  ABubble.AttachImages := nil;
   ABubble.AttachRefs := AFiles;
   for LIndex := 0 to High(AFiles) do
   begin
+    // Картинки (график из кода, картинка со страницы) показываем миниатюрой, остальное — кнопкой
+    LImage := nil;
+    if IsImageFileName(AFiles[LIndex].Name) then
+      LImage := CreateFileThumbnail(ABubble, AFiles[LIndex].Id, LIndex);
+    if LImage <> nil then
+    begin
+      ABubble.AttachImages := ABubble.AttachImages + [LImage];
+      Continue;
+    end;
     LButton := CreateButton(ABubble.Box, '', clrPanel2, clrAccent2, AttachClick);
     LButton.Align := TAlignLayout.Top;
     LButton.Height := FILE_BUTTON_HEIGHT;
+    LButton.Position.Y := ATTACH_Y + LIndex;
     LButton.Margins.Rect := TRectF.Create(BUBBLE_PADDING, EXTRA_GAP, BUBBLE_PADDING, 0);
     LButton.HitTest := True;
     LButton.TagObject := ABubble;
@@ -672,6 +774,7 @@ begin
     if ABubble.Role = crAssistant then ValidateGeneratedImage(ABase64)
     else ValidateChatImage(ABase64);
     LBytes := TNetEncoding.Base64String.DecodeStringToBytes(ABase64);
+    EnsureDecodable(LBytes);
     LStream := TBytesStream.Create(LBytes);
     try
       LBitmap := TBitmap.Create;

@@ -22,10 +22,10 @@ implementation
 
 uses System.Types, System.UITypes, System.NetEncoding, System.IOUtils,
   FMX.Types, FMX.Controls, FMX.Graphics, FMX.Layouts, FMX.Dialogs, FMX.Platform,
-  FMX.MediaLibrary, uChatUi;
+  FMX.MediaLibrary, uChatUi, uImageHeader;
 
 constructor TfrmImagePreview.CreateImage(AOwner: TComponent; const ABase64: string);
-var Top, Bottom: TLayout; Button: TRectangle; Stream: TBytesStream;
+var Top, Bottom: TLayout; Button: TRectangle; Stream: TBytesStream; Bytes: TBytes;
 begin
   inherited CreateNew(AOwner);
   FBase64 := ABase64;
@@ -61,7 +61,10 @@ begin
   FImage.Parent := Self;
   FImage.Align := TAlignLayout.Client;
   FImage.WrapMode := TImageWrapMode.Fit;
-  Stream := TBytesStream.Create(TNetEncoding.Base64String.DecodeStringToBytes(FBase64));
+  Bytes := TNetEncoding.Base64String.DecodeStringToBytes(FBase64);
+  // размер по заголовку: огромная картинка не должна декодироваться целиком (память, зависание)
+  EnsureDecodable(Bytes);
+  Stream := TBytesStream.Create(Bytes);
   try FImage.Bitmap.LoadFromStream(Stream);
   finally Stream.Free; end;
 end;

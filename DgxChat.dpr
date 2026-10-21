@@ -23,6 +23,8 @@ uses
   uPdfClient in 'src\repository\uPdfClient.pas',
   uPageClient in 'src\repository\uPageClient.pas',
   uHttpRetry in 'src\shared\uHttpRetry.pas',
+  uImageHeader in 'src\shared\uImageHeader.pas',
+  uImageVision in 'src\shared\uImageVision.pas',
   uFileExport in 'src\shared\uFileExport.pas',
   uFilePicker in 'src\shared\uFilePicker.pas',
   uNullChatRepository in 'src\repository\uNullChatRepository.pas',

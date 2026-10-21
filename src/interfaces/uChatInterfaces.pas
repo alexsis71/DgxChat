@@ -59,6 +59,12 @@ type
     procedure Cancel;
   end;
 
+  /// <summary>Картинка, найденная на странице.</summary>
+  TPageImage = record
+    Url: string;
+    Alt: string;
+  end;
+
   /// <summary>Страница, прочитанная по ссылке: текст без разметки.</summary>
   TFetchedPage = record
     /// <summary>Адрес после переходов по редиректам.</summary>
@@ -67,12 +73,30 @@ type
     Text: string;
     /// <summary>Страница или документ длиннее, чем взято.</summary>
     Truncated: Boolean;
+    /// <summary>Картинки страницы (og:image и <img>), до 20.</summary>
+    Images: TArray<TPageImage>;
+  end;
+
+  /// <summary>Картинка, скачанная по ссылке и приведённая сервером к JPEG или PNG.</summary>
+  TFetchedImage = record
+    Url: string;
+    /// <summary>Имя файла вида «имя-хеш.jpg»: уникально для ссылки.</summary>
+    Name: string;
+    Mime: string;
+    Width: Integer;
+    Height: Integer;
+    /// <summary>Для показа пользователю (сторона до 2048).</summary>
+    Base64: string;
+    /// <summary>Уменьшенный JPEG для модели (сторона до 1280, до 1,5 МБ).</summary>
+    VisionBase64: string;
   end;
 
   IPageFetcher = interface
     ['{4D7A1E93-2B58-4C06-A3F4-91E8C5B07D26}']
     /// <summary>Скачивает страницу на сервере и возвращает её текст (вызывается из рабочего потока).</summary>
     function Fetch(const AUrl: string): TFetchedPage;
+    /// <summary>Скачивает картинку на сервере и возвращает её готовой к показу (вызывается из рабочего потока).</summary>
+    function FetchImage(const AUrl: string): TFetchedImage;
     procedure Cancel;
   end;
 
