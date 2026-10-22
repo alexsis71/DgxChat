@@ -694,7 +694,8 @@ class Runner:
             try:
                 data = json.loads(res.out)
             except ValueError:
-                return {"error": res.err.decode("utf-8", "replace")[:300] or "worker failed"}
+                # у трейсбэка важен конец: там само исключение
+                return {"error": res.err.decode("utf-8", "replace")[-400:] or "worker failed"}
             return data
         finally:
             self.slots.release()

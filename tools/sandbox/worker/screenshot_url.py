@@ -3,20 +3,29 @@
 
 Запускается в контейнере с сетью dgx-sandbox-net (как fetch_url.py: тот же разбор ссылки и проверка публичного адреса
 для начального адреса; доступ к локальной сети закрывает файрвол этой сети). Страницу рисует Chromium без графической
-оболочки в окне 1280 пикселей шириной и высотой до 6400; пустое место внизу обрезается, снимок режется на части по 1600
-пикселей по высоте: так текст в части остаётся читаемым после уменьшения для модели, а нужную часть (part) модель просит
-сама. Дальше картинка проходит ту же обработку, что у show_image (fetch_image.normalize).
+оболочки, им управляем по DevTools-протоколу через pipe (--remote-debugging-pipe, без сети и без websocket): ключ
+--screenshot у Chromium ждёт полной загрузки, а на новостных сайтах всегда висит какой-нибудь счётчик или реклама, которые
+не отвечают, и снимок не получается вовсе. Здесь загрузку ждём не дольше NAV_WAIT_S и снимаем то, что уже нарисовано.
+Высота страницы берётся из метрик документа (до MAX_HEIGHT), снимок режется на части по 1600 пикселей: так текст в части
+остаётся читаемым после уменьшения для модели, а нужную часть (part) модель просит сама. Дальше картинка проходит ту же
+обработку, что у show_image (fetch_image.normalize). После загрузки конечный адрес (после редиректов) проверяется на
+публичность ещё раз.
 """
 import base64
+import fcntl
 import hashlib
 import io
 import json
 import os
+import queue
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from urllib.parse import urlsplit
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -26,9 +35,17 @@ import fetch_url  # noqa: E402 — check_public()
 VIEW_WIDTH = 1280
 MAX_HEIGHT = 6400
 PART_HEIGHT = 1600
-BOTTOM_MARGIN = 24
-SHOT_TIMEOUT = 40
-VIRTUAL_TIME_MS = 8000
+MIN_HEIGHT = 600
+# Весь воркер должен уложиться в 55 с сервера и 70 с маршрута Caddy; срок считается от запуска процесса
+TOTAL_BUDGET_S = 48.0
+NAV_WAIT_S = 22.0      # сколько ждём событие load после перехода; потом снимаем то, что есть
+SETTLE_S = 1.2         # пауза после load: догружаются картинки и шрифты
+CALL_TIMEOUT_S = 15.0
+STARTED = time.monotonic()
+
+
+def remaining():
+    return STARTED + TOTAL_BUDGET_S - time.monotonic()
 
 
 def find_browser():
@@ -39,38 +56,179 @@ def find_browser():
     return None
 
 
+class Cdp:
+    """Минимальный клиент DevTools-протокола через --remote-debugging-pipe: Chromium читает команды из fd 3 и пишет
+    ответы и события в fd 4, сообщения — JSON, разделённый нулевым байтом."""
+
+    def __init__(self, cmd, env):
+        a_read, a_write = os.pipe()
+        b_read, b_write = os.pipe()
+        # Chromium ждёт каналы строго на дескрипторах 3 (команды) и 4 (ответы). subprocess закрывает всё, кроме pass_fds, уже
+        # после preexec_fn, поэтому нужные номера выставляем здесь, в родителе. Все свои концы сначала уводим на номера от 10,
+        # чтобы dup2 в 3 и 4 ничего не затёр (новые pipe() легко получают именно 3 и 4)
+        a_read_hi, self.to_browser, self.from_browser, b_write_hi = (
+            fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 10) for fd in (a_read, a_write, b_read, b_write))
+        for fd in (a_read, a_write, b_read, b_write):
+            os.close(fd)
+        os.dup2(a_read_hi, 3)
+        os.dup2(b_write_hi, 4)
+        os.set_inheritable(3, True)
+        os.set_inheritable(4, True)
+        self.proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                     env=env, pass_fds=(3, 4), start_new_session=True)
+        for fd in (3, 4, a_read_hi, b_write_hi):
+            os.close(fd)
+        self.events = queue.Queue()
+        self.replies = {}
+        self.cond = threading.Condition()
+        self.next_id = 0
+        threading.Thread(target=self._read, daemon=True).start()
+
+    def _read(self):
+        buffer = b""
+        while True:
+            try:
+                chunk = os.read(self.from_browser, 65536)
+            except OSError:
+                return
+            if not chunk:
+                return
+            buffer += chunk
+            while b"\0" in buffer:
+                raw, buffer = buffer.split(b"\0", 1)
+                try:
+                    message = json.loads(raw)
+                except ValueError:
+                    continue
+                if "id" in message:
+                    with self.cond:
+                        self.replies[message["id"]] = message
+                        self.cond.notify_all()
+                else:
+                    self.events.put(message)
+
+    def call(self, method, params=None, session=None, timeout=CALL_TIMEOUT_S):
+        self.next_id += 1
+        message = {"id": self.next_id, "method": method, "params": params or {}}
+        if session:
+            message["sessionId"] = session
+        os.write(self.to_browser, json.dumps(message).encode() + b"\0")
+        deadline = time.monotonic() + min(timeout, max(remaining(), 1.0))
+        with self.cond:
+            while self.next_id not in self.replies:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise TimeoutError(method)
+                self.cond.wait(left)
+            reply = self.replies.pop(self.next_id)
+        if "error" in reply:
+            raise RuntimeError("%s: %s" % (method, reply["error"].get("message", reply["error"])))
+        return reply.get("result", {})
+
+    def wait_event(self, names, timeout):
+        """True, если за timeout пришло событие из names (в том числе Page.lifecycleEvent с нужным name)."""
+        deadline = time.monotonic() + timeout
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return False
+            try:
+                event = self.events.get(timeout=left)
+            except queue.Empty:
+                return False
+            name = event.get("method")
+            if name == "Page.lifecycleEvent":
+                name = "lifecycle:" + event.get("params", {}).get("name", "")
+            if name in names:
+                return True
+
+    def close(self):
+        # Chromium порождает zygote, GPU и renderer: убиваем всю группу, иначе они ещё пишут в профиль, когда его удаляют
+        try:
+            os.killpg(self.proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        try:
+            self.proc.kill()
+        except OSError:
+            pass
+        try:
+            self.proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+        for fd in (self.to_browser, self.from_browser):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def trimmed_height(png):
+    """Высота содержимого снимка: нижняя граница всего, что отличается от фона (цвет левого нижнего угла)."""
+    from PIL import Image, ImageChops
+
+    rgb = Image.open(io.BytesIO(png)).convert("RGB")
+    background = Image.new("RGB", rgb.size, rgb.getpixel((0, rgb.height - 1)))
+    box = ImageChops.difference(rgb, background).getbbox()
+    bottom = box[3] + 24 if box else MIN_HEIGHT
+    return max(MIN_HEIGHT, min(bottom, rgb.height))
+
+
 def render(url, workdir):
-    """PNG байты снимка окна VIEW_WIDTH x MAX_HEIGHT."""
+    """(PNG байты снимка, высота страницы, конечный адрес)."""
     browser = find_browser()
     if not browser:
         fetch_image.fail("в песочнице нет браузера для снимков страниц")
-    out = os.path.join(workdir, "shot.png")
     cmd = [browser, "--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage",
            "--hide-scrollbars", "--mute-audio", "--no-first-run", "--no-default-browser-check",
-           "--disable-extensions", "--force-device-scale-factor=1", "--lang=ru-RU",
-           "--user-data-dir=" + os.path.join(workdir, "profile"),
-           "--window-size=%d,%d" % (VIEW_WIDTH, MAX_HEIGHT), "--virtual-time-budget=%d" % VIRTUAL_TIME_MS,
-           "--screenshot=" + out, url]
+           "--disable-extensions", "--disable-background-networking", "--disable-component-update", "--no-pings",
+           "--disable-sync", "--force-device-scale-factor=1", "--lang=ru-RU", "--remote-debugging-pipe",
+           "--user-data-dir=" + os.path.join(workdir, "profile"), "about:blank"]
     env = dict(os.environ, HOME=workdir, TMPDIR=workdir)
+    cdp = Cdp(cmd, env)
     try:
-        subprocess.run(cmd, capture_output=True, timeout=SHOT_TIMEOUT, env=env)
-    except subprocess.TimeoutExpired:
-        fetch_image.fail("страница не успела загрузиться за %d с" % SHOT_TIMEOUT)
-    if not os.path.exists(out) or os.path.getsize(out) == 0:
-        fetch_image.fail("не удалось получить снимок страницы")
-    with open(out, "rb") as handle:
-        return handle.read()
-
-
-def content_height(image):
-    """Высота содержимого: нижняя граница всего, что отличается от фона (цвет левого нижнего угла)."""
-    from PIL import Image, ImageChops
-
-    rgb = image.convert("RGB")
-    background = Image.new("RGB", rgb.size, rgb.getpixel((0, rgb.height - 1)))
-    box = ImageChops.difference(rgb, background).getbbox()
-    bottom = box[3] if box else min(rgb.height, PART_HEIGHT)
-    return max(min(bottom + BOTTOM_MARGIN, rgb.height), min(PART_HEIGHT // 4, rgb.height))
+        target = cdp.call("Target.createTarget", {"url": "about:blank"})["targetId"]
+        session = cdp.call("Target.attachToTarget", {"targetId": target, "flatten": True})["sessionId"]
+        cdp.call("Page.enable", session=session)
+        cdp.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session=session)
+        cdp.call("Emulation.setDeviceMetricsOverride", {"width": VIEW_WIDTH, "height": PART_HEIGHT,
+                                                        "deviceScaleFactor": 1, "mobile": False}, session=session)
+        navigated = cdp.call("Page.navigate", {"url": url}, session=session)
+        if navigated.get("errorText"):
+            fetch_image.fail("страница не открылась: " + navigated["errorText"])
+        # load может не прийти никогда (висящие счётчики, реклама): после NAV_WAIT_S снимаем то, что нарисовано
+        loaded = cdp.wait_event(("Page.loadEventFired", "lifecycle:load"), min(NAV_WAIT_S, max(remaining() - 12, 3.0)))
+        time.sleep(min(SETTLE_S, max(remaining() - 8, 0)))
+        metrics = cdp.call("Page.getLayoutMetrics", session=session)
+        size = metrics.get("cssContentSize") or metrics.get("contentSize") or {}
+        # метрики макета на некоторых сайтах отдают только высоту окна: берём большее из них и высоты самого документа
+        scroll = cdp.call("Runtime.evaluate", {
+            "expression": "Math.max(document.documentElement.scrollHeight, document.body ? document.body.scrollHeight : 0)",
+            "returnByValue": True}, session=session).get("result", {}).get("value") or 0
+        height = int(max(MIN_HEIGHT, min(max(float(size.get("height", 0)), float(scroll)), MAX_HEIGHT)))
+        # Если документ «не выше окна», у сайта мог быть внутренний скролл или вёрстка по высоте окна: рисуем в окне
+        # максимальной высоты, а пустое место внизу обрезаем по пикселям
+        tall = height <= PART_HEIGHT + 8
+        cdp.call("Emulation.setDeviceMetricsOverride", {"width": VIEW_WIDTH, "height": MAX_HEIGHT if tall else height,
+                                                        "deviceScaleFactor": 1, "mobile": False}, session=session)
+        time.sleep(min(0.8 if tall else 0.6, max(remaining() - 6, 0)))
+        shot = cdp.call("Page.captureScreenshot", {"format": "png", "fromSurface": True}, session=session,
+                        timeout=min(20.0, max(remaining() - 2, 3.0)))
+        where = cdp.call("Runtime.evaluate", {"expression": "location.href", "returnByValue": True}, session=session)
+        final_url = where.get("result", {}).get("value") or url
+        if not loaded and not shot.get("data"):
+            fetch_image.fail("страница не успела загрузиться")
+        png = base64.b64decode(shot["data"])
+        if tall:
+            # обрезка по пикселям не должна резать то, что документ сам заявил как свою высоту (ленивая подгрузка, фон)
+            height = max(trimmed_height(png), min(height, PART_HEIGHT))
+        return png, height, final_url
+    except TimeoutError as error:
+        fetch_image.fail("браузер не ответил вовремя (%s)" % error)
+    except RuntimeError as error:
+        fetch_image.fail("ошибка браузера: %s" % error)
+    finally:
+        cdp.close()
 
 
 def shot_name(url, part, parts):
@@ -94,11 +252,21 @@ def main():
         fetch_image.fail(str(error))
     from PIL import Image
 
-    with tempfile.TemporaryDirectory() as workdir:
-        png = render(url, workdir)
+    workdir = tempfile.mkdtemp()
+    try:
+        png, height, final_url = render(url, workdir)
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+    if final_url.startswith(("chrome-error:", "about:")):
+        fetch_image.fail("страница не открылась (ошибка соединения)")
+    # редиректы мог пройти сам браузер: конечный адрес тоже должен быть публичным
+    try:
+        fetch_url.check_public(final_url)
+    except ValueError as error:
+        fetch_image.fail("страница ведёт на недопустимый адрес: " + str(error))
     image = Image.open(io.BytesIO(png))
     image.load()
-    height = content_height(image)
+    height = min(height, image.height)
     parts = max(1, -(-height // PART_HEIGHT))
     if part > parts:
         fetch_image.fail("в снимке только %d частей (страница высотой %d пикселей)" % (parts, height))
@@ -110,7 +278,7 @@ def main():
         display, mime, size, vision = fetch_image.normalize(buffer.getvalue())
     except Exception as error:  # noqa: BLE001
         fetch_image.fail("не удалось обработать снимок: %s" % type(error).__name__)
-    json.dump({"url": url, "name": shot_name(url, part, parts).replace(".jpg", ".png" if mime == "image/png" else ".jpg"),
+    json.dump({"url": final_url, "name": shot_name(url, part, parts).replace(".jpg", ".png" if mime == "image/png" else ".jpg"),
                "mime": mime, "width": size[0], "height": size[1],
                "b64": base64.b64encode(display).decode("ascii"),
                "vision_b64": base64.b64encode(vision).decode("ascii"),
