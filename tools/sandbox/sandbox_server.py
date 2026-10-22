@@ -114,7 +114,11 @@ for item in req.get("files") or []:
     before[rel] = (info.st_size, info.st_mtime_ns)
 # -I не кладёт рабочий каталог в sys.path: добавляем его в конец (стандартные модули главнее), чтобы работал import _helpers
 runner = "import sys, os, __main__; sys.path.append(os.getcwd()); exec(compile(sys.stdin.read(), '<stdin>', 'exec'), __main__.__dict__)"
-proc = subprocess.run([sys.executable, "-I", "-c", runner], input=req["code"].encode("utf-8"))
+if req.get("shell"):
+    # run_bash: команда для bash в том же контейнере и рабочем каталоге; stdin закрыт, чтобы команды не ждали ввода
+    proc = subprocess.run(["bash", "-c", req["code"]], stdin=subprocess.DEVNULL)
+else:
+    proc = subprocess.run([sys.executable, "-I", "-c", runner], input=req["code"].encode("utf-8"))
 code = proc.returncode if proc.returncode >= 0 else 128 - proc.returncode
 found, skipped, total, seen = [], [], 0, 0
 # Служебные файлы (корень, имя с «_») разбираем отдельно от ограниченного обхода: список present должен быть полным,
@@ -590,11 +594,11 @@ class Runner:
                 if entry[1] == 0:
                     self._session_locks.pop(key, None)
 
-    def run(self, code: str, network: bool = False, files=None, session=None) -> dict:
+    def run(self, code: str, network: bool = False, files=None, session=None, shell: bool = False) -> dict:
         with self._session_lock(session):
-            return self._run(code, network, files, session)
+            return self._run(code, network, files, session, shell)
 
-    def _run(self, code: str, network: bool = False, files=None, session=None) -> dict:
+    def _run(self, code: str, network: bool = False, files=None, session=None, shell: bool = False) -> dict:
         if not self._acquire():
             return {"error": "busy"}
         try:
@@ -606,7 +610,7 @@ class Runner:
                 # служебные файлы прошлых запусков диалога; одноимённый файл из запроса главнее
                 taken = {f["name"] for f in files}
                 files += [f for f in self.sessions.load(session) if f["name"] not in taken]
-            request = json.dumps({"code": code, "files": files, "nonce": nonce}).encode("utf-8")
+            request = json.dumps({"code": code, "files": files, "nonce": nonce, "shell": bool(shell)}).encode("utf-8")
             res = self._run_isolated(
                 ["python", "-I", "-c", BOOT], ["-c", BOOT], request, self.args.timeout, network,
                 tail_keep=FILES_TAIL_BYTES, marker=marker)
@@ -813,7 +817,7 @@ def make_handler(runner: Runner, token: str = ""):
                 if problem:
                     extra = problem[2] if len(problem) > 2 else {}
                     return self._send(problem[0], dict({"error": problem[1]}, **extra))
-                result = runner.run(code, data.get("network") is True, files, session)
+                result = runner.run(code, data.get("network") is True, files, session, data.get("shell") is True)
                 return self._send(429 if result.get("error") == "busy" else 200, result)
 
             if self.path in ("/fetch", "/image"):

@@ -61,6 +61,8 @@ type
     /// <summary>Ключ сессии диалога на сервере: служебные файлы кода (имя с «_») живут там между запусками и клиенту
     /// не возвращаются. Пустая строка — без сессии.</summary>
     procedure SetSession(const AKey: string);
+    /// <summary>True: следующий запуск выполняет команду bash (run_bash), а не код Python.</summary>
+    procedure SetShell(AEnabled: Boolean);
     procedure Cancel;
   end;
 

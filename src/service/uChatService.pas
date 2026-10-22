@@ -271,7 +271,8 @@ resourcestring
     'и читай pd.read_pickle. Файлы, имя которых начинается с «_», служебные: они хранятся на сервере между запусками ' +
     'этого диалога (видны коду по имени), пользователю не показываются и в ответе о них упоминать не надо. Для разового ' +
     'расчёта этого не нужно; не создавай служебных файлов без пользы. Не рассчитывай на переменные прошлых запусков. ' +
-    'Результат кода получай только вызовом run_python: не пиши «Результат» и вывод программы сам.';
+    'Результат кода получай только вызовом run_python или run_bash: не пиши «Результат» и вывод программы сам. ' +
+    'Для быстрых операций над файлами (grep, sed, awk, jq, zip, sqlite3, pdftoppm и т. п.) есть run_bash.';
   SWorkspaceSkipped = ' Не поместились в лимит и недоступны коду: %s.';
   SWorkspaceDropped = 'Рабочий каталог переполнен (не больше 16 файлов и 32 МБ): из него убраны самые старые файлы %s. ' +
     'Они остаются в диалоге у пользователя, но следующие запуски кода их не увидят.';
@@ -1624,7 +1625,7 @@ begin
                   Inc(LSearchMs, LSearchWatch.ElapsedMilliseconds);
                 end;
               end
-              else if SameText(LCall.Name, 'run_python') then
+              else if SameText(LCall.Name, 'run_python') or SameText(LCall.Name, 'run_bash') then
               begin
                 LCode := ExtractSandboxCode(LCall.Arguments);
                 if not LCodeOn then
@@ -1654,6 +1655,7 @@ begin
                         LRequest.OnStatus(SRunning);
                       end);
                     try
+                      LSandbox.SetShell(SameText(LCall.Name, 'run_bash'));
                       LCodeResult := LSandbox.Run(LCode, LAllowNetwork, LWorkspace);
                       if LCodeResult.Cancelled then
                         LToolText := 'Выполнение отменено.'
@@ -1661,7 +1663,10 @@ begin
                       begin
                         LToolText := FormatSandboxResult(LCodeResult);
                         // Код и вывод показываются в чате и сохраняются вместе с ответом
-                        LDelta(FormatSandboxBlock(LCode, LCodeResult));
+                        if SameText(LCall.Name, 'run_bash') then
+                          LDelta(FormatSandboxBlock(LCode, LCodeResult, 'bash'))
+                        else
+                          LDelta(FormatSandboxBlock(LCode, LCodeResult));
                         if Length(LCodeResult.Files) > 0 then
                         begin
                           // Следующие запуски этого ответа видят новые файлы сразу; в диалоге они сохраняются в главном потоке

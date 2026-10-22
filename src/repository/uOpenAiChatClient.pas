@@ -115,6 +115,20 @@ const
     '"network":{"type":"boolean","description":"true only if the code needs internet access; default false"}},' +
     '"required":["code"]}}}';
 
+  BASH_TOOL_JSON =
+    '{"type":"function","function":{"name":"run_bash",' +
+    '"description":"Run a bash command in the same isolated sandbox as run_python (~20 s limit, no internet by default, ' +
+    'a fresh container for every call, the working directory is the same). Use it for quick operations on the files of ' +
+    'this conversation: grep, sed, awk, sort, head, wc, find, tar, zip/unzip, jq, sqlite3, file, bc, pdftoppm, tesseract, ' +
+    'python3 one-liners, pipes and redirects. Prefer run_python for data analysis and anything with logic. ' +
+    'Files you create or change in the working directory are returned to the user and stay available to later runs; ' +
+    'names starting with an underscore are service files kept on the server for this conversation. ' +
+    'Print what you want to show; there is no stdin. Max 8 files, 16 MB in total.",' +
+    '"parameters":{"type":"object","properties":{' +
+    '"command":{"type":"string","description":"Bash command line or script"},' +
+    '"network":{"type":"boolean","description":"true only if the command needs internet access; default false"}},' +
+    '"required":["command"]}}}';
+
   PDF_TOOL_JSON =
     '{"type":"function","function":{"name":"create_pdf",' +
     '"description":"Create a PDF file for the user from markdown text (headings #/##/###, paragraphs, ' +
@@ -365,7 +379,10 @@ begin
       LTools.AddElement(TJSONObject.ParseJSONValue(IMAGE_TOOL_JSON));
       // Выполнение кода — только если пользователь включил его в приложении
       if FSettings.CodeEnabled then
+      begin
         LTools.AddElement(TJSONObject.ParseJSONValue(SANDBOX_TOOL_JSON));
+        LTools.AddElement(TJSONObject.ParseJSONValue(BASH_TOOL_JSON));
+      end;
       LTools.AddElement(TJSONObject.ParseJSONValue(PDF_TOOL_JSON));
     end;
     LMessages := TJSONArray.Create;

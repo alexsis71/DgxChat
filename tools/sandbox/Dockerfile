@@ -11,8 +11,9 @@ RUN pip install --no-cache-dir numpy pandas sympy matplotlib scipy \
 # Распознавание страниц-сканов при чтении PDF: pdftoppm (poppler) рисует страницу, tesseract (рус + англ) читает.
 # Слой стоит после pip намеренно: pip-слой тяжёлый (files.pythonhosted.org с DGX отдаёт ~35 КБ/с), и правка выше
 # него заставила бы качать все библиотеки заново.
+# jq, zip/unzip, sqlite3, file, bc — для инструмента run_bash (команды над файлами диалога)
 RUN apt-get update && apt-get install -y --no-install-recommends poppler-utils \
-        tesseract-ocr tesseract-ocr-rus tesseract-ocr-eng \
+        tesseract-ocr tesseract-ocr-rus tesseract-ocr-eng jq zip unzip sqlite3 file bc \
     && rm -rf /var/lib/apt/lists/*
 COPY worker/ /opt/sandbox/
 # Образ только для исполнения кода: сервер песочницы работает на хосте и запускает контейнеры.

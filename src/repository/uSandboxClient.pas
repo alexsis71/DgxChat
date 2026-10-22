@@ -34,6 +34,7 @@ type
     FCancelFlag: Integer;
     FStatusHandler: TProc<string>;
     FSession: string;
+    FShell: Boolean;
     /// <summary>Имена-хеши, которые стоит сжимать при загрузке (заполняется перед загрузкой, читается из потоков).</summary>
     FCompressible: TStringList;
     function IsCancelled: Boolean;
@@ -51,6 +52,7 @@ type
     function Run(const ACode: string; ANetwork: Boolean; const AFiles: TArray<TSandboxFile>): TSandboxResult;
     procedure SetStatusHandler(const AHandler: TProc<string>);
     procedure SetSession(const AKey: string);
+    procedure SetShell(AEnabled: Boolean);
     procedure Cancel;
   end;
 
@@ -61,7 +63,8 @@ function ExtractSandboxNetwork(const AArguments: string): Boolean;
 /// <summary>Текст результата для модели (stdout, stderr, код возврата).</summary>
 function FormatSandboxResult(const AResult: TSandboxResult): string;
 /// <summary>Блок для чата: исполненный код и его вывод в markdown.</summary>
-function FormatSandboxBlock(const ACode: string; const AResult: TSandboxResult): string;
+function FormatSandboxBlock(const ACode: string; const AResult: TSandboxResult;
+  const ALang: string = 'python'): string;
 
 implementation
 
@@ -85,7 +88,12 @@ begin
   LJson := TJSONObject.ParseJSONValue(AArguments);
   try
     if LJson <> nil then
+    begin
       LJson.TryGetValue<string>('code', Result);
+      // run_bash передаёт команду в поле command
+      if Trim(Result) = '' then
+        LJson.TryGetValue<string>('command', Result);
+    end;
   finally
     LJson.Free;
   end;
@@ -145,7 +153,7 @@ begin
     'которые могут быть напечатаны в stdout/stderr.';
 end;
 
-function FormatSandboxBlock(const ACode: string; const AResult: TSandboxResult): string;
+function FormatSandboxBlock(const ACode: string; const AResult: TSandboxResult; const ALang: string): string;
 var
   LOutput: string;
 begin
@@ -156,7 +164,7 @@ begin
     LOutput := Trim(LOutput + sLineBreak + '[таймаут]');
   if LOutput = '' then
     LOutput := '(нет вывода)';
-  Result := sLineBreak + sLineBreak + '```python' + sLineBreak + Trim(ACode) + sLineBreak + '```' +
+  Result := sLineBreak + sLineBreak + '```' + ALang + sLineBreak + Trim(ACode) + sLineBreak + '```' +
     sLineBreak + sLineBreak + 'Результат:' + sLineBreak + '```' + sLineBreak + LOutput + sLineBreak +
     '```' + sLineBreak + sLineBreak;
 end;
@@ -270,6 +278,11 @@ end;
 procedure TSandboxClient.SetSession(const AKey: string);
 begin
   FSession := AKey;
+end;
+
+procedure TSandboxClient.SetShell(AEnabled: Boolean);
+begin
+  FShell := AEnabled;
 end;
 
 procedure TSandboxClient.PutFile(const AHash: string; const AData: TBytes);
@@ -450,6 +463,8 @@ begin
     LBody.AddPair('code', ACode);
     if FSession <> '' then
       LBody.AddPair('session', FSession);
+    if FShell then
+      LBody.AddPair('shell', TJSONBool.Create(True));
     if ANetwork then
       LBody.AddPair('network', TJSONBool.Create(True));
     if Length(AFiles) > 0 then

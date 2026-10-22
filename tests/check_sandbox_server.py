@@ -146,6 +146,28 @@ def check_sessions():
         assert not os.path.exists(os.path.join(tmp, "1-1")) and os.path.exists(os.path.join(tmp, "2-2"))
 
 
+def check_shell():
+    """run_bash: команда выполняется bash в том же рабочем каталоге; stdin закрыт, код выхода передаётся."""
+    import shutil
+    if not shutil.which("bash"):
+        print("пропущено: проверки bash (на хосте нет bash)")
+        return
+    status, r = call("/run", {"code": "echo hi; echo err >&2; exit 3", "shell": True})
+    assert status == 200 and r["stdout"].strip() == "hi" and "err" in r["stderr"] and r["exit_code"] == 3, r
+    # файлы диалога видны команде, созданное возвращается
+    import base64
+    data = base64.b64encode(b"a,b\n1,2\n3,4\n").decode()
+    status, r = call("/run", {"code": "wc -l < t.csv > lines.txt; cat lines.txt", "shell": True,
+                              "files": [{"name": "t.csv", "b64": data}]})
+    assert status == 200 and r["stdout"].strip() == "3" and [f["name"] for f in r["files"]] == ["lines.txt"], r
+    # stdin закрыт: чтение не зависает
+    status, r = call("/run", {"code": "cat; echo done", "shell": True})
+    assert status == 200 and r["stdout"].strip() == "done", r
+    # без shell то же самое выполняется как Python и падает синтаксической ошибкой
+    status, r = call("/run", {"code": "echo hi"})
+    assert status == 200 and r["status"] != "ok", r
+
+
 def check_cache():
     """Кэш файлов: загрузка по хешу (в том числе сжатая), запуск по ссылкам, 412 с недостающими, вытеснение."""
     import hashlib
@@ -425,6 +447,7 @@ def main():
         check_files()
         check_cache()
         check_sessions()
+        check_shell()
         try:
             import pypdf  # noqa: F401
             import reportlab  # noqa: F401
