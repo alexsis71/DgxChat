@@ -39,6 +39,7 @@ MIN_HEIGHT = 600
 # Весь воркер должен уложиться в 55 с сервера и 70 с маршрута Caddy; срок считается от запуска процесса
 TOTAL_BUDGET_S = 48.0
 NAV_WAIT_S = 22.0      # сколько ждём событие load после перехода; потом снимаем то, что есть
+GRACE_S = 6.0          # после первой содержательной отрисовки ждём завершения загрузки ещё столько и снимаем как есть
 SETTLE_S = 1.2         # пауза после load: догружаются картинки и шрифты
 CALL_TIMEOUT_S = 15.0
 STARTED = time.monotonic()
@@ -54,6 +55,24 @@ def find_browser():
         if path:
             return path
     return None
+
+
+# Страница считается загруженной по load или по networkAlmostIdle (не больше двух висящих запросов полсекунды): на сайтах
+# с мёртвыми счётчиками и рекламой load не приходит никогда, а ждать из-за них полные NAV_WAIT_S незачем
+DONE_EVENTS = ("load", "networkAlmostIdle")
+
+
+def is_load_of(event, session, frame, loader, names=DONE_EVENTS):
+    """Событие завершения загрузки именно того документа, который открыл наш Page.navigate: та же сессия, тот же кадр и тот
+    же loaderId. Иначе ожидание закончилось бы от load старой about:blank (Chromium шлёт его заново при включении
+    lifecycle-событий), от iframe или от другой вкладки, и страница попала бы на снимок недогруженной."""
+    if event.get("method") != "Page.lifecycleEvent" or event.get("sessionId") != session:
+        return False
+    params = event.get("params", {})
+    if params.get("name") not in names or params.get("frameId") != frame:
+        return False
+    # у навигации внутри того же документа loaderId нет: тогда достаточно совпадения кадра
+    return loader is None or params.get("loaderId") == loader
 
 
 class Cdp:
@@ -125,22 +144,27 @@ class Cdp:
             raise RuntimeError("%s: %s" % (method, reply["error"].get("message", reply["error"])))
         return reply.get("result", {})
 
-    def wait_event(self, names, timeout):
-        """True, если за timeout пришло событие из names (в том числе Page.lifecycleEvent с нужным name)."""
+    def drain_events(self):
+        """Выбрасывает накопленные события (например, старые lifecycle-события about:blank)."""
+        try:
+            while True:
+                self.events.get_nowait()
+        except queue.Empty:
+            pass
+
+    def wait_event(self, matches, timeout):
+        """Первое событие, для которого matches(event) истинно, или None по истечении timeout; остальные пропускаются."""
         deadline = time.monotonic() + timeout
         while True:
             left = deadline - time.monotonic()
             if left <= 0:
-                return False
+                return None
             try:
                 event = self.events.get(timeout=left)
             except queue.Empty:
-                return False
-            name = event.get("method")
-            if name == "Page.lifecycleEvent":
-                name = "lifecycle:" + event.get("params", {}).get("name", "")
-            if name in names:
-                return True
+                return None
+            if matches(event):
+                return event
 
     def close(self):
         # Chromium порождает zygote, GPU и renderer: убиваем всю группу, иначе они ещё пишут в профиль, когда его удаляют
@@ -193,11 +217,20 @@ def render(url, workdir):
         cdp.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session=session)
         cdp.call("Emulation.setDeviceMetricsOverride", {"width": VIEW_WIDTH, "height": PART_HEIGHT,
                                                         "deviceScaleFactor": 1, "mobile": False}, session=session)
+        cdp.drain_events()
         navigated = cdp.call("Page.navigate", {"url": url}, session=session)
         if navigated.get("errorText"):
             fetch_image.fail("страница не открылась: " + navigated["errorText"])
+        frame, loader = navigated.get("frameId"), navigated.get("loaderId")
         # load может не прийти никогда (висящие счётчики, реклама): после NAV_WAIT_S снимаем то, что нарисовано
-        loaded = cdp.wait_event(("Page.loadEventFired", "lifecycle:load"), min(NAV_WAIT_S, max(remaining() - 12, 3.0)))
+        def mine(names):
+            return lambda event: is_load_of(event, session, frame, loader, names)
+
+        first = cdp.wait_event(mine(DONE_EVENTS + ("firstContentfulPaint",)), min(NAV_WAIT_S, max(remaining() - 12, 3.0)))
+        loaded = first is not None and first["params"]["name"] in DONE_EVENTS
+        if first is not None and not loaded:
+            # страница уже что-то нарисовала, но загрузка не кончается (висящие счётчики): даём короткий срок и снимаем
+            loaded = cdp.wait_event(mine(DONE_EVENTS), min(GRACE_S, max(remaining() - 12, 1.0))) is not None
         time.sleep(min(SETTLE_S, max(remaining() - 8, 0)))
         metrics = cdp.call("Page.getLayoutMetrics", session=session)
         size = metrics.get("cssContentSize") or metrics.get("contentSize") or {}

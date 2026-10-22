@@ -195,6 +195,53 @@ def check_shell():
     assert status == 200 and r["status"] != "ok", r
 
 
+def check_screenshot_events():
+    """Ожидание загрузки страницы принимает только load своего документа (сессия, кадр, loaderId навигации)."""
+    import importlib.util
+    worker = Path(__file__).resolve().parent.parent / "tools" / "sandbox" / "worker"
+    sys.path.insert(0, str(worker))
+    try:
+        spec = importlib.util.spec_from_file_location("screenshot_url", worker / "screenshot_url.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+    except ImportError as error:
+        print("пропущено: проверки событий снимка (нет зависимостей воркера: %s)" % error)
+        return
+    finally:
+        sys.path.remove(str(worker))
+
+    def load(session="S1", frame="F1", loader="L1", name="load"):
+        return {"method": "Page.lifecycleEvent", "sessionId": session,
+                "params": {"name": name, "frameId": frame, "loaderId": loader}}
+
+    ok = mod.is_load_of
+    assert ok(load(), "S1", "F1", "L1")
+    assert not ok(load(loader="L0"), "S1", "F1", "L1"), "старый load от about:blank"
+    assert not ok(load(frame="F2"), "S1", "F1", "L1"), "load вложенного iframe"
+    assert not ok(load(session="S2"), "S1", "F1", "L1"), "событие другой сессии"
+    assert ok(load(name="networkAlmostIdle"), "S1", "F1", "L1"), "сеть почти затихла: страницу можно снимать"
+    assert not ok(load(name="networkAlmostIdle", loader="L0"), "S1", "F1", "L1"), "затихание сети старого документа"
+    assert not ok(load(name="DOMContentLoaded"), "S1", "F1", "L1"), "ещё не загружено"
+    assert not ok(load(name="firstPaint"), "S1", "F1", "L1"), "ещё не загружено"
+    assert not ok(load(name="firstContentfulPaint"), "S1", "F1", "L1"), "первая отрисовка — ещё не конец загрузки"
+    assert ok(load(name="firstContentfulPaint"), "S1", "F1", "L1", names=("firstContentfulPaint",))
+    assert not ok(load(name="firstContentfulPaint", loader="L0"), "S1", "F1", "L1", names=("firstContentfulPaint",))
+    assert not ok({"method": "Page.loadEventFired", "sessionId": "S1", "params": {}}, "S1", "F1", "L1")
+    assert ok(load(loader="X"), "S1", "F1", None), "навигация внутри документа без loaderId"
+    # wait_event пропускает посторонние события и ловит нужное
+    cdp = mod.Cdp.__new__(mod.Cdp)
+    cdp.events = mod.queue.Queue()
+    for event in (load(loader="L0"), load(frame="F2"), load(session="S2"), load()):
+        cdp.events.put(event)
+    assert cdp.wait_event(lambda e: ok(e, "S1", "F1", "L1"), 1.0)
+    # без нужного события ожидание кончается по таймауту, а не от постороннего
+    for event in (load(loader="L0"), load(frame="F2")):
+        cdp.events.put(event)
+    started = time.monotonic()
+    assert not cdp.wait_event(lambda e: ok(e, "S1", "F1", "L1"), 0.3)
+    assert time.monotonic() - started >= 0.25
+
+
 def check_cache():
     """Кэш файлов: загрузка по хешу (в том числе сжатая), запуск по ссылкам, 412 с недостающими, вытеснение."""
     import hashlib
@@ -478,6 +525,7 @@ def main():
         check_cache()
         check_sessions()
         check_shell()
+        check_screenshot_events()
         try:
             import pypdf  # noqa: F401
             import reportlab  # noqa: F401
