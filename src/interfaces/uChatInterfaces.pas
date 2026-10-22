@@ -63,6 +63,8 @@ type
     procedure SetSession(const AKey: string);
     /// <summary>True: следующий запуск выполняет команду bash (run_bash), а не код Python.</summary>
     procedure SetShell(AEnabled: Boolean);
+    /// <summary>Просьба модели о времени выполнения в секундах (0 — по умолчанию); сервер ограничивает её сверху.</summary>
+    procedure SetTimeout(ASeconds: Integer);
     procedure Cancel;
   end;
 

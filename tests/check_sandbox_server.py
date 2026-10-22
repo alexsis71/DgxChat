@@ -160,9 +160,19 @@ def check_shell():
     status, r = call("/run", {"code": "wc -l < t.csv > lines.txt; cat lines.txt", "shell": True,
                               "files": [{"name": "t.csv", "b64": data}]})
     assert status == 200 and r["stdout"].strip() == "3" and [f["name"] for f in r["files"]] == ["lines.txt"], r
+    # временные файлы доступны (patch, mktemp) и в результат не попадают (в Git Bash на Windows путь TMPDIR другой)
+    if sys.platform != "win32":
+        status, r = call("/run", {"code": "t=$(mktemp) && echo x > \"$t\" && echo ok; case \"$TMPDIR\" in */.tmp) echo tmp;; esac",
+                                  "shell": True})
+        assert status == 200 and r["stdout"].split() == ["ok", "tmp"] and r["files"] == [], r
     # stdin закрыт: чтение не зависает
     status, r = call("/run", {"code": "cat; echo done", "shell": True})
     assert status == 200 and r["stdout"].strip() == "done", r
+    # просьба о времени: по умолчанию 20 с (в тестах короче), запрос может увеличить лимит, но не выше MAX_RUN_TIMEOUT
+    status, r = call("/run", {"code": "sleep 3; echo ok", "shell": True, "timeout": 10})
+    assert status == 200 and r["stdout"].strip() == "ok" and not r["timed_out"], r
+    for bad in ("5", True, 0, -3):
+        assert call("/run", {"code": "echo 1", "shell": True, "timeout": bad})[0] == 400, bad
     # без shell то же самое выполняется как Python и падает синтаксической ошибкой
     status, r = call("/run", {"code": "echo hi"})
     assert status == 200 and r["status"] != "ok", r

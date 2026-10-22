@@ -35,6 +35,7 @@ type
     FStatusHandler: TProc<string>;
     FSession: string;
     FShell: Boolean;
+    FTimeoutSeconds: Integer;
     /// <summary>Имена-хеши, которые стоит сжимать при загрузке (заполняется перед загрузкой, читается из потоков).</summary>
     FCompressible: TStringList;
     function IsCancelled: Boolean;
@@ -53,6 +54,7 @@ type
     procedure SetStatusHandler(const AHandler: TProc<string>);
     procedure SetSession(const AKey: string);
     procedure SetShell(AEnabled: Boolean);
+    procedure SetTimeout(ASeconds: Integer);
     procedure Cancel;
   end;
 
@@ -60,6 +62,8 @@ type
 function ExtractSandboxCode(const AArguments: string): string;
 /// <summary>Просит ли модель интернет для кода ({"code": "...", "network": true}).</summary>
 function ExtractSandboxNetwork(const AArguments: string): Boolean;
+/// <summary>Сколько секунд просит модель на выполнение (поле timeout, 0 — не просила); сервер ограничивает до 60.</summary>
+function ExtractSandboxTimeout(const AArguments: string): Integer;
 /// <summary>Текст результата для модели (stdout, stderr, код возврата).</summary>
 function FormatSandboxResult(const AResult: TSandboxResult): string;
 /// <summary>Блок для чата: исполненный код и его вывод в markdown.</summary>
@@ -72,8 +76,8 @@ uses
   uChatAuth;
 
 const
-  // Таймаут сервера 20 с плюс запас на запуск контейнера
-  RUN_TIMEOUT_MS = 45000;
+  // Таймаут сервера до 60 с (по просьбе модели) плюс запас на запуск контейнера и ответ
+  RUN_TIMEOUT_MS = 90000;
   // Загрузка файла по медленному каналу может идти минутами
   UPLOAD_TIMEOUT_MS = 600000;
   // Мелкие файлы не сжимаем: выигрыш меньше накладных расходов
@@ -110,6 +114,21 @@ begin
   try
     if LJson <> nil then
       LJson.TryGetValue<Boolean>('network', Result);
+  finally
+    LJson.Free;
+  end;
+end;
+
+function ExtractSandboxTimeout(const AArguments: string): Integer;
+var
+  LJson: TJSONValue;
+  LValue: Double;
+begin
+  Result := 0;
+  LJson := TJSONObject.ParseJSONValue(AArguments);
+  try
+    if (LJson <> nil) and LJson.TryGetValue<Double>('timeout', LValue) and (LValue > 0) then
+      Result := Round(Min(LValue, 120));
   finally
     LJson.Free;
   end;
@@ -283,6 +302,11 @@ end;
 procedure TSandboxClient.SetShell(AEnabled: Boolean);
 begin
   FShell := AEnabled;
+end;
+
+procedure TSandboxClient.SetTimeout(ASeconds: Integer);
+begin
+  FTimeoutSeconds := ASeconds;
 end;
 
 procedure TSandboxClient.PutFile(const AHash: string; const AData: TBytes);
@@ -465,6 +489,8 @@ begin
       LBody.AddPair('session', FSession);
     if FShell then
       LBody.AddPair('shell', TJSONBool.Create(True));
+    if FTimeoutSeconds > 0 then
+      LBody.AddPair('timeout', TJSONNumber.Create(FTimeoutSeconds));
     if ANetwork then
       LBody.AddPair('network', TJSONBool.Create(True));
     if Length(AFiles) > 0 then

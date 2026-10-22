@@ -68,6 +68,8 @@ IMAGE_WORKER_DIR = "/opt/sandbox"
 # Файлы пользователя для кода: до 16 файлов, каждый до 16 МБ, суммарно до 32 МБ на запуск (через кэш по sha256 они
 # не едут в каждом запросе); в ответ — до 8 файлов и 16 МБ
 MAX_INPUT_FILES = 16
+# Модель может попросить больше времени на запуск (поле timeout запроса /run), но не больше этого предела
+MAX_RUN_TIMEOUT = 60.0
 MAX_INPUT_BYTES = 16 * 1024 * 1024
 MAX_INPUT_TOTAL_BYTES = 32 * 1024 * 1024
 MAX_OUTPUT_FILES = 8
@@ -116,7 +118,11 @@ for item in req.get("files") or []:
 runner = "import sys, os, __main__; sys.path.append(os.getcwd()); exec(compile(sys.stdin.read(), '<stdin>', 'exec'), __main__.__dict__)"
 if req.get("shell"):
     # run_bash: команда для bash в том же контейнере и рабочем каталоге; stdin закрыт, чтобы команды не ждали ввода
-    proc = subprocess.run(["bash", "-c", req["code"]], stdin=subprocess.DEVNULL)
+    # корень контейнера только для чтения, а patch, mktemp, ffmpeg пишут во временные файлы: TMPDIR — скрытая папка рабочего
+    # каталога (скрытые папки в результат не попадают)
+    tmpdir = os.path.join(root, ".tmp")
+    os.makedirs(tmpdir, exist_ok=True)
+    proc = subprocess.run(["bash", "-c", req["code"]], stdin=subprocess.DEVNULL, env=dict(os.environ, TMPDIR=tmpdir))
 else:
     proc = subprocess.run([sys.executable, "-I", "-c", runner], input=req["code"].encode("utf-8"))
 code = proc.returncode if proc.returncode >= 0 else 128 - proc.returncode
@@ -594,11 +600,13 @@ class Runner:
                 if entry[1] == 0:
                     self._session_locks.pop(key, None)
 
-    def run(self, code: str, network: bool = False, files=None, session=None, shell: bool = False) -> dict:
+    def run(self, code: str, network: bool = False, files=None, session=None, shell: bool = False,
+            timeout=None) -> dict:
         with self._session_lock(session):
-            return self._run(code, network, files, session, shell)
+            return self._run(code, network, files, session, shell, timeout)
 
-    def _run(self, code: str, network: bool = False, files=None, session=None, shell: bool = False) -> dict:
+    def _run(self, code: str, network: bool = False, files=None, session=None, shell: bool = False,
+             timeout=None) -> dict:
         if not self._acquire():
             return {"error": "busy"}
         try:
@@ -611,8 +619,12 @@ class Runner:
                 taken = {f["name"] for f in files}
                 files += [f for f in self.sessions.load(session) if f["name"] not in taken]
             request = json.dumps({"code": code, "files": files, "nonce": nonce, "shell": bool(shell)}).encode("utf-8")
+            # Таймаут по умолчанию — из аргументов сервера; просьба модели может его только увеличить, до MAX_RUN_TIMEOUT
+            limit_s = self.args.timeout
+            if timeout is not None:
+                limit_s = max(limit_s, min(float(timeout), MAX_RUN_TIMEOUT))
             res = self._run_isolated(
-                ["python", "-I", "-c", BOOT], ["-c", BOOT], request, self.args.timeout, network,
+                ["python", "-I", "-c", BOOT], ["-c", BOOT], request, limit_s, network,
                 tail_keep=FILES_TAIL_BYTES, marker=marker)
             exit_code = -1 if res.timed_out else res.returncode
             out_len, out_files, skipped, present = res.seen_out, [], [], None
@@ -810,6 +822,10 @@ def make_handler(runner: Runner, token: str = ""):
                     return self._send(400, {"error": "code is required"})
                 if len(code.encode("utf-8")) > MAX_CODE_BYTES:
                     return self._send(413, {"error": "code too large"})
+                timeout = data.get("timeout")
+                if timeout is not None and (isinstance(timeout, bool) or not isinstance(timeout, (int, float))
+                                            or timeout <= 0):
+                    return self._send(400, {"error": "bad timeout"})
                 session = data.get("session")
                 if session is not None and not (isinstance(session, str) and SESSION_KEY_RE.match(session)):
                     return self._send(400, {"error": "bad session"})
@@ -817,7 +833,7 @@ def make_handler(runner: Runner, token: str = ""):
                 if problem:
                     extra = problem[2] if len(problem) > 2 else {}
                     return self._send(problem[0], dict({"error": problem[1]}, **extra))
-                result = runner.run(code, data.get("network") is True, files, session, data.get("shell") is True)
+                result = runner.run(code, data.get("network") is True, files, session, data.get("shell") is True, timeout)
                 return self._send(429 if result.get("error") == "busy" else 200, result)
 
             if self.path in ("/fetch", "/image"):
