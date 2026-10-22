@@ -58,6 +58,8 @@ MAX_STREAM_BYTES = 2 * 1024 * 1024
 READ_CHUNK = 64 * 1024
 MAX_PDF_BYTES = 8 * 1024 * 1024
 MAX_PDF_TEXT_BYTES = 256 * 1024
+# чтение PDF с распознаванием сканов: воркер сам ограничивает OCR бюджетом 45 с, маршрут Caddy ждёт 65 с
+PDF_EXTRACT_TIMEOUT = 55.0
 MAX_PDF_RESULT_BYTES = 24 * 1024 * 1024
 MAX_CONTENT_BYTES = 200 * 1024
 PDF_TIMEOUT = 30.0
@@ -845,7 +847,7 @@ def make_handler(runner: Runner, token: str = ""):
                     return self._send(400, {"error": "not a pdf"})
                 if len(pdf) > MAX_PDF_BYTES:
                     return self._send(413, {"error": "pdf too large"})
-                return self._worker_reply(runner.worker("extract_pdf.py", pdf, MAX_PDF_TEXT_BYTES))
+                return self._worker_reply(runner.worker("extract_pdf.py", pdf, MAX_PDF_TEXT_BYTES, timeout=PDF_EXTRACT_TIMEOUT))
 
             if self.path == "/pdf/create":
                 data = self._read_json(MAX_CONTENT_BYTES + 4096)

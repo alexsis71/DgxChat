@@ -1,13 +1,42 @@
-"""Извлечение текста из PDF. stdin: байты PDF; stdout: JSON {pages, text, truncated}.
+"""Извлечение текста из PDF. stdin: байты PDF; stdout: JSON {pages, chars, text, truncated, ocr_pages, ocr_skipped}.
 
 Запускается в контейнере без сети (или локально при --unsafe-local). Разбор PDF — потенциально
 опасная операция, поэтому выполняется в песочнице, а не в процессе сервера.
+
+Страницы без текстового слоя (сканы) распознаются tesseract (рус + англ): страница рисуется pdftoppm (poppler).
+Если pdftoppm или tesseract недоступны, такие страницы остаются пустыми, как раньше.
 """
 import json
+import os
+import subprocess
 import sys
+import time
 
 MAX_PAGES = 200
 MAX_CHARS = 120_000
+# Страница с меньшим числом символов считается сканом
+MIN_TEXT_CHARS = 25
+OCR_DPI = 200
+OCR_MAX_SIDE = 3200  # больше по длинной стороне не рисуем: память и время
+# Весь ответ должен уложиться в таймаут маршрута Caddy (65 с): страницы сверх бюджета не распознаются
+OCR_BUDGET_S = 45.0
+OCR_PAGE_TIMEOUT_S = 30
+
+
+def ocr_page(pdf_path, number, side_pt, workdir):
+    """Текст страницы number (с 1): pdftoppm рисует страницу, tesseract читает; None, если не вышло."""
+    dpi = max(72, min(OCR_DPI, int(OCR_MAX_SIDE / (side_pt or 1.0) * 72)))
+    prefix = os.path.join(workdir, "page")
+    drawn = subprocess.run(["pdftoppm", "-r", str(dpi), "-gray", "-png", "-singlefile", "-f", str(number),
+                            "-l", str(number), pdf_path, prefix], capture_output=True, timeout=OCR_PAGE_TIMEOUT_S)
+    if drawn.returncode != 0:
+        return None
+    env = dict(os.environ, OMP_THREAD_LIMIT="1")
+    done = subprocess.run(["tesseract", prefix + ".png", "stdout", "-l", "rus+eng", "--psm", "3"],
+                          capture_output=True, timeout=OCR_PAGE_TIMEOUT_S, env=env)
+    if done.returncode != 0:
+        return None
+    return done.stdout.decode("utf-8", "replace").strip()
 
 
 def main():
@@ -23,19 +52,52 @@ def main():
         except Exception:
             raise ValueError("PDF защищён паролем")
     total = len(reader.pages)
-    parts, size, truncated, chars = [], 0, total > MAX_PAGES, 0
-    for number, page in enumerate(reader.pages[:MAX_PAGES], start=1):
-        text = (page.extract_text() or "").strip()
+    # Страницы-сканы определяем заранее, чтобы открыть PyMuPDF только при необходимости
+    texts = []
+    for page in reader.pages[:MAX_PAGES]:
+        texts.append((page.extract_text() or "").strip())
+    scans = [i for i, t in enumerate(texts) if len(t) < MIN_TEXT_CHARS]
+    ocr_done, ocr_skipped, ocr_marked = 0, 0, set()
+    if scans:
+        started = time.monotonic()
+        import tempfile
+
+        try:
+            with tempfile.TemporaryDirectory() as workdir:
+                pdf_path = os.path.join(workdir, "in.pdf")
+                with open(pdf_path, "wb") as handle:
+                    handle.write(data)
+                for i in scans:
+                    if time.monotonic() - started > OCR_BUDGET_S:
+                        ocr_skipped += 1
+                        continue
+                    try:
+                        box = reader.pages[i].mediabox
+                        text = ocr_page(pdf_path, i + 1, max(float(box.width), float(box.height)), workdir)
+                    except Exception:  # noqa: BLE001 — одна плохая страница не должна ронять весь документ
+                        text = None
+                    if text is None:
+                        ocr_skipped += 1
+                        continue
+                    texts[i] = text
+                    ocr_marked.add(i)
+                    ocr_done += 1
+        except FileNotFoundError:  # нет pdftoppm или tesseract: сканы остаются пустыми, как раньше
+            ocr_skipped = len(scans)
+
+    parts, size, truncated, chars = [], 0, total > MAX_PAGES or ocr_skipped > 0, 0
+    for number, text in enumerate(texts, start=1):
         chars += len(text)
-        block = f"[Страница {number}]\n{text}\n"
+        mark = ", распознано OCR, возможны ошибки" if number - 1 in ocr_marked else ""
+        block = f"[Страница {number}{mark}]\n{text}\n"
         if size + len(block) > MAX_CHARS:
             parts.append(block[: MAX_CHARS - size])
             truncated = True
             break
         parts.append(block)
         size += len(block)
-    json.dump({"pages": total, "chars": chars, "text": "\n".join(parts), "truncated": truncated},
-              sys.stdout, ensure_ascii=False)
+    json.dump({"pages": total, "chars": chars, "text": "\n".join(parts), "truncated": truncated,
+               "ocr_pages": ocr_done, "ocr_skipped": ocr_skipped}, sys.stdout, ensure_ascii=False)
 
 
 if __name__ == "__main__":
