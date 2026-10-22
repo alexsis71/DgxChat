@@ -82,6 +82,9 @@ MAX_WALK_FILES = 300
 # и подкладываются коду в следующих запусках, но клиенту не возвращаются
 MAX_SERVICE_TOTAL_BYTES = 32 * 1024 * 1024
 SESSION_TTL_S = 7 * 24 * 3600
+# Сколько запрос ждёт, пока закончится предыдущий запуск той же сессии (например, брошенный клиентом после «Стоп»);
+# дольше ждать нельзя: ожидание плюс выполнение должны уложиться в таймаут клиента
+SESSION_WAIT_S = 10.0
 SESSION_MAX_BYTES = 2 * 1024 * 1024 * 1024
 SESSION_KEY_RE = re.compile(r"^[0-9]{1,18}-[0-9]{1,12}$")
 FILES_TAIL_BYTES = (MAX_OUTPUT_TOTAL_BYTES + MAX_SERVICE_TOTAL_BYTES) * 4 // 3 + 512 * 1024
@@ -588,19 +591,23 @@ class Runner:
 
     # ---- операции ---------------------------------------------------------------------------
     @contextlib.contextmanager
-    def _session_lock(self, key):
+    def _session_lock(self, key, wait):
         """Запуски одной сессии идут по очереди: иначе перекрывающиеся запросы теряют служебные файлы друг друга
-        (например, запрос, брошенный клиентом, но ещё выполняющийся, удалил бы свежий файл следующего)."""
+        (например, запрос, брошенный клиентом, но ещё выполняющийся, удалил бы свежий файл следующего).
+        Ожидание ограничено wait секундами; результат контекста — получена ли очередь (False: сессия занята)."""
         if not key:
-            yield
+            yield True
             return
         with self._session_guard:
             entry = self._session_locks.setdefault(key, [threading.Lock(), 0])
             entry[1] += 1
+        got = False
         try:
-            with entry[0]:
-                yield
+            got = entry[0].acquire(timeout=wait)
+            yield got
         finally:
+            if got:
+                entry[0].release()
             with self._session_guard:
                 entry[1] -= 1
                 if entry[1] == 0:
@@ -608,7 +615,9 @@ class Runner:
 
     def run(self, code: str, network: bool = False, files=None, session=None, shell: bool = False,
             timeout=None) -> dict:
-        with self._session_lock(session):
+        with self._session_lock(session, getattr(self.args, "session_wait", SESSION_WAIT_S)) as got:
+            if not got:
+                return {"error": "busy"}
             return self._run(code, network, files, session, shell, timeout)
 
     def _run(self, code: str, network: bool = False, files=None, session=None, shell: bool = False,

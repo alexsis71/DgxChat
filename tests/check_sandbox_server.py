@@ -145,6 +145,23 @@ def check_sessions():
         store.evict()
         assert not os.path.exists(os.path.join(tmp, "1-1")) and os.path.exists(os.path.join(tmp, "2-2"))
 
+    import argparse
+    import threading
+    # занятая сессия: ожидание ограничено, вместо долгого ожидания запрос получает busy
+    busy_args = argparse.Namespace(concurrency=2, unsafe_local=True, timeout=5.0, cache_dir=CACHE, cache_max_gb=1.0,
+                                   session_wait=0.2, allow_network=False, network_on_request=False,
+                                   network_name="dgx-sandbox-net")
+    busy_runner = mod.Runner(busy_args)
+    holder = threading.Thread(target=lambda: busy_runner.run("import time; time.sleep(1.5)", session="12-5000"))
+    holder.start()
+    time.sleep(0.4)
+    waited = time.monotonic()
+    answer = busy_runner.run("print(1)", session="12-5000")
+    assert answer == {"error": "busy"} and time.monotonic() - waited < 1.0, answer
+    holder.join()
+    answer = busy_runner.run("print(2)", session="12-5000")
+    assert answer["stdout"].strip() == "2", answer
+
 
 def check_shell():
     """run_bash: команда выполняется bash в том же рабочем каталоге; stdin закрыт, код выхода передаётся."""
