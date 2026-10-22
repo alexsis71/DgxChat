@@ -95,6 +95,11 @@ SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 COMPRESS_MIN_BYTES = 8 * 1024
 MAX_IMAGE_RESULT_BYTES = 12 * 1024 * 1024
 IMAGE_TIMEOUT = 35.0
+# Снимок страницы: Chromium (до 40 с на загрузку) плюс запуск контейнера; браузеру нужно больше процессов и памяти
+SHOT_TIMEOUT = 55.0
+SHOT_PIDS = 512
+SHOT_MEMORY = "2g"
+MAX_SHOT_PART = 4
 MAX_URL_LENGTH = 2000
 
 # Запускается внутри контейнера как `python -I -c BOOT`: кладёт файлы пользователя в рабочий каталог, выполняет код
@@ -540,12 +545,13 @@ class Runner:
                           proc.returncode, started, sinks["out"]["seen"], sinks["err"]["seen"], overflow,
                           b"".join(sinks["out"]["tail"]))
 
-    def _docker_cmd(self, tail, network):
+    def _docker_cmd(self, tail, network, pids=64, memory=None):
         a = self.args
         name = "dgxsbx-" + uuid.uuid4().hex[:12]
+        memory = memory or a.memory
         cmd = ["docker", "run", "--rm", "-i", "--name", name,
-               "--network", network, "--memory", a.memory, "--memory-swap", a.memory,
-               "--cpus", str(a.cpus), "--pids-limit", "64", "--read-only",
+               "--network", network, "--memory", memory, "--memory-swap", memory,
+               "--cpus", str(a.cpus), "--pids-limit", str(pids), "--read-only",
                "--tmpfs", "/work:rw,size=192m,mode=1777", "--workdir", "/work",
                "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
                "--user", "65534:65534", "-e", "PYTHONDONTWRITEBYTECODE=1", "-e", "HOME=/work",
@@ -562,12 +568,12 @@ class Runner:
                     pass
         return cmd, kill
 
-    def _run_isolated(self, tail, local_tail, stdin, timeout, network, **limits):
+    def _run_isolated(self, tail, local_tail, stdin, timeout, network, pids=64, memory=None, **limits):
         """tail — команда внутри образа; local_tail — её аналог для --unsafe-local."""
         if self.args.unsafe_local:
             with tempfile.TemporaryDirectory() as cwd:
                 return self._exec([sys.executable, "-I"] + local_tail, stdin, timeout, cwd=cwd, **limits)
-        cmd, kill = self._docker_cmd(tail, network)
+        cmd, kill = self._docker_cmd(tail, network, pids, memory)
         return self._exec(cmd, stdin, timeout, kill, **limits)
 
     def network_for(self, requested: bool) -> str:
@@ -662,7 +668,7 @@ class Runner:
             self.slots.release()
 
     def worker(self, script: str, stdin: bytes, limit: int, network: str = "none",
-               timeout: float = PDF_TIMEOUT) -> dict:
+               timeout: float = PDF_TIMEOUT, pids: int = 64, memory=None) -> dict:
         """Запуск worker-скрипта: PDF — без сети, fetch_url.py — в сети песочницы."""
         if not self._acquire():
             return {"error": "busy"}
@@ -670,7 +676,7 @@ class Runner:
             # stdout держим до limit+1 байт (чтобы заметить превышение), остальное убивает процесс
             res = self._run_isolated(
                 ["python", "-I", f"{IMAGE_WORKER_DIR}/{script}"], [str(WORKER_DIR / script)],
-                stdin, timeout, network, keep_out=limit + 1, keep_err=MAX_OUTPUT_BYTES,
+                stdin, timeout, network, pids=pids, memory=memory, keep_out=limit + 1, keep_err=MAX_OUTPUT_BYTES,
                 kill_after=limit + 1)
             if res.timed_out:
                 return {"error": "timeout"}
@@ -836,7 +842,7 @@ def make_handler(runner: Runner, token: str = ""):
                 result = runner.run(code, data.get("network") is True, files, session, data.get("shell") is True, timeout)
                 return self._send(429 if result.get("error") == "busy" else 200, result)
 
-            if self.path in ("/fetch", "/image"):
+            if self.path in ("/fetch", "/image", "/screenshot"):
                 data = self._read_json(8192)
                 if data is None:
                     return
@@ -849,6 +855,14 @@ def make_handler(runner: Runner, token: str = ""):
                 if net == "none":
                     return self._send(503, {"error": "network disabled"})
                 payload = json.dumps({"url": url.strip()}).encode()
+                if self.path == "/screenshot":
+                    part = data.get("part", 1)
+                    if isinstance(part, bool) or not isinstance(part, int) or not 1 <= part <= MAX_SHOT_PART:
+                        return self._send(400, {"error": "bad part"})
+                    payload = json.dumps({"url": url.strip(), "part": part}).encode()
+                    return self._worker_reply(runner.worker(
+                        "screenshot_url.py", payload, MAX_IMAGE_RESULT_BYTES, network=net, timeout=SHOT_TIMEOUT,
+                        pids=SHOT_PIDS, memory=SHOT_MEMORY))
                 if self.path == "/image":
                     return self._worker_reply(runner.worker(
                         "fetch_image.py", payload, MAX_IMAGE_RESULT_BYTES, network=net, timeout=IMAGE_TIMEOUT))

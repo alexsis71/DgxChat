@@ -128,7 +128,11 @@ begin
   LJson := TJSONObject.ParseJSONValue(AArguments);
   try
     if (LJson <> nil) and LJson.TryGetValue<Double>('timeout', LValue) and (LValue > 0) then
-      Result := Round(Min(LValue, 120));
+    begin
+      if LValue > 120 then
+        LValue := 120;
+      Result := Round(LValue);
+    end;
   finally
     LJson.Free;
   end;

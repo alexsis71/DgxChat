@@ -98,6 +98,10 @@ type
     Base64: string;
     /// <summary>Уменьшенный JPEG для модели (сторона до 1280, до 1,5 МБ).</summary>
     VisionBase64: string;
+    /// <summary>Только у снимков страниц: номер этой части, сколько всего частей и высота страницы в пикселях.</summary>
+    Part: Integer;
+    Parts: Integer;
+    PageHeight: Integer;
   end;
 
   IPageFetcher = interface
@@ -106,6 +110,8 @@ type
     function Fetch(const AUrl: string): TFetchedPage;
     /// <summary>Скачивает картинку на сервере и возвращает её готовой к показу (вызывается из рабочего потока).</summary>
     function FetchImage(const AUrl: string): TFetchedImage;
+    /// <summary>Снимок публичной страницы, часть APart (с 1) по 1600 пикселей высоты; вызывается из рабочего потока.</summary>
+    function Screenshot(const AUrl: string; APart: Integer): TFetchedImage;
     procedure Cancel;
   end;
 

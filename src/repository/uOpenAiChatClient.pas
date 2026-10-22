@@ -95,7 +95,17 @@ const
     'see it. Use the image addresses listed by fetch_url, or an address the user gave. Public sites only. ' +
     'Do not paste the address in the answer. At most 4 images per request.",' +
     '"parameters":{"type":"object","properties":{"url":{"type":"string",' +
-    '"description":"Full http(s) address of the image file"}},"required":["url"]}}}]';
+    '"description":"Full http(s) address of the image file"}},"required":["url"]}}},' +
+    '{"type":"function","function":{"name":"screenshot_url",' +
+    '"description":"Render a public web page in a browser and show it to the user as a picture; you also see it. ' +
+    'Use it when the layout matters and the text from fetch_url is not enough: tables, charts, dashboards, forms, maps. ' +
+    'Do NOT use it to read an article (fetch_url is cheaper and exact). Public sites only, no login. A tall page is cut ' +
+    'into parts of 1280x1600 px: the result tells how many parts there are; ask for the next one with part=2, 3, 4. ' +
+    'At most 3 screenshots per request.",' +
+    '"parameters":{"type":"object","properties":{"url":{"type":"string",' +
+    '"description":"Full http(s) address of the page"},' +
+    '"part":{"type":"integer","description":"Which 1600-px high part of the page, from 1 (default); up to 4"}},' +
+    '"required":["url"]}}}]';
 
 const
   SANDBOX_TOOL_JSON =

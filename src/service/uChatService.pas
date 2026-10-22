@@ -215,6 +215,8 @@ const
   FETCH_TOOL_NAME = 'fetch_url';
   SHOW_TOOL_NAME = 'show_image';
   MAX_SHOWN_IMAGES = 4;
+  SHOT_TOOL_NAME = 'screenshot_url';
+  MAX_SCREENSHOTS = 3;
   // Сколько картинок из прошлых ответов возвращается модели вместе с историей (по файлам-картинкам этих ответов)
   MAX_RESTORED_IMAGES = 3;
   MAX_FETCHES = 3;
@@ -251,6 +253,11 @@ resourcestring
   SFetchError = 'Ошибка чтения страницы: ';
   SFetchStopped = 'Чтение страницы остановлено.';
   SLoadingImage = 'Загружаю картинку: ';
+  SShooting = 'Открываю страницу и делаю снимок: ';
+  SShotLimit = 'Лимит снимков страниц исчерпан (не больше 3 за вопрос). Ответь по уже сделанным.';
+  SShotImage = 'Снимок страницы показан пользователю в чате (часть %3:d из %4:d, %0:dx%1:d, файл %2:s; высота страницы ' +
+    'около %5:d px). Ты тоже его видишь: он передан следующим сообщением. Если части ещё остались и они нужны, вызови ' +
+    'screenshot_url с part=%6:d. Ссылку в ответ не вставляй.';
   SShowLimit = 'Лимит показанных картинок исчерпан (не больше 4 за вопрос). Ответь по уже показанным.';
   SShownImage = 'Картинка показана пользователю в чате (%dx%d, файл %s). Ты тоже её видишь: она передана следующим ' +
     'сообщением. Ссылку на неё в ответ не вставляй.';
@@ -1477,6 +1484,8 @@ begin
       LPage: TFetchedPage;
       LDropped: TArray<string>;
       LShowCount: Integer;
+      LShotCount: Integer;
+      LIsShot: Boolean;
       LShown: TFetchedImage;
       LShowFiles: TArray<TSandboxFile>;
       LVisionMessages: TArray<TChatMessage>;
@@ -1555,6 +1564,7 @@ begin
         LPdfCount := 0;
         LFetchCount := 0;
         LShowCount := 0;
+        LShotCount := 0;
         LVisionMessages := nil;
         if LDirectPrompt <> '' then
         begin
@@ -1729,27 +1739,39 @@ begin
                   Inc(LSearchMs, LSearchWatch.ElapsedMilliseconds);
                 end;
               end
-              else if SameText(LCall.Name, SHOW_TOOL_NAME) then
+              else if SameText(LCall.Name, SHOW_TOOL_NAME) or SameText(LCall.Name, SHOT_TOOL_NAME) then
               begin
+                LIsShot := SameText(LCall.Name, SHOT_TOOL_NAME);
                 LUrl := ExtractFetchUrl(LCall.Arguments);
                 if not LSearchOn then
                   LToolText := SFetchOff
                 else if LUrl = '' then
                   LToolText := SFetchBad
-                else if LShowCount >= MAX_SHOWN_IMAGES then
+                else if LIsShot and (LShotCount >= MAX_SCREENSHOTS) then
+                  LToolText := SShotLimit
+                else if (not LIsShot) and (LShowCount >= MAX_SHOWN_IMAGES) then
                   LToolText := SShowLimit
                 else
                 begin
-                  Inc(LShowCount);
+                  if LIsShot then
+                    Inc(LShotCount)
+                  else
+                    Inc(LShowCount);
                   TThread.Queue(nil,
                     procedure
                     begin
                       if (not LLife.Alive) or LRequest.Finalized or LRequest.Detached then
                         Exit;
-                      LRequest.OnStatus(SLoadingImage + LUrl);
+                      if SameText(LCall.Name, SHOT_TOOL_NAME) then
+                        LRequest.OnStatus(SShooting + LUrl)
+                      else
+                        LRequest.OnStatus(SLoadingImage + LUrl);
                     end);
                   try
-                    LShown := LFetcher.FetchImage(LUrl);
+                    if LIsShot then
+                      LShown := LFetcher.Screenshot(LUrl, ExtractScreenshotPart(LCall.Arguments))
+                    else
+                      LShown := LFetcher.FetchImage(LUrl);
                     if LShown.Base64 = '' then
                       LToolText := SFetchStopped
                     else
@@ -1760,7 +1782,11 @@ begin
                       LShowFiles[0].Data := TNetEncoding.Base64String.DecodeStringToBytes(LShown.Base64);
                       LDropped := MergeWorkspace(LWorkspace, LShowFiles);
                       QueueStoreRunFiles(LRequest, LLife, LShowFiles);
-                      LToolText := Format(SShownImage, [LShown.Width, LShown.Height, LShown.Name]);
+                      if LIsShot then
+                        LToolText := Format(SShotImage, [LShown.Width, LShown.Height, LShown.Name, LShown.Part,
+                          LShown.Parts, LShown.PageHeight, LShown.Part + 1])
+                      else
+                        LToolText := Format(SShownImage, [LShown.Width, LShown.Height, LShown.Name]);
                       // место в рабочем каталоге ограничено: модель должна знать, какие файлы из-за картинки пропали
                       if Length(LDropped) > 0 then
                         LToolText := LToolText + sLineBreak + Format(SWorkspaceDropped, [string.Join(', ', LDropped)]);

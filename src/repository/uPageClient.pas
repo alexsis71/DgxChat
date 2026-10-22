@@ -26,16 +26,19 @@ type
       var AAbort: Boolean);
     /// <summary>POST {BaseUrl}/sandbox<APath> с {"url": AUrl}; возвращает разобранный JSON (освобождает вызывающий)
     /// или nil, если запрос отменён. Ошибки сервера становятся исключениями с понятным текстом.</summary>
-    function Request(const APath, AUrl: string; ATimeoutMs: Integer): TJSONObject;
+    function Request(const APath, AUrl: string; ATimeoutMs: Integer; APart: Integer = 0): TJSONObject;
   public
     constructor Create(const ASettings: TChatSettings);
     function Fetch(const AUrl: string): TFetchedPage;
     function FetchImage(const AUrl: string): TFetchedImage;
+    function Screenshot(const AUrl: string; APart: Integer): TFetchedImage;
     procedure Cancel;
   end;
 
 /// <summary>Достаёт адрес из аргументов вызова fetch_url или show_image ({"url": "..."}).</summary>
 function ExtractFetchUrl(const AArguments: string): string;
+/// <summary>Номер части снимка из аргументов screenshot_url ({"url": "...", "part": 2}); 1, если не указан.</summary>
+function ExtractScreenshotPart(const AArguments: string): Integer;
 /// <summary>Текст страницы для модели: заголовок, адрес, содержимое и найденные на странице картинки с пометкой, что это данные.</summary>
 function FormatFetchedPage(const APage: TFetchedPage): string;
 
@@ -48,6 +51,8 @@ const
   // Сервер ждёт страницу до 25 с, картинку до 35 с, плюс запуск контейнера
   FETCH_TIMEOUT_MS = 45000;
   IMAGE_TIMEOUT_MS = 60000;
+  // Сервер ждёт Chromium до 40 с, весь снимок до 55 с
+  SHOT_TIMEOUT_MS = 80000;
 
 function ExtractFetchUrl(const AArguments: string): string;
 var
@@ -62,6 +67,21 @@ begin
     LJson.Free;
   end;
   Result := Trim(Result);
+end;
+
+function ExtractScreenshotPart(const AArguments: string): Integer;
+var
+  LJson: TJSONValue;
+  LValue: Integer;
+begin
+  Result := 1;
+  LJson := TJSONObject.ParseJSONValue(AArguments);
+  try
+    if (LJson <> nil) and LJson.TryGetValue<Integer>('part', LValue) and (LValue >= 1) then
+      Result := LValue;
+  finally
+    LJson.Free;
+  end;
 end;
 
 function FormatFetchedPage(const APage: TFetchedPage): string;
@@ -114,7 +134,7 @@ begin
   AAbort := IsCancelled;
 end;
 
-function TPageClient.Request(const APath, AUrl: string; ATimeoutMs: Integer): TJSONObject;
+function TPageClient.Request(const APath, AUrl: string; ATimeoutMs: Integer; APart: Integer): TJSONObject;
 var
   LHttp: THTTPClient;
   LResponse: IHTTPResponse;
@@ -137,6 +157,8 @@ begin
   LBody := TJSONObject.Create;
   try
     LBody.AddPair('url', AUrl);
+    if APart > 0 then
+      LBody.AddPair('part', TJSONNumber.Create(APart));
     LRequestBody := TStringStream.Create(LBody.ToJSON, TEncoding.UTF8);
   finally
     LBody.Free;
@@ -234,6 +256,30 @@ begin
           Result.Images := Result.Images + [LImage];
         end;
       end;
+  finally
+    LJson.Free;
+  end;
+end;
+
+function TPageClient.Screenshot(const AUrl: string; APart: Integer): TFetchedImage;
+var
+  LJson: TJSONObject;
+begin
+  Result := Default(TFetchedImage);
+  LJson := Request('/screenshot', AUrl, SHOT_TIMEOUT_MS, APart);
+  if LJson = nil then
+    Exit;
+  try
+    LJson.TryGetValue<string>('url', Result.Url);
+    LJson.TryGetValue<string>('name', Result.Name);
+    LJson.TryGetValue<string>('mime', Result.Mime);
+    LJson.TryGetValue<Integer>('width', Result.Width);
+    LJson.TryGetValue<Integer>('height', Result.Height);
+    LJson.TryGetValue<string>('b64', Result.Base64);
+    LJson.TryGetValue<string>('vision_b64', Result.VisionBase64);
+    LJson.TryGetValue<Integer>('part', Result.Part);
+    LJson.TryGetValue<Integer>('parts', Result.Parts);
+    LJson.TryGetValue<Integer>('page_height', Result.PageHeight);
   finally
     LJson.Free;
   end;

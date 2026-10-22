@@ -3,7 +3,8 @@
 #   - /run принимает файлы пользователя: лимит тела до 32MB (файлы до 16 МБ в base64 ~ 22 МБ; было 128KB, потом 12MB);
 #   - маршрут POST /fetch (чтение страницы по ссылке для инструмента fetch_url) добавляется, если его ещё нет.
 #   - маршрут POST /image (картинка со страницы для инструмента show_image) добавляется, если его ещё нет;
-#   - маршрут PUT /files/<sha256> (загрузка файла в кэш песочницы; тело до 32MB) добавляется, если его ещё нет.
+#   - маршрут PUT /files/<sha256> (загрузка файла в кэш песочницы; тело до 32MB) добавляется, если его ещё нет;
+#   - маршрут POST /screenshot (снимок публичной страницы для инструмента screenshot_url) добавляется, если его ещё нет.
 # Запуск на NAS от root:   sudo sh ~/caddy-bundle/caddy-update-files-route.sh
 # Проверка без root и без изменений:   DRY_RUN=1 sh ~/caddy-bundle/caddy-update-files-route.sh
 # Делает резервную копию Caddyfile, проверяет новый конфиг (caddy validate) и только потом делает reload;
@@ -145,6 +146,41 @@ ds888.dscloud.me:8002 {"""
             sys.exit("не нашёл ровно одно место правки для /files (Caddyfile изменён?):\n" + part)
     out = out.replace(IMAGE_MATCH2, FILES_MATCH, 1).replace(FALLBACK2, FILES + FALLBACK2, 1)
 
+# 5. маршрут /screenshot (снимок публичной страницы для инструмента screenshot_url; Chromium до 40 с, весь ответ до 55 с)
+if "@sbx_screenshot" not in out:
+    FILES_ANCHOR = """	@sbx_files {
+		method PUT
+		path_regexp ^/files/[0-9a-f]{64}$
+	}
+"""
+    FALLBACK3 = """	handle {
+		respond "Not found" 404
+	}
+}
+
+ds888.dscloud.me:8002 {"""
+    SHOT = """	handle @sbx_screenshot {
+		request_body {
+			max_size 8KB
+		}
+		reverse_proxy 10.8.0.10:8020 {
+			header_up Authorization "Bearer {file./var/packages/caddy/var/secrets/dgx-sandbox-token}"
+			transport http {
+				dial_timeout 5s
+				response_header_timeout 70s
+			}
+		}
+	}
+"""
+    for part in (FILES_ANCHOR, FALLBACK3):
+        if out.count(part) != 1:
+            sys.exit("не нашёл ровно одно место правки для /screenshot (Caddyfile изменён?):\n" + part)
+    out = out.replace(FILES_ANCHOR, FILES_ANCHOR + """	@sbx_screenshot {
+		method POST
+		path /screenshot
+	}
+""", 1).replace(FALLBACK3, SHOT + FALLBACK3, 1)
+
 open(os.environ["OUT"], "w", encoding="utf-8").write(out)
 print("изменений нет" if out == src else "правки внесены во временную копию")
 PY
@@ -175,7 +211,7 @@ chmod 644 "$CF"
 echo "бэкап: $BACKUP"
 
 if "$CADDY" reload --config "$CF" --adapter caddyfile; then
-  echo "caddy перезагружен: /llm/sandbox/run (тело до 32 МБ), маршруты /fetch, /image и PUT /files/<sha256> есть"
+  echo "caddy перезагружен: /llm/sandbox/run (тело до 32 МБ), маршруты /fetch, /image, /screenshot и PUT /files/<sha256> есть"
 else
   echo "reload не удался, возвращаю прежний Caddyfile" >&2
   cp -p "$BACKUP" "$CF"

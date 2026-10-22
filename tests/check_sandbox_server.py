@@ -417,6 +417,9 @@ def check_files():
     # /fetch без сети отвечает 503, плохие адреса — 400
     assert call("/fetch", {"url": "https://example.com/"})[0] == 503
     assert call("/fetch", {"url": "file:///etc/passwd"})[0] == 400
+    # снимок страницы: те же проверки адреса и сети, что у /fetch
+    assert call("/screenshot", {"url": "https://example.com/"})[0] == 503
+    assert call("/screenshot", {"url": "file:///etc/passwd"})[0] == 400
     assert call("/fetch", {"url": "http://a b/"})[0] == 400
     assert call("/fetch", {})[0] == 400
     assert call("/image", {"url": "https://example.com/a.png"})[0] == 503
