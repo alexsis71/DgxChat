@@ -108,10 +108,16 @@ Python — всегда в окружении `ai_env` (miniforge3).
 
 ### Проверка цепочки после обновления DSM или перезагрузки NAS
 
-```bash
-bash tools/nas-check.sh
+```powershell
+.	ools
+as-check.cmd          # PowerShell или cmd, из корня репозитория
 ```
 
+```bash
+bash tools/nas-check.sh        # в Git Bash
+```
+
+В PowerShell не пишите просто `bash tools/nas-check.sh`: `bash` там — это WSL, у него нет ваших SSH-алиасов; `nas-check.cmd` вызывает Git Bash явно.
 Скрипт запускается с ПК (Git Bash; нужны SSH-алиасы `nas-sl` и `dgx-sl`), ничего не меняет и не печатает секретов. Проверяет:
 версию DSM и время загрузки; порт SSH 4222; работу Caddy и наличие в его *работающей* конфигурации всех маршрутов песочницы
 (`/run`, `/fetch`, `/image`, `/screenshot`, `/files/`, `/pdf/*`); каталог секретов; ошибки в логе Caddy; OpenVPN (UDP 1194, сеть

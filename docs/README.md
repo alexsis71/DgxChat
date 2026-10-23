@@ -46,7 +46,8 @@
 - [CODE_SANDBOX.md](CODE_SANDBOX.md): песочница кода и bash, файлы и кэш, служебные файлы, снимки страниц, PDF и OCR, согласие на интернет.
 - [SYSTEM_PROMPT.md](SYSTEM_PROMPT.md): готовый текст системного промпта для поля в настройках.
 - Конфигурации: [searxng/](searxng/) (SearXNG), [images/](images/) и [sandbox/](sandbox/) (сниппеты Caddy; маршруты песочницы на NAS обновляет `tools/sandbox/caddy-update-files-route.sh`).
-- Проверка цепочки NAS → VPN → DGX после обновления DSM: `bash tools/nas-check.sh` ([OPERATIONS.md](OPERATIONS.md#проверка-цепочки-после-обновления-dsm-или-перезагрузки-nas)).
+- Проверка цепочки NAS → VPN → DGX после обновления DSM: `.	ools
+as-check.cmd` (PowerShell) или `bash tools/nas-check.sh` (Git Bash) ([OPERATIONS.md](OPERATIONS.md#проверка-цепочки-после-обновления-dsm-или-перезагрузки-nas)).
 
 ## Быстрый старт
 

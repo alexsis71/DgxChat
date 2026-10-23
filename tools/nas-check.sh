@@ -2,7 +2,9 @@
 # Проверка цепочки «приложение → Caddy на NAS → VPN → песочница и модель на DGX» после обновления DSM, перезагрузки NAS
 # или правки Caddyfile. Запускается с ПК (Git Bash / WSL), нужны SSH-алиасы nas-sl и dgx-sl; секреты не печатает.
 #
-#   bash tools/nas-check.sh
+#   .	ools
+as-check.cmd            # из PowerShell или cmd (вызывает Git Bash; простой bash в PowerShell — это WSL)
+#   bash tools/nas-check.sh          # из Git Bash
 #   NAS=nas-sl DGX=dgx-sl HOST=ds888.dscloud.me PORT=8002 bash tools/nas-check.sh   # значения по умолчанию
 #
 # Код возврата: 0 — ошибок нет (предупреждения возможны), 1 — есть ошибки.

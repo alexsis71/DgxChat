@@ -2,3 +2,4 @@
 *.sh text eol=lf
 tools/sandbox/systemd/* text eol=lf
 tools/sandbox/*.py text eol=lf
+*.cmd text eol=crlf
