@@ -38,6 +38,7 @@ for r in /run /fetch /image /screenshot /files/ /pdf/extract /pdf/create; do
   case "$cfg" in *"$r"*) echo "route$r=yes" ;; *) echo "route$r=NO" ;; esac
 done
 echo "caddyfile=$(ls -l --time-style=+%Y-%m-%d_%H:%M /volume1/@appdata/caddy/Caddyfile 2>/dev/null | awk '{print $6}')"
+echo "run_timeout=$(awk '/handle @sbx_run/ {f=1} f && /response_header_timeout/ {print $2; exit}' /volume1/@appdata/caddy/Caddyfile 2>/dev/null)"
 echo "caddy_backups=$(ls /volume1/@appdata/caddy/Caddyfile.bak-* 2>/dev/null | wc -l)"
 echo "secrets_dir=$([ -d /volume1/@appdata/caddy/secrets ] && echo yes || echo no)"
 echo "caddy_errors=$(tail -n 300 /volume1/@appdata/caddy/caddy.log 2>/dev/null | grep -c '"level":"error"')"
@@ -67,6 +68,13 @@ else
   [ -z "$missing" ] && ok "в конфигурации Caddy есть все маршруты песочницы" \
     || bad "в работающей конфигурации Caddy нет маршрутов:$missing (Caddyfile не подхвачен? sh ~/caddy-bundle/caddy-update-files-route.sh)"
   ok "Caddyfile изменён $(val "$nas_out" caddyfile); бэкапов: $(val "$nas_out" caddy_backups)"
+  rt=$(val "$nas_out" run_timeout)
+  rt=${rt%s}
+  case "$rt" in
+    ''|*[!0-9]*) warn "не удалось прочитать ожидание ответа /run в Caddyfile" ;;
+    *) [ "$rt" -ge 75 ] && ok "Caddy ждёт ответ /run до ${rt} с (запуск по просьбе модели идёт до 60 с)" \
+         || warn "Caddy ждёт ответ /run только ${rt} с: запуски дольше этого оборвутся ошибкой 502/504 (sudo sh ~/caddy-bundle/caddy-update-files-route.sh на NAS)" ;;
+  esac
   [ "$(val "$nas_out" secrets_dir)" = yes ] && ok "каталог секретов Caddy на месте" || bad "нет каталога секретов /volume1/@appdata/caddy/secrets"
   errs=$(val "$nas_out" caddy_errors)
   [ "${errs:-0}" = 0 ] && ok "в логе Caddy нет ошибок (последние 300 строк)" || warn "в логе Caddy ошибок: $errs (tail /volume1/@appdata/caddy/caddy.log)"

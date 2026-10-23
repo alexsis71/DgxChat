@@ -4,7 +4,8 @@
 #   - маршрут POST /fetch (чтение страницы по ссылке для инструмента fetch_url) добавляется, если его ещё нет.
 #   - маршрут POST /image (картинка со страницы для инструмента show_image) добавляется, если его ещё нет;
 #   - маршрут PUT /files/<sha256> (загрузка файла в кэш песочницы; тело до 32MB) добавляется, если его ещё нет;
-#   - маршрут POST /screenshot (снимок публичной страницы для инструмента screenshot_url) добавляется, если его ещё нет.
+#   - маршрут POST /screenshot (снимок публичной страницы для инструмента screenshot_url) добавляется, если его ещё нет;
+#   - ожидание ответа /run поднимается с 35 до 85 с (запуск по просьбе модели может идти до 60 с).
 # Запуск на NAS от root:   sudo sh ~/caddy-bundle/caddy-update-files-route.sh
 # Проверка без root и без изменений:   DRY_RUN=1 sh ~/caddy-bundle/caddy-update-files-route.sh
 # Делает резервную копию Caddyfile, проверяет новый конфиг (caddy validate) и только потом делает reload;
@@ -180,6 +181,15 @@ ds888.dscloud.me:8002 {"""
 		path /screenshot
 	}
 """, 1).replace(FALLBACK3, SHOT + FALLBACK3, 1)
+
+# 6. /run ждёт ответ дольше 35 с: модель может попросить до 60 с на запуск (поле timeout), плюс до 10 с ожидания сессии и запуск
+# контейнера; клиент ждёт 90 с
+start = out.find("handle @sbx_run {")
+if start >= 0:
+    end = out.find("handle @", start + 10)
+    block = out[start:end if end > 0 else len(out)]
+    if "response_header_timeout 35s" in block:
+        out = out[:start] + block.replace("response_header_timeout 35s", "response_header_timeout 85s", 1) + (out[end:] if end > 0 else "")
 
 open(os.environ["OUT"], "w", encoding="utf-8").write(out)
 print("изменений нет" if out == src else "правки внесены во временную копию")
