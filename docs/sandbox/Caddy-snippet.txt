@@ -1,72 +1,151 @@
-# Routes: POST /run (code), POST /pdf/extract (read PDF, up to 8 MB), POST /pdf/create (make PDF).
-# Import INSIDE the existing site block, beside /llm/search, before handle_path /llm/*.
-# The client key is the same as for /llm/v1/* (file dgx-api-key). Caddy replaces it with a SEPARATE token
-# (file dgx-sandbox-token, the same text as ~/.config/dgx-sandbox/token on the DGX): sandbox_server.py
-# has no other authentication, so the upstream address must never be reachable without that token.
+# Sandbox routes for the Caddy on the NAS (the same structure as the working Caddyfile on the NAS).
+#
+# Routes (all relative to /llm/sandbox, the client uses {BaseUrl}/sandbox/<path>):
+#   POST /run                 run code (python, or bash with "shell": true); body up to 32 MB; reply wait 85 s
+#   PUT  /files/<sha256>      upload one file into the server cache (the next /run refers to it by hash); body up to 32 MB
+#   POST /fetch               read a public web page as text
+#   POST /image               download a public image
+#   POST /screenshot          render a public web page to an image (headless Chromium)
+#   POST /pdf/extract         read a PDF (text layer, scanned pages are recognised with OCR), up to 8 MB (12 MB body)
+#   POST /pdf/create          make a PDF
+#
+# Place the (dgx_sandbox) snippet at the top level of the Caddyfile and the handle block INSIDE the existing site block,
+# beside /llm/search, before the handle for /llm/*. The client key is the same as for /llm/v1/* (file dgx-api-key).
+# Caddy replaces it with a SEPARATE token (file dgx-sandbox-token, the same text as ~/.config/dgx-sandbox/token on the DGX):
+# sandbox_server.py has no other authentication, so the upstream address must never be reachable without that token.
 # Upstream is the DGX address in the VPN (the Caddy runs on the NAS, not on the DGX).
-# Client uses {BaseUrl}/sandbox/run.
+#
+# Do not edit this by hand on the NAS: `sudo sh ~/caddy-bundle/caddy-update-files-route.sh` (tools/sandbox/) adds the missing
+# routes, raises the /run wait, makes a backup, validates the result (caddy adapt) and reloads Caddy; DRY_RUN=1 only shows the diff.
 
+(dgx_sandbox) {
+	@sbx_run {
+		method POST
+		path /run
+	}
+	@sbx_pdf_extract {
+		method POST
+		path /pdf/extract
+	}
+	@sbx_pdf_create {
+		method POST
+		path /pdf/create
+	}
+	@sbx_fetch {
+		method POST
+		path /fetch
+	}
+	@sbx_image {
+		method POST
+		path /image
+	}
+	@sbx_files {
+		method PUT
+		path_regexp ^/files/[0-9a-f]{64}$
+	}
+	@sbx_screenshot {
+		method POST
+		path /screenshot
+	}
+	handle @sbx_run {
+		request_body {
+			max_size 32MB
+		}
+		reverse_proxy 10.8.0.10:8020 {
+			header_up Authorization "Bearer {file./var/packages/caddy/var/secrets/dgx-sandbox-token}"
+			transport http {
+				dial_timeout 5s
+				response_header_timeout 85s
+			}
+		}
+	}
+	handle @sbx_pdf_extract {
+		request_body {
+			max_size 12MB
+		}
+		reverse_proxy 10.8.0.10:8020 {
+			header_up Authorization "Bearer {file./var/packages/caddy/var/secrets/dgx-sandbox-token}"
+			transport http {
+				dial_timeout 5s
+				response_header_timeout 65s
+			}
+		}
+	}
+	handle @sbx_pdf_create {
+		request_body {
+			max_size 256KB
+		}
+		reverse_proxy 10.8.0.10:8020 {
+			header_up Authorization "Bearer {file./var/packages/caddy/var/secrets/dgx-sandbox-token}"
+			transport http {
+				dial_timeout 5s
+				response_header_timeout 65s
+			}
+		}
+	}
+	handle @sbx_fetch {
+		request_body {
+			max_size 8KB
+		}
+		reverse_proxy 10.8.0.10:8020 {
+			header_up Authorization "Bearer {file./var/packages/caddy/var/secrets/dgx-sandbox-token}"
+			transport http {
+				dial_timeout 5s
+				response_header_timeout 40s
+			}
+		}
+	}
+	handle @sbx_image {
+		request_body {
+			max_size 8KB
+		}
+		reverse_proxy 10.8.0.10:8020 {
+			header_up Authorization "Bearer {file./var/packages/caddy/var/secrets/dgx-sandbox-token}"
+			transport http {
+				dial_timeout 5s
+				response_header_timeout 60s
+			}
+		}
+	}
+	handle @sbx_files {
+		request_body {
+			max_size 32MB
+		}
+		reverse_proxy 10.8.0.10:8020 {
+			header_up Authorization "Bearer {file./var/packages/caddy/var/secrets/dgx-sandbox-token}"
+			transport http {
+				dial_timeout 5s
+				response_header_timeout 300s
+			}
+		}
+	}
+	handle @sbx_screenshot {
+		request_body {
+			max_size 8KB
+		}
+		reverse_proxy 10.8.0.10:8020 {
+			header_up Authorization "Bearer {file./var/packages/caddy/var/secrets/dgx-sandbox-token}"
+			transport http {
+				dial_timeout 5s
+				response_header_timeout 70s
+			}
+		}
+	}
+	handle {
+		respond "Not found" 404
+	}
+}
+
+# Inside the site block (ds888.dscloud.me:8002 { ... }):
 handle /llm/sandbox/* {
-    @sandbox_authorized header Authorization "Bearer {file./var/packages/caddy/var/secrets/dgx-api-key}"
-    handle @sandbox_authorized {
-        route {
-            uri strip_prefix /llm/sandbox
-            @sandbox_run {
-                method POST
-                path /run
-            }
-            @sandbox_pdf_extract {
-                method POST
-                path /pdf/extract
-            }
-            @sandbox_pdf_create {
-                method POST
-                path /pdf/create
-            }
-            handle @sandbox_run {
-                request_body {
-                    max_size 128KB
-                }
-                reverse_proxy 10.8.0.10:8020 {
-                    header_up Authorization "Bearer {file./var/packages/caddy/var/secrets/dgx-sandbox-token}"
-                    transport http {
-                        dial_timeout 5s
-                        response_header_timeout 35s
-                    }
-                }
-            }
-            handle @sandbox_pdf_extract {
-                request_body {
-                    max_size 12MB
-                }
-                reverse_proxy 10.8.0.10:8020 {
-                    header_up Authorization "Bearer {file./var/packages/caddy/var/secrets/dgx-sandbox-token}"
-                    transport http {
-                        dial_timeout 5s
-                        response_header_timeout 65s
-                    }
-                }
-            }
-            handle @sandbox_pdf_create {
-                request_body {
-                    max_size 256KB
-                }
-                reverse_proxy 10.8.0.10:8020 {
-                    header_up Authorization "Bearer {file./var/packages/caddy/var/secrets/dgx-sandbox-token}"
-                    transport http {
-                        dial_timeout 5s
-                        response_header_timeout 65s
-                    }
-                }
-            }
-            handle {
-                respond "Not found" 404
-            }
-        }
-    }
-    handle {
-        header Content-Type application/json
-        header WWW-Authenticate Bearer
-        respond `{"error":{"message":"Invalid or missing API key","type":"authentication_error"}}` 401
-    }
+	@authorized header Authorization "Bearer {file./var/packages/caddy/var/secrets/dgx-api-key}"
+	handle @authorized {
+		uri strip_prefix /llm/sandbox
+		import dgx_sandbox
+	}
+	handle {
+		header Content-Type application/json
+		header WWW-Authenticate Bearer
+		respond `{"error":{"message":"Invalid or missing API key","type":"authentication_error"}}` 401
+	}
 }

@@ -5,10 +5,10 @@
 ```
 presentation  uMainForm, uChatView, uMdText, uSettingsForm, uListForm, uImagePreview, uNetworkApprovalForm, uChatUi
 service       uChatService (диалог, запросы, цикл инструментов)
-repository    uOpenAiChatClient, uSearxSearch, uSdImageClient, uSandboxClient, uPdfClient, uSqliteChatRepository
+repository    uOpenAiChatClient, uSearxSearch, uSdImageClient, uSandboxClient, uPageClient, uPdfClient, uSqliteChatRepository, uNullChatRepository
 interfaces    uChatInterfaces (IChatClient, IWebSearch, IImageGenerator, ICodeSandbox, IPdfService, ISettingsStore, IChatRepository)
 model         uChatModels (TChatMessage, TChatSettings, TChatFinish, TToolCall, …)
-shared        uChatSettingsStore, uChatAuth, uChatVision, uImageGeneration, uMarkdown, uApprovalTicket, uFilePicker, uFileExport, uOpenUrl, uLifetime, uChatExceptions
+shared        uChatSettingsStore, uChatAuth, uChatVision, uImageGeneration, uImageHeader, uImageVision, uTransferCodec, uHttpRetry, uMarkdown, uApprovalTicket, uFilePicker, uFileExport, uOpenUrl, uLifetime, uChatExceptions
 ```
 
 ## Модули
@@ -22,7 +22,11 @@ shared        uChatSettingsStore, uChatAuth, uChatVision, uImageGeneration, uMar
 | `uChatService` | Хранит текущий диалог, пишет в репозиторий, запускает запросы в фоне, крутит цикл инструментов, согласует интернет для кода |
 | `uOpenAiChatClient` | Потоковый запрос `/v1/chat/completions` (SSE), `tools`, `reasoning_effort`, usage, ошибки |
 | `uSdImageClient` + `uImageGeneration` | Асинхронные задачи sd-server: capabilities, `img_gen`, опрос, отмена, проверка результата |
-| `uSandboxClient`, `uPdfClient` | Запуск кода и работа с PDF на DGX |
+| `uSandboxClient`, `uPdfClient` | Запуск кода и команд bash, загрузка файлов по хешу, чтение (с OCR сканов) и создание PDF на DGX |
+| `uPageClient` | Чтение страниц (`fetch_url`), картинки со страниц (`show_image`), снимки страниц (`screenshot_url`): всё через сервер песочницы |
+| `uTransferCodec` | sha256 и сжатие (zlib/deflate) для передачи файлов; какие имена стоит сжимать |
+| `uImageHeader`, `uImageVision` | Размер картинки из заголовка (PNG, JPEG, GIF, WebP, включая 28-битные размеры VP8L) до декодирования и безопасная подготовка кадров для модели |
+| `uHttpRetry` | Один повтор запроса при обрыве на этапе соединения (только для безопасных к повтору запросов) |
 | `uSqliteChatRepository` | История в SQLite (FireDAC), миграции схемы |
 | `uApprovalTicket` | Билет согласия на интернет для кода и политика «разрешено на диалог» (проверяемая логика без UI) |
 | `uChatSettingsStore` | `dgxchat.ini` в приватной папке |
@@ -57,7 +61,9 @@ shared        uChatSettingsStore, uChatAuth, uChatVision, uImageGeneration, uMar
 | `fetch_url` | включён «Поиск» | 3 страницы; скачивает сервер песочницы, не телефон |
 | `show_image` | включён «Поиск» | 4 картинки; скачивает сервер, в ленте миниатюра, модель тоже видит картинку |
 | `generate_image` | всегда | 1 картинка |
-| `run_python` | включён «Код» | 8 запусков; интернет коду — только после согласия; файлы диалога на входе и выходе |
+| `run_python` | включён «Код» | 8 запусков (общий счёт с `run_bash`); интернет коду — только после согласия; файлы диалога на входе и выходе; модель может попросить `timeout` до 60 с |
+| `run_bash` | включён «Код» | команда `bash -c` в том же контейнере и рабочем каталоге; для готовых утилит и однострочников над файлами |
+| `screenshot_url` | включён «Поиск» | 3 снимка; страница режется на части по 1600 px, нужную часть модель просит параметром `part` |
 | `create_pdf` | всегда | 1 PDF |
 
 Команда `/image` обходит модель и сразу вызывает sd-server.
@@ -72,6 +78,28 @@ shared        uChatSettingsStore, uChatAuth, uChatVision, uImageGeneration, uMar
 удаляют сообщения (`DeleteLastMessages`), а вместе с ними их файлы. Файл, ещё не привязанный к сообщению (`message_id` пуст),
 в рабочий каталог не попадает: вытесненную повторным запуском версию удаляют сразу (`DeleteUnlinkedFile`), остатки оборванных
 или не сохранённых запросов — перед следующим вопросом и при ошибке сохранения ответа (`DeleteUnlinkedFiles`).
+
+### Передача файлов песочнице, сессия диалога и служебные файлы
+
+Файлы диалога едут на сервер не в каждом запросе. `TSandboxClient.Run` считает sha256 каждого файла и отправляет в `/run` только
+ссылки `{name, sha256, size}`; если сервер отвечает 412 со списком недостающих хешей, клиент загружает их параллельно
+`PUT /files/<sha256>` (текстовые форматы сжимаются zlib, `Content-Encoding: deflate`; загрузка прерывается «Стоп» через `OnSendData`) и
+повторяет запуск. Сервер хранит файлы в кэше по хешу (4 ГБ, неделя), ответы он сжимает при `Accept-Encoding: deflate`.
+
+К каждому запуску приложение добавляет ключ сессии диалога (`ICodeSandbox.SetSession`, значение — `IChatRepository.ConversationKey`:
+id и время создания, чтобы после переустановки приложения старые файлы не подмешались в новый диалог) и режим (`SetShell`, `SetTimeout`).
+Файлы с именем на `_` (`_helpers.py`, `_cache_*.pkl`) сервер оставляет в сессии диалога (`<cache-dir>-sessions`, неделя, до 2 ГБ),
+подкладывает следующим запускам и клиенту не возвращает; запуски одной сессии идут по очереди (ожидание до 10 с, иначе 429). Если такой файл
+всё же пришёл (старый сервер, запрос без сессии), интерфейс его не показывает (`IsHiddenFileName`).
+
+### Название диалога
+
+Первое название диалога — начало первого вопроса (`BuildTitle`). После каждого завершённого ответа `TChatService.StartAutoTitle` в фоне
+просит модель назвать диалог по смыслу: в запрос идут начало разговора, последний вопрос и последний ответ (до 600 символов каждого)
+и текущее название («если оно ещё точное, повтори его»), без инструментов и без размышлений. Название должно отражать тему, а не
+служебные просьбы («повтори», «проверь»). Результат очищается (`CleanModelTitle`: без кавычек, до 60 символов) и записывается
+`IChatRepository.RenameConversation`; порядок в истории не меняется, потому что `updated_at` не трогается. Номер запроса названия
+(`FTitleGeneration`) не даёт устаревшему ответу перезаписать более новый, любой сбой молчаливый.
 
 ### Безопасность при показе картинок
 
