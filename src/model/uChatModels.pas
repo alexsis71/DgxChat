@@ -89,6 +89,8 @@ type
   end;
 
 const
+  /// <summary>Смещение идентификаторов общих чатов (см. IsSharedConversation); локальные номера до него не доходят.</summary>
+  SHARED_ID_BASE = Int64(1000000000000);
   /// <summary>Заголовок блока источников в сохранённом тексте ответа (по нему блок находят при открытии истории).</summary>
   SOURCES_HEADER = 'Источники:';
   /// <summary>Метка для отображения фото и чтения истории ранних версий без сохранённого JPEG.</summary>
@@ -106,6 +108,9 @@ function IsImageFileName(const AName: string): Boolean;
 /// диалога и подкладывает коду в следующих запусках, клиенту он не возвращается. Если всё же пришёл (старый сервер, запрос
 /// без сессии), пользователю не показывается.</summary>
 function IsHiddenFileName(const AName: string): Boolean;
+/// <summary>Общий чат на DGX (вкладка «Общие»): его идентификатор в приложении — номер на сервере плюс SHARED_ID_BASE, поэтому
+/// не пересекается с номерами локальных диалогов и по нему видно, в каком хранилище диалог.</summary>
+function IsSharedConversation(AId: Int64): Boolean;
 /// <summary>Блок «Источники: [n] заголовок — ссылка» — одинаков для базы, контекста модели и копирования.</summary>
 function FormatSourcesBlock(const ASources: TArray<TSearchResult>): string;
 
@@ -183,6 +188,11 @@ var
 begin
   LExt := LowerCase(ExtractFileExt(AName));
   Result := (LExt = '.jpg') or (LExt = '.jpeg') or (LExt = '.png') or (LExt = '.webp') or (LExt = '.gif');
+end;
+
+function IsSharedConversation(AId: Int64): Boolean;
+begin
+  Result := AId >= SHARED_ID_BASE;
 end;
 
 function IsHiddenFileName(const AName: string): Boolean;

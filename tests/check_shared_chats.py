@@ -132,6 +132,11 @@ def main():
         status, tmp = call("PUT", f"/shared/chats/{chat_id}/files?name=tmp.txt", raw=b"tmp")
         assert call("POST", f"/shared/chats/{chat_id}/delete_unlinked", {"file_id": tmp["id"]})[1]["deleted"] == 1
         assert call("GET", f"/shared/files/{tmp['id']}")[0] == 404
+        status, tmp2 = call("PUT", f"/shared/chats/{chat_id}/files?name=tmp2.txt", raw=b"tmp2")
+        assert call("POST", f"/shared/files/{tmp2['id']}/delete_unlinked", {})[1]["deleted"] == 1
+        assert call("GET", f"/shared/files/{tmp2['id']}")[0] == 404
+        assert call("POST", f"/shared/files/{f1['id']}/delete_unlinked", {})[1]["deleted"] == 0, "привязанный файл не удаляется"
+        assert call("GET", f"/shared/files/{f1['id']}")[0] == 200
 
         # переименование
         assert call("POST", f"/shared/chats/{chat_id}/rename", {"title": "Новое имя"})[0] == 200

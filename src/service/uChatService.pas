@@ -27,6 +27,9 @@ type
     ARegisterDismiss: TProc<TProc>);
   /// <summary>Код создал файлы: AFiles — все файлы текущего ответа (уже сохранены в диалоге). Главный поток.</summary>
   TFilesCreatedProc = reference to procedure(const AFiles: TArray<TChatFileRef>);
+  /// <summary>Итог копирования локального диалога в общие: ASharedId — номер общего чата (0 при ошибке), AError — причина.
+  /// Вызывается в главном потоке.</summary>
+  TCopyDoneProc = reference to procedure(ASharedId: Int64; const AError: string);
 
   /// <summary>Один запрос к модели. Живёт в главном потоке; рабочий поток только шлёт в него события через Queue.</summary>
   TChatRequest = class
@@ -48,6 +51,9 @@ type
     OnImage: TGeneratedImageProc;
     OnImageProgress: TImageProgressProc;
     ConversationId: Int64;
+    /// <summary>Хранилище диалога запроса: ответ дописывается именно в него, даже если за время ответа пользователь открыл
+    /// диалог из другого хранилища (локального или общего).</summary>
+    Repository: IChatRepository;
     Reply: string;
     /// <summary>Диалог сменился: интерфейс больше не получает событий этого запроса.</summary>
     Detached: Boolean;
@@ -70,7 +76,10 @@ type
   TChatService = class
   private
     FSettingsStore: ISettingsStore;
+    /// <summary>Хранилище текущего диалога: локальное или общее (FSharedRepository).</summary>
     FRepository: IChatRepository;
+    FLocalRepository: IChatRepository;
+    FSharedRepository: IChatRepository;
     FHistory: TList<TChatMessage>;
     FActive: TChatRequest;
     FConversationId: Int64;
@@ -100,6 +109,10 @@ type
     /// <summary>Главный поток: после каждого ответа просит модель в фоне назвать диалог по смыслу (смысл уточняется по ходу
     /// разговора) и переименовывает его. Любой сбой молчаливый: остаётся прежнее название.</summary>
     procedure StartAutoTitle(AConversationId: Int64);
+    /// <summary>Хранилище диалога по его номеру: общие чаты имеют номера от SHARED_ID_BASE.</summary>
+    function PickRepository(AId: Int64): IChatRepository;
+    /// <summary>В общем чате другое устройство могло добавить сообщения: пусто — всё актуально, иначе текст ошибки.</summary>
+    function SharedStaleError: string;
     function GetBusy: Boolean;
     /// <summary>Идемпотентно завершает запрос: сохраняет ответ, освобождает «занято», уведомляет интерфейс.</summary>
     procedure CompleteRequest(ARequest: TChatRequest; AFinish: TChatFinish; const AError: string);
@@ -119,7 +132,9 @@ type
     function WithShownImages(const AMessages: TArray<TChatMessage>): TArray<TChatMessage>;
     function LastUserIndex: Integer;
   public
-    constructor Create(const ASettingsStore: ISettingsStore; const ARepository: IChatRepository);
+    /// <summary>ASharedRepository — общие чаты на DGX (nil — вкладки «Общие» нет).</summary>
+    constructor Create(const ASettingsStore: ISettingsStore; const ARepository: IChatRepository;
+      const ASharedRepository: IChatRepository = nil);
     destructor Destroy; override;
     /// <summary>AImage — JPEG в base64 или пустая строка, если фото нет.</summary>
     procedure Send(const AText, AImage: string; const AOnDelta, AOnReasoning, AOnStatus: TChatDeltaProc;
@@ -163,6 +178,15 @@ type
     procedure NewConversation;
     function OpenConversation(AId: Int64): TArray<TChatMessage>;
     function Conversations: TArray<TConversationInfo>;
+    function SharedAvailable: Boolean;
+    /// <summary>Список общих чатов с DGX; при недоступном сервере — исключение с понятным текстом.</summary>
+    function SharedConversations: TArray<TConversationInfo>;
+    /// <summary>Открыт общий чат (кнопка «Обновить»).</summary>
+    function ActiveShared: Boolean;
+    /// <summary>Заново читает открытый общий чат с сервера (сообщения, добавленные другими устройствами).</summary>
+    function ReloadShared: TArray<TChatMessage>;
+    /// <summary>Копирует локальный диалог (сообщения, картинки, файлы) в новый общий чат; оригинал остаётся.</summary>
+    procedure CopyToShared(AId: Int64; const ADone: TCopyDoneProc);
     procedure DeleteConversation(AId: Int64);
     procedure LoadModels(const ADone: TModelsProc);
     function CurrentModel: string;
@@ -266,6 +290,9 @@ resourcestring
   SFileCount = 'К одному вопросу можно прикрепить не больше %d файлов.';
   SNothingToEdit = 'Нечего изменять.';
   SEditEmpty = 'Введите текст вопроса.';
+  SSharedStale = 'В общем чате есть сообщения с другого устройства: нажмите «Обновить» (↻) и повторите.';
+  SCopyUnavailable = 'Общие чаты недоступны или чат уже общий.';
+  SSharedDefaultTitle = 'Чат без названия';
   SWorkspaceNote =
     'Файлы диалога лежат в рабочем каталоге песочницы run_python: %s. Читай их по имени. Результат, который нужен ' +
     'пользователю файлом (таблица, документ, график), сохраняй в рабочий каталог: приложение отдаст его пользователю.';
@@ -338,10 +365,10 @@ begin
   end;
   LTotal := 0;
   for LFile in AWorkspace do
-    Inc(LTotal, Length(LFile.Data));
+    Inc(LTotal, SandboxFileSize(LFile));
   while ((LTotal > MAX_WORKSPACE_BYTES) and (Length(AWorkspace) > 1)) or (Length(AWorkspace) > MAX_WORKSPACE_FILES) do
   begin
-    Dec(LTotal, Length(AWorkspace[0].Data));
+    Dec(LTotal, SandboxFileSize(AWorkspace[0]));
     Result := Result + [AWorkspace[0].Name];
     Delete(AWorkspace, 0, 1);
   end;
@@ -356,7 +383,7 @@ begin
   begin
     if Result <> '' then
       Result := Result + ', ';
-    Result := Result + LFile.Name + ' (' + FormatFileSize(Length(LFile.Data)) + ')';
+    Result := Result + LFile.Name + ' (' + FormatFileSize(SandboxFileSize(LFile)) + ')';
   end;
 end;
 
@@ -431,11 +458,13 @@ end;
 { TChatService }
 
 constructor TChatService.Create(const ASettingsStore: ISettingsStore;
-  const ARepository: IChatRepository);
+  const ARepository: IChatRepository; const ASharedRepository: IChatRepository);
 begin
   inherited Create;
   FSettingsStore := ASettingsStore;
   FRepository := ARepository;
+  FLocalRepository := ARepository;
+  FSharedRepository := ASharedRepository;
   FHistory := TList<TChatMessage>.Create;
   FPendingFiles := TList<TSandboxFile>.Create;
   FNetworkGrant := TNetworkGrant.Create;
@@ -507,7 +536,7 @@ begin
     try
       if not ARequest.Detached then
         FHistory.Add(LMessage);
-      FRepository.AddMessage(ARequest.ConversationId, LMessage);
+      ARequest.Repository.AddMessage(ARequest.ConversationId, LMessage);
     except
       on E: Exception do
       begin
@@ -515,7 +544,7 @@ begin
           LError := 'Не удалось сохранить ответ: ' + E.Message;
         // файлы ответа остались без сообщения
         try
-          FRepository.DeleteUnlinkedFiles(ARequest.ConversationId);
+          ARequest.Repository.DeleteUnlinkedFiles(ARequest.ConversationId);
         except
           // очистка необязательна
         end;
@@ -641,17 +670,45 @@ begin
   ClearFiles;
   ClearReference;
   FHistory.Clear;
+  FRepository := FLocalRepository;
   FConversationId := 0;
   FAutoTitle := '';
 end;
 
-function TChatService.OpenConversation(AId: Int64): TArray<TChatMessage>;
+function TChatService.PickRepository(AId: Int64): IChatRepository;
 begin
+  if IsSharedConversation(AId) and (FSharedRepository <> nil) then
+    Result := FSharedRepository
+  else
+    Result := FLocalRepository;
+end;
+
+function TChatService.SharedStaleError: string;
+begin
+  Result := '';
+  if (FConversationId = 0) or not IsSharedConversation(FConversationId) then
+    Exit;
+  try
+    if FRepository.MessageCount(FConversationId) <> FHistory.Count then
+      Result := SSharedStale;
+  except
+    on E: Exception do
+      Result := E.Message;
+  end;
+end;
+
+function TChatService.OpenConversation(AId: Int64): TArray<TChatMessage>;
+var
+  LRepository: IChatRepository;
+begin
+  // Сначала читаем: если общий чат недоступен (сеть), текущий диалог остаётся как был, а исключение дойдёт до экрана
+  LRepository := PickRepository(AId);
+  Result := LRepository.LoadMessages(AId);
   Detach(False);
   ClearDocument;
   ClearFiles;
   ClearReference;
-  Result := FRepository.LoadMessages(AId);
+  FRepository := LRepository;
   FHistory.Clear;
   FHistory.AddRange(Result);
   FConversationId := AId;
@@ -660,18 +717,133 @@ end;
 
 function TChatService.Conversations: TArray<TConversationInfo>;
 begin
-  Result := FRepository.ListConversations;
+  Result := FLocalRepository.ListConversations;
+end;
+
+function TChatService.SharedAvailable: Boolean;
+begin
+  Result := FSharedRepository <> nil;
+end;
+
+function TChatService.SharedConversations: TArray<TConversationInfo>;
+begin
+  if FSharedRepository = nil then
+    Result := nil
+  else
+    Result := FSharedRepository.ListConversations;
+end;
+
+function TChatService.ActiveShared: Boolean;
+begin
+  Result := (FConversationId <> 0) and IsSharedConversation(FConversationId);
+end;
+
+function TChatService.ReloadShared: TArray<TChatMessage>;
+begin
+  if not ActiveShared then
+    Exit(nil);
+  Result := OpenConversation(FConversationId);
+end;
+
+procedure TChatService.CopyToShared(AId: Int64; const ADone: TCopyDoneProc);
+var
+  LMessages: TArray<TChatMessage>;
+  LData: TArray<TArray<TBytes>>;
+  LTitle: string;
+  LInfo: TConversationInfo;
+  LShared: IChatRepository;
+  LLife: ILifetime;
+  LIndex: Integer;
+  LFileIndex: Integer;
+begin
+  if (FSharedRepository = nil) or IsSharedConversation(AId) then
+  begin
+    ADone(0, SCopyUnavailable);
+    Exit;
+  end;
+  // Локальную базу читаем здесь, в главном потоке (соединение FireDAC не для рабочих потоков); на сервер отправляет рабочий поток
+  LTitle := '';
+  try
+    for LInfo in FLocalRepository.ListConversations do
+      if LInfo.Id = AId then
+        LTitle := LInfo.Title;
+    LMessages := FLocalRepository.LoadMessages(AId);
+    SetLength(LData, Length(LMessages));
+    for LIndex := 0 to High(LMessages) do
+    begin
+      SetLength(LData[LIndex], Length(LMessages[LIndex].Files));
+      for LFileIndex := 0 to High(LMessages[LIndex].Files) do
+        LData[LIndex][LFileIndex] := FLocalRepository.LoadFileData(LMessages[LIndex].Files[LFileIndex].Id);
+    end;
+  except
+    on E: Exception do
+    begin
+      ADone(0, E.Message);
+      Exit;
+    end;
+  end;
+  if LTitle = '' then
+    LTitle := SSharedDefaultTitle;
+  LShared := FSharedRepository;
+  LLife := FLife;
+  TTask.Run(
+    procedure
+    var
+      LNewId: Int64;
+      LError: string;
+      LMessage: TChatMessage;
+      LRefs: TArray<TChatFileRef>;
+      LMessageIndex: Integer;
+      LFileNo: Integer;
+    begin
+      LNewId := 0;
+      LError := '';
+      try
+        LNewId := LShared.CreateConversation(LTitle);
+        for LMessageIndex := 0 to High(LMessages) do
+        begin
+          LMessage := LMessages[LMessageIndex];
+          LRefs := nil;
+          for LFileNo := 0 to High(LMessage.Files) do
+            LRefs := LRefs + [LShared.AddFile(LNewId, LMessage.Files[LFileNo].Name, LData[LMessageIndex][LFileNo])];
+          LMessage.Files := LRefs;
+          LShared.AddMessage(LNewId, LMessage);
+        end;
+      except
+        on E: Exception do
+        begin
+          LError := E.Message;
+          // недокопированный чат не оставляем: он выглядел бы как обрезанный
+          if LNewId <> 0 then
+            try
+              LShared.DeleteConversation(LNewId);
+            except
+              // уберём при следующей попытке или вручную
+            end;
+          LNewId := 0;
+        end;
+      end;
+      TThread.Queue(nil,
+        procedure
+        begin
+          if LLife.Alive then
+            ADone(LNewId, LError);
+        end);
+    end);
 end;
 
 procedure TChatService.DeleteConversation(AId: Int64);
+var
+  LRepository: IChatRepository;
 begin
   // Запрос, пишущий в удаляемый диалог, не должен ничего сохранять.
   if (FActive <> nil) and (FActive.ConversationId = AId) then
     Detach(True);
+  LRepository := PickRepository(AId);
   if AId = FConversationId then
     NewConversation;
   FNetworkGrant.Forget(AId);
-  FRepository.DeleteConversation(AId);
+  LRepository.DeleteConversation(AId);
 end;
 
 function TChatService.CurrentModel: string;
@@ -794,6 +966,7 @@ procedure TChatService.StartAutoTitle(AConversationId: Int64);
 var
   LClient: IChatClient;
   LLife: ILifetime;
+  LRepository: IChatRepository;
   LPrompt: string;
   LGeneration: Integer;
   LFirst: string;
@@ -817,6 +990,7 @@ begin
     Exit;
   LClient := TOpenAiChatClient.Create(FSettingsStore.Load);
   LLife := FLife;
+  LRepository := FRepository;
   Inc(FTitleGeneration);
   LGeneration := FTitleGeneration;
   LPrompt := 'Придумай короткое название для этого чата по смыслу: 2–6 слов, на языке вопросов, без кавычек и точки в конце. ' +
@@ -858,7 +1032,7 @@ begin
             if (not LLife.Alive) or (LGeneration <> FTitleGeneration) then
               Exit;
             try
-              FRepository.RenameConversation(AConversationId, LTitle);
+              LRepository.RenameConversation(AConversationId, LTitle);
               if FConversationId = AConversationId then
                 FAutoTitle := LTitle;
             except
@@ -992,6 +1166,9 @@ begin
     Exit(SNothingToEdit);
   if LText = '' then
     Exit(SEditEmpty);
+  Result := SharedStaleError;
+  if Result <> '' then
+    Exit;
   LIndex := LastUserIndex;
   LAfter := FHistory.Count - 1 - LIndex;
   try
@@ -1102,7 +1279,7 @@ begin
   LStored := False;
   for LFile in AFiles do
     try
-      LRef := FRepository.AddFile(ARequest.ConversationId, LFile.Name, LFile.Data);
+      LRef := ARequest.Repository.AddFile(ARequest.ConversationId, LFile.Name, LFile.Data);
       LStored := True;
       // повторное изменение файла в том же ответе заменяет прежнюю версию в списке
       LIndex := 0;
@@ -1112,7 +1289,7 @@ begin
       begin
         // прежняя версия в этом ответе больше не нужна: ни одно сообщение на неё не сошлётся
         try
-          FRepository.DeleteUnlinkedFile(ARequest.Files[LIndex].Id);
+          ARequest.Repository.DeleteUnlinkedFile(ARequest.Files[LIndex].Id);
         except
           // не удалилась сейчас — уберёт очистка непривязанных файлов перед следующим вопросом
         end;
@@ -1220,7 +1397,15 @@ end;
 procedure TChatService.Retry(const AOnDelta, AOnReasoning, AOnStatus: TChatDeltaProc;
   const AOnDone: TChatDoneProc; const AThinkingOverride: string; const AOnImage: TGeneratedImageProc; const AOnProgress: TImageProgressProc;
   const AOnFile: TGeneratedFileProc);
+var
+  LStale: string;
 begin
+  LStale := SharedStaleError;
+  if LStale <> '' then
+  begin
+    AOnDone(cfAborted, LStale);
+    Exit;
+  end;
   if CanRegenerate then
   begin
     // ответ уже есть: убираем его и отвечаем на тот же вопрос заново
@@ -1274,6 +1459,7 @@ var
   LWorkspaceNote: string;
   LSessionKey: string;
   LPendingFile: TSandboxFile;
+  LStale: string;
 begin
   if FActive <> nil then
   begin
@@ -1281,6 +1467,12 @@ begin
     Exit;
   end;
 
+  LStale := SharedStaleError;
+  if LStale <> '' then
+  begin
+    AOnDone(cfAborted, LStale);
+    Exit;
+  end;
   LConversationId := FConversationId;
   LCreated := False;
   LUserMessage := TChatMessage.Create(crUser, AText);
@@ -1437,6 +1629,7 @@ begin
   LRequest.Watch := TStopwatch.StartNew;
   LRequest.FirstTextMs := -1;
   LRequest.ConversationId := FConversationId;
+  LRequest.Repository := FRepository;
   LRequest.OnDelta := AOnDelta;
   LRequest.OnReasoning := AOnReasoning;
   LRequest.OnStatus := AOnStatus;

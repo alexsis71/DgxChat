@@ -428,6 +428,9 @@ begin
           LLock.Leave;
         end;
         try
+          if Length(AFiles[LIndexes[AItem]].Data) = 0 then
+            raise EChatNetworkException.Create('Файла «' + AFiles[LIndexes[AItem]].Name +
+              '» общего чата нет в хранилище песочницы: обновите чат и повторите');
           PutFile(AHashes[LIndexes[AItem]], AFiles[LIndexes[AItem]].Data);
         except
           on E: Exception do
@@ -485,7 +488,11 @@ begin
   // Файлы в запросе — только имя, хеш и размер: сервер хранит файлы по хешу, и неизменившийся файл не пересылается
   SetLength(LHashes, Length(AFiles));
   for LIndex := 0 to High(AFiles) do
-    LHashes[LIndex] := Sha256Hex(AFiles[LIndex].Data);
+    // файл общего чата лежит на сервере: хеш известен заранее, а содержимое песочница берёт из хранилища общих чатов
+    if (Length(AFiles[LIndex].Data) = 0) and (AFiles[LIndex].Sha256 <> '') then
+      LHashes[LIndex] := AFiles[LIndex].Sha256
+    else
+      LHashes[LIndex] := Sha256Hex(AFiles[LIndex].Data);
   LBody := TJSONObject.Create;
   try
     LBody.AddPair('code', ACode);
@@ -506,7 +513,7 @@ begin
         LFileJson := TJSONObject.Create;
         LFileJson.AddPair('name', AFiles[LIndex].Name);
         LFileJson.AddPair('sha256', LHashes[LIndex]);
-        LFileJson.AddPair('size', TJSONNumber.Create(Length(AFiles[LIndex].Data)));
+        LFileJson.AddPair('size', TJSONNumber.Create(SandboxFileSize(AFiles[LIndex])));
         LFilesJson.AddElement(LFileJson);
       end;
     end;

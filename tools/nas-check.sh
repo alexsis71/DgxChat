@@ -36,7 +36,7 @@ echo "boot=$(uptime -s 2>/dev/null)"
 echo "sshport=$(grep '^ssh_port' /etc/synoinfo.conf | cut -d'"' -f2)"
 cfg=$(curl -s -m 5 http://localhost:2019/config/ 2>/dev/null)
 if [ -n "$cfg" ]; then echo "caddy_admin=yes"; else echo "caddy_admin=no"; fi
-for r in /run /fetch /image /screenshot /files/ /pdf/extract /pdf/create; do
+for r in /run /fetch /image /screenshot /files/ /shared/ /pdf/extract /pdf/create; do
   case "$cfg" in *"$r"*) echo "route$r=yes" ;; *) echo "route$r=NO" ;; esac
 done
 echo "caddyfile=$(ls -l --time-style=+%Y-%m-%d_%H:%M /volume1/@appdata/caddy/Caddyfile 2>/dev/null | awk '{print $6}')"
@@ -64,7 +64,7 @@ else
   [ "$(val "$nas_out" caddy_admin)" = yes ] && ok "Caddy работает (админ-API отвечает)" \
     || bad "Caddy не отвечает на localhost:2019: запустите его в Центре пакетов (после обновления DSM пакет мог остановиться)"
   missing=""
-  for r in /run /fetch /image /screenshot /files/ /pdf/extract /pdf/create; do
+  for r in /run /fetch /image /screenshot /files/ /shared/ /pdf/extract /pdf/create; do
     [ "$(val "$nas_out" "route$r")" = yes ] || missing="$missing $r"
   done
   [ -z "$missing" ] && ok "в конфигурации Caddy есть все маршруты песочницы" \
@@ -120,6 +120,7 @@ try:
     health = json.loads(urllib.request.urlopen(urllib.request.Request(
         "http://10.8.0.10:8020/health", headers={"Authorization": "Bearer " + token}), timeout=10).read())
     print("repos=%s" % ("yes" if health.get("repos") else "no"))
+    print("shared=%s" % ("yes" if health.get("shared_chats") else "no"))
 except Exception:  # noqa: BLE001
     print("repos=unknown")
 for name, body, want in (("py", {"code": "print(6*7)"}, "42"), ("bash", {"code": "echo ok", "shell": True}, "ok")):
@@ -138,6 +139,8 @@ else
   [ "$(val "$dgx_out" sandbox_unit)" = active ] && ok "служба dgx-sandbox активна" || bad "служба dgx-sandbox: '$(val "$dgx_out" sandbox_unit)'"
   [ -n "$(val "$dgx_out" image)" ] && ok "образ dgx-sandbox на месте ($(val "$dgx_out" image))" || bad "нет образа dgx-sandbox"
   [ -n "$(val "$dgx_out" vllm)" ] && ok "контейнер модели qwen38-fp4local: $(val "$dgx_out" vllm)" || bad "контейнер qwen38-fp4local не запущен"
+  [ "$(val "$dgx_out" shared)" = yes ] && ok "общие чаты на DGX включены (хранилище вкладки «Общие»)" \
+    || bad "сервер песочницы без общих чатов (shared_chats): обновите sandbox_server.py и shared_chats.py на DGX"
   case "$(val "$dgx_out" repos)" in
     yes) ok "репозитории пользователя подключены к песочнице (/repos, только чтение)" ;;
     no) ok "репозитории к песочнице не подключены (необязательно: tools/sandbox/systemd/dgx-sandbox-repos.conf)" ;;
@@ -151,7 +154,7 @@ fi
 
 # --------------------------------------------------------------------------------------------- снаружи (с этого ПК)
 sec "Снаружи: https://$HOST:$PORT"
-for r in run fetch image screenshot pdf/extract pdf/create; do
+for r in run fetch image screenshot shared/chats pdf/extract pdf/create; do
   code=$(curl -s -o /dev/null -w '%{http_code}' -m 15 -X POST "https://$HOST:$PORT/llm/sandbox/$r" -d '{}' 2>/dev/null)
   [ "$code" = 401 ] && ok "POST /llm/sandbox/$r → 401 (адрес доступен, ключ нужен)" \
     || bad "POST /llm/sandbox/$r → '$code' (ожидалось 401: проброс портов, DDNS или Caddy)"

@@ -156,6 +156,8 @@ begin
       'Conversation rename is stored');
     Check(LRepository.ConversationKey(LId).StartsWith(IntToStr(LId) + '-') and not LRepository.ConversationKey(LId).EndsWith('-0'),
       'Conversation key carries creation time');
+    Check(LRepository.MessageCount(LId) = 1, 'Message count of the conversation');
+    Check(not IsSharedConversation(LId) and IsSharedConversation(SHARED_ID_BASE + 5), 'Shared conversation ids are offset');
     LRepository := nil;
   finally
     LRepository := nil;

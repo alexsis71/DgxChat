@@ -3,6 +3,7 @@
 # Routes (all relative to /llm/sandbox, the client uses {BaseUrl}/sandbox/<path>):
 #   POST /run                 run code (python, or bash with "shell": true); body up to 32 MB; reply wait 85 s
 #   PUT  /files/<sha256>      upload one file into the server cache (the next /run refers to it by hash); body up to 32 MB
+#   ANY  /shared/*            shared chats storage (see docs/SHARED_CHATS.md); body up to 100 MB; reply wait 120 s
 #   POST /fetch               read a public web page as text
 #   POST /image               download a public image
 #   POST /screenshot          render a public web page to an image (headless Chromium)

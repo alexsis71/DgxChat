@@ -56,6 +56,7 @@ type
     procedure DeleteUnlinkedFile(AFileId: Int64);
     procedure DeleteUnlinkedFiles(AConversationId: Int64);
     procedure UpdateLastUserMessage(AConversationId: Int64; const AContent: string);
+    function MessageCount(AConversationId: Int64): Integer;
   end;
 
 implementation
@@ -253,6 +254,11 @@ procedure TSqliteChatRepository.RenameConversation(AConversationId: Int64; const
 begin
   // updated_at не трогаем: переименование не должно поднимать диалог в списке истории
   FConnection.ExecSQL('UPDATE conversations SET title = :t WHERE id = :id', [ATitle, AConversationId]);
+end;
+
+function TSqliteChatRepository.MessageCount(AConversationId: Int64): Integer;
+begin
+  Result := FConnection.ExecSQLScalar('SELECT COUNT(*) FROM messages WHERE conversation_id = :id', [AConversationId]);
 end;
 
 function TSqliteChatRepository.ConversationKey(AConversationId: Int64): string;

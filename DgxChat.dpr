@@ -29,6 +29,7 @@ uses
   uFileExport in 'src\shared\uFileExport.pas',
   uFilePicker in 'src\shared\uFilePicker.pas',
   uNullChatRepository in 'src\repository\uNullChatRepository.pas',
+  uSharedChatRepository in 'src\repository\uSharedChatRepository.pas',
   uSqliteChatRepository in 'src\repository\uSqliteChatRepository.pas',
   uChatService in 'src\service\uChatService.pas',
   uChatUi in 'src\presentation\uChatUi.pas',

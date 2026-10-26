@@ -161,6 +161,7 @@
         <DCCReference Include="src\shared\uFileExport.pas"/>
         <DCCReference Include="src\shared\uFilePicker.pas"/>
         <DCCReference Include="src\repository\uNullChatRepository.pas"/>
+        <DCCReference Include="src\repository\uSharedChatRepository.pas"/>
         <DCCReference Include="src\repository\uSqliteChatRepository.pas"/>
         <DCCReference Include="src\service\uChatService.pas"/>
         <DCCReference Include="src\presentation\uChatUi.pas"/>

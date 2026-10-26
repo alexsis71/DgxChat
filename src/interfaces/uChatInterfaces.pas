@@ -26,6 +26,9 @@ type
   TSandboxFile = record
     Name: string;
     Data: TBytes;
+    /// <summary>Файл общего чата: содержимое лежит на сервере, песочница берёт его по хешу; Data пусто.</summary>
+    Sha256: string;
+    Size: Int64;
   end;
 
   /// <summary>Результат выполнения кода в песочнице.</summary>
@@ -191,8 +194,21 @@ type
     procedure DeleteUnlinkedFiles(AConversationId: Int64);
     /// <summary>Заменяет текст последнего сообщения пользователя (правка вопроса).</summary>
     procedure UpdateLastUserMessage(AConversationId: Int64; const AContent: string);
+    /// <summary>Сколько сообщений в диалоге: перед отправкой в общем чате по нему видно, что другое устройство добавило свои.</summary>
+    function MessageCount(AConversationId: Int64): Integer;
   end;
 
+/// <summary>Размер файла рабочего каталога: байты в памяти или размер файла общего чата, лежащего на сервере.</summary>
+function SandboxFileSize(const AFile: TSandboxFile): Int64;
+
 implementation
+
+function SandboxFileSize(const AFile: TSandboxFile): Int64;
+begin
+  if (Length(AFile.Data) = 0) and (AFile.Sha256 <> '') then
+    Result := AFile.Size
+  else
+    Result := Length(AFile.Data);
+end;
 
 end.

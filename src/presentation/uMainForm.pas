@@ -49,6 +49,7 @@ type
     FBtnHistory: TRectangle;
     FBtnModel: TRectangle;
     FBtnNew: TRectangle;
+    FBtnRefresh: TRectangle;
     FBtnSettings: TRectangle;
     FScroll: TVertScrollBox;
     FBottom: TRectangle;
@@ -98,6 +99,8 @@ type
     procedure SendClick(Sender: TObject);
     procedure NewClick(Sender: TObject);
     procedure HistoryClick(Sender: TObject);
+    procedure RefreshClick(Sender: TObject);
+    procedure UpdateSharedUi;
     procedure ModelClick(Sender: TObject);
     procedure SettingsClick(Sender: TObject);
     procedure ThinkClick(Sender: TObject);
@@ -159,6 +162,7 @@ uses
   uNetworkApprovalForm,
   uSqliteChatRepository,
   uNullChatRepository,
+  uSharedChatRepository,
   uFileExport,
   uFilePicker,
   uImageHeader,
@@ -220,6 +224,15 @@ resourcestring
   SHistoryTitle = 'История';
   SModelsTitle = 'Модель';
   SNewChat = 'Новый';
+  STabMine = 'Мои';
+  STabShared = 'Общие';
+  SHistoryRefresh = 'Обновить';
+  SCopying = 'Копирую в общие…';
+  SCopied = 'Скопировано в «Общие»';
+  SCopyFailed = 'Не удалось скопировать: ';
+  SSharedLoadFailed = 'Не удалось загрузить общие чаты: ';
+  SSharedOpenFailed = 'Не удалось открыть общий чат: ';
+  SSharedRefreshed = 'Чат обновлён';
   SAutoModel = 'Авто (первая с сервера)';
   SThinkTitle = 'Размышления';
   SThinkOff = 'Выкл';
@@ -311,7 +324,7 @@ begin
       LRepository := TNullChatRepository.Create;
     end;
   end;
-  FService := TChatService.Create(FStore, LRepository);
+  FService := TChatService.Create(FStore, LRepository, TSharedChatRepository.Create(FStore));
   BuildUi;
   FView := TChatView.Create(FScroll);
   // Модель просит интернет для кода: решает пользователь (на диалог, один раз или отказ)
@@ -395,6 +408,10 @@ begin
   FBtnModel := CreateButton(FTop, '', clrPanel2, clrAccent2, ModelClick);
   FBtnNew := CreateButton(FTop, '+', clrSidebar, clrAccent2, NewClick);
   FBtnSettings := CreateButton(FTop, '⚙', clrSidebar, clrAccent2, SettingsClick);
+  // Обновить открытый общий чат (сообщения с других устройств): видна только в общем чате
+  FBtnRefresh := CreateButton(FTop, '↻', clrSidebar, clrAccent2, RefreshClick);
+  FBtnRefresh.Visible := False;
+  ButtonText(FBtnRefresh).Font.Size := TOP_GLYPH_SIZE;
   ButtonText(FBtnHistory).Font.Size := TOP_GLYPH_SIZE;
   ButtonText(FBtnNew).Font.Size := TOP_GLYPH_SIZE;
   ButtonText(FBtnSettings).Font.Size := TOP_GLYPH_SIZE;
@@ -456,12 +473,19 @@ end;
 procedure TfrmMain.LayoutBars;
 var
   LWidth: Single;
+  LRefreshWidth: Single;
 begin
   LWidth := ClientWidth;
   FBtnHistory.SetBounds(4, 6, 48, 40);
   FBtnSettings.SetBounds(LWidth - 52, 6, 48, 40);
   FBtnNew.SetBounds(LWidth - 104, 6, 48, 40);
-  FBtnModel.SetBounds(60, 6, Max(LWidth - 60 - 108, 60), 40);
+  LRefreshWidth := 0;
+  if FBtnRefresh.Visible then
+  begin
+    LRefreshWidth := 52;
+    FBtnRefresh.SetBounds(LWidth - 156, 6, 48, 40);
+  end;
+  FBtnModel.SetBounds(60, 6, Max(LWidth - 60 - 108 - LRefreshWidth, 60), 40);
 
   FBtnThink.SetBounds(8, 8, 132, CHIP_HEIGHT);
   FBtnQuick.SetBounds(148, 8, 146, CHIP_HEIGHT);
@@ -670,6 +694,7 @@ end;
 procedure TfrmMain.SetBusyUi(ABusy: Boolean);
 begin
   FBusyUi := ABusy;
+  FBtnRefresh.Enabled := not ABusy;
   FBtnPhoto.Enabled := not (FBusyUi or FPhotoBusy);
   UpdateSendCaption;
 end;
@@ -1628,36 +1653,116 @@ begin
   FService.NewConversation;
   ResetChatView;
   SetBusyUi(False);
+  UpdateSharedUi;
   FInput.SetFocus;
+end;
+
+procedure TfrmMain.UpdateSharedUi;
+begin
+  FBtnRefresh.Visible := FService.ActiveShared;
+  LayoutBars;
+end;
+
+procedure TfrmMain.RefreshClick(Sender: TObject);
+var
+  LMessages: TArray<TChatMessage>;
+  LMessage: TChatMessage;
+begin
+  if FBusyUi or not FService.ActiveShared then
+    Exit;
+  try
+    LMessages := FService.ReloadShared;
+  except
+    on E: Exception do
+    begin
+      ShowToast(SSharedOpenFailed + E.Message);
+      Exit;
+    end;
+  end;
+  ResetChatView;
+  SetBusyUi(False);
+  UpdateSharedUi;
+  for LMessage in LMessages do
+    AddHistoryMessage(LMessage);
+  ShowToast(SSharedRefreshed);
 end;
 
 procedure TfrmMain.HistoryClick(Sender: TObject);
 var
   LList: TfrmList;
-  LInfos: TArray<TConversationInfo>;
-  LEntries: TArray<TListEntry>;
-  LIndex: Integer;
+  LTabs: TArray<string>;
+  LClosed: Boolean;
 begin
-  LInfos := FService.Conversations;
-  SetLength(LEntries, Length(LInfos));
-  for LIndex := 0 to High(LInfos) do
-    LEntries[LIndex] := TListEntry.Create(IntToStr(LInfos[LIndex].Id), LInfos[LIndex].Title,
-      FormatDateTime('dd.mm.yyyy hh:nn', LInfos[LIndex].UpdatedAt),
-      LInfos[LIndex].Id = FService.ConversationId);
+  LTabs := [STabMine];
+  if FService.SharedAvailable then
+    LTabs := LTabs + [STabShared];
+  LClosed := False;
 
   LList := TfrmList.Create(Self);
-  LList.Setup(SHistoryTitle, LEntries, True, SNewChat,
+  LList.SetupTabs(SHistoryTitle, LTabs,
+    function(ATab: Integer; out AError: string): TArray<TListEntry>
+    var
+      LInfos: TArray<TConversationInfo>;
+      LIndex: Integer;
+    begin
+      AError := '';
+      LInfos := nil;
+      try
+        if ATab = 0 then
+          LInfos := FService.Conversations
+        else
+          LInfos := FService.SharedConversations;
+      except
+        on E: Exception do
+          AError := SSharedLoadFailed + E.Message;
+      end;
+      SetLength(Result, Length(LInfos));
+      for LIndex := 0 to High(LInfos) do
+      begin
+        Result[LIndex] := TListEntry.Create(IntToStr(LInfos[LIndex].Id), LInfos[LIndex].Title,
+          FormatDateTime('dd.mm.yyyy hh:nn', LInfos[LIndex].UpdatedAt),
+          LInfos[LIndex].Id = FService.ConversationId);
+        // скопировать в общие можно локальный диалог
+        if (ATab = 0) and FService.SharedAvailable then
+          Result[LIndex].ActionCaption := '☁';
+      end;
+    end,
+    True, SNewChat,
     procedure(AKey: string)
     var
       LId: Int64;
+      LWasCurrent: Boolean;
     begin
       LId := StrToInt64(AKey);
-      if LId = FService.ConversationId then
+      LWasCurrent := LId = FService.ConversationId;
+      // сначала удаляем (у общего чата это запрос на сервер и он может не удаться), потом сбрасываем экран
+      FService.DeleteConversation(LId);
+      if LWasCurrent then
       begin
         ResetChatView;
         SetBusyUi(False);
+        UpdateSharedUi;
       end;
-      FService.DeleteConversation(LId);
+    end,
+    SHistoryRefresh,
+    procedure(AKey: string)
+    begin
+      LList.ShowStatus(SCopying);
+      FService.CopyToShared(StrToInt64(AKey),
+        procedure(ASharedId: Int64; const AError: string)
+        var
+          LText: string;
+        begin
+          if AError = '' then
+            LText := SCopied
+          else
+            LText := SCopyFailed + AError;
+          // окно истории могли закрыть, пока шло копирование
+          if LClosed then
+            ShowToast(LText)
+          else
+            LList.ShowStatus(LText);
+        end);
     end);
 
   ShowModalAndFree(LList,
@@ -1666,18 +1771,30 @@ begin
       LMessage: TChatMessage;
       LMessages: TArray<TChatMessage>;
     begin
+      LClosed := True;
       if AResult = mrYes then
       begin
         // Фокус в поле ввода не ставим: окно истории ещё закрывается, а фокус на поле другой формы в этот момент небезопасен
         FService.NewConversation;
         ResetChatView;
         SetBusyUi(False);
+        UpdateSharedUi;
       end
       else if AResult = mrOk then
       begin
-        LMessages := FService.OpenConversation(StrToInt64(LList.SelectedKey));
+        try
+          LMessages := FService.OpenConversation(StrToInt64(LList.SelectedKey));
+        except
+          on E: Exception do
+          begin
+            // общий чат не открылся (сеть): текущий диалог остаётся как был
+            ShowToast(SSharedOpenFailed + E.Message);
+            Exit;
+          end;
+        end;
         ResetChatView;
         SetBusyUi(False);
+        UpdateSharedUi;
         for LMessage in LMessages do
           AddHistoryMessage(LMessage);
       end;

@@ -326,6 +326,14 @@ class SharedStore:
             self._drop_unused_blobs([row["sha256"] for row in rows])
         return {"deleted": len(rows)}
 
+    def delete_unlinked_file(self, file_id):
+        """То же по номеру файла (клиент знает только его): удаляется, только если файл не привязан к сообщению."""
+        with self.lock:
+            row = self.db.execute("SELECT id, chat_id FROM files WHERE id = ? AND message_id IS NULL", (file_id,)).fetchone()
+        if row is None:
+            return {"deleted": 0}
+        return self.delete_unlinked(row["chat_id"], file_id)
+
     def workspace(self, chat_id, max_bytes, max_files):
         """Рабочий каталог кода: последняя версия каждого имени среди файлов сохранённых сообщений; сначала файлы пользователя
         (данные, ради которых идёт разговор), потом созданные ответами, внутри группы самые новые; пока влезают в лимиты."""
@@ -407,6 +415,11 @@ class SharedApi:
             raise ApiError(400, "bad body")
         if parts == ["chats"]:
             return 200, self.store.create_chat(data.get("title"))
+        if len(parts) == 3 and parts[0] == "files" and parts[2] == "delete_unlinked":
+            file_id = _int(parts[1])
+            if file_id is None:
+                raise ApiError(404, "not found")
+            return 200, self.store.delete_unlinked_file(file_id)
         if len(parts) == 3 and parts[0] == "chats":
             chat_id = _int(parts[1])
             action = parts[2]

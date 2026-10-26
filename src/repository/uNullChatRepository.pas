@@ -28,6 +28,7 @@ type
     procedure DeleteUnlinkedFile(AFileId: Int64);
     procedure DeleteUnlinkedFiles(AConversationId: Int64);
     procedure UpdateLastUserMessage(AConversationId: Int64; const AContent: string);
+    function MessageCount(AConversationId: Int64): Integer;
   end;
 
 implementation
@@ -47,6 +48,11 @@ end;
 
 procedure TNullChatRepository.RenameConversation(AConversationId: Int64; const ATitle: string);
 begin
+end;
+
+function TNullChatRepository.MessageCount(AConversationId: Int64): Integer;
+begin
+  Result := 0;
 end;
 
 function TNullChatRepository.ConversationKey(AConversationId: Int64): string;
