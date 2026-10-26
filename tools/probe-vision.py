@@ -13,7 +13,7 @@ import requests
 from PIL import Image, ImageDraw
 
 parser = argparse.ArgumentParser()
-parser.add_argument('--url', default='http://10.0.0.231:8002/v1/chat/completions')
+parser.add_argument('--url', default='http://10.8.0.10:8002/v1/chat/completions')
 parser.add_argument('--model', default='qwen3.8-flash-next')
 parser.add_argument('--payload')
 parser.add_argument('--images', type=int, choices=(1, 3), default=1)

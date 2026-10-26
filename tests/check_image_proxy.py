@@ -95,7 +95,7 @@ def main():
     port = free_port()
     ProxyTests.base = f'http://127.0.0.1:{port}/llm/images'
     snippet = (ROOT / 'docs/images/Caddy-snippet.txt').read_text(encoding='utf-8-sig')
-    snippet = snippet.replace('10.0.0.231:8010', f'127.0.0.1:{upstream.server_port}')
+    snippet = snippet.replace('10.8.0.10:8010', f'127.0.0.1:{upstream.server_port}')
     env = dict(os.environ, DGX_MODEL_API_KEY='loopback-test-only')
     try:
         with tempfile.TemporaryDirectory(prefix='dgx-images-caddy-') as temp:

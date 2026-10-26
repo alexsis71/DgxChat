@@ -64,7 +64,8 @@ Windows — «Сохранить», Android — «Поделиться». Пер
 
 Адрес указывается без `/sdcpp/v1`. Сохраняется как `Server.ImageBaseUrl` в существующем INI.
 Для LAN на Android добавлена `network_security_config.xml`: HTTP разрешён для
-`10.0.0.231`, остальные адреса используют HTTPS. Ресурс включён в deployment Android64
+`10.0.0.231` (прежний LAN-адрес DGX; серверные обращения теперь идут на `10.8.0.10` по OpenVPN, а телефон ходит через публичный адрес),
+остальные адреса используют HTTPS. Ресурс включён в deployment Android64
 для Debug и Release. [Описание Android Network Security Configuration](https://developer.android.com/privacy-and-security/security-config).
 Авторизация берётся из текущих настроек чата. Для публичного Caddy логин должен
 быть пустым, поле пароля содержит Bearer API-ключ.
@@ -91,7 +92,7 @@ Windows — «Сохранить», Android — «Поделиться». Пер
 | GET | `/llm/images/sdcpp/v1/jobs/{id}` | `/sdcpp/v1/jobs/{id}` |
 | POST | `/llm/images/sdcpp/v1/jobs/{id}/cancel` | `/sdcpp/v1/jobs/{id}/cancel` |
 
-Upstream — `10.0.0.231:8010`; ключ проверяет Caddy и удаляет перед отправкой upstream.
+Upstream — `10.8.0.10:8010` (адрес DGX в OpenVPN); ключ проверяет Caddy и удаляет перед отправкой upstream.
 Для POST генерации установлен лимит тела 4 МБ; фото клиента ограничено JPEG 2 МБ.
 Эта версия использует native async API. Синхронные OpenAI image endpoints не требуются
 и этим маршрутом не публикуются.

@@ -8,7 +8,7 @@
             @get method GET
             handle @get {
                 uri strip_prefix /llm
-                reverse_proxy 10.0.0.231:8888 {
+                reverse_proxy 10.8.0.10:8888 {
                     header_up -Authorization
                     transport http {
                         dial_timeout 10s

@@ -13,7 +13,7 @@ from PIL import Image
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--url', default='http://10.0.0.231:8010')
+    parser.add_argument('--url', default='http://10.8.0.10:8010')
     parser.add_argument('--prompt', default='A small red robot holding a sign with the text "DGX Chat".')
     parser.add_argument('--size', default='1024x1024')
     parser.add_argument('--png', action='store_true')

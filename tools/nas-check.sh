@@ -127,7 +127,7 @@ REMOTE
 ) && dgx_ok=1 || dgx_ok=0
 
 if [ "$dgx_ok" = 0 ] || [ -z "$(val "$dgx_out" sandbox_unit)" ]; then
-  bad "SSH до $DGX недоступен или скрипт не отработал: $(printf '%s' "$dgx_out" | head -2)"
+  bad "SSH до $DGX недоступен или скрипт не отработал (алиас идёт на 10.8.0.10: ПК должен быть подключён к OpenVPN): $(printf '%s' "$dgx_out" | head -2)"
 else
   [ "$(val "$dgx_out" sandbox_unit)" = active ] && ok "служба dgx-sandbox активна" || bad "служба dgx-sandbox: '$(val "$dgx_out" sandbox_unit)'"
   [ -n "$(val "$dgx_out" image)" ] && ok "образ dgx-sandbox на месте ($(val "$dgx_out" image))" || bad "нет образа dgx-sandbox"
