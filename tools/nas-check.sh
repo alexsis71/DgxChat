@@ -116,6 +116,12 @@ def run(body):
     return json.loads(urllib.request.urlopen(req, timeout=60).read())
 
 
+try:
+    health = json.loads(urllib.request.urlopen(urllib.request.Request(
+        "http://10.8.0.10:8020/health", headers={"Authorization": "Bearer " + token}), timeout=10).read())
+    print("repos=%s" % ("yes" if health.get("repos") else "no"))
+except Exception:  # noqa: BLE001
+    print("repos=unknown")
 for name, body, want in (("py", {"code": "print(6*7)"}, "42"), ("bash", {"code": "echo ok", "shell": True}, "ok")):
     try:
         r = run(body)
@@ -132,6 +138,11 @@ else
   [ "$(val "$dgx_out" sandbox_unit)" = active ] && ok "служба dgx-sandbox активна" || bad "служба dgx-sandbox: '$(val "$dgx_out" sandbox_unit)'"
   [ -n "$(val "$dgx_out" image)" ] && ok "образ dgx-sandbox на месте ($(val "$dgx_out" image))" || bad "нет образа dgx-sandbox"
   [ -n "$(val "$dgx_out" vllm)" ] && ok "контейнер модели qwen38-fp4local: $(val "$dgx_out" vllm)" || bad "контейнер qwen38-fp4local не запущен"
+  case "$(val "$dgx_out" repos)" in
+    yes) ok "репозитории пользователя подключены к песочнице (/repos, только чтение)" ;;
+    no) ok "репозитории к песочнице не подключены (необязательно: tools/sandbox/systemd/dgx-sandbox-repos.conf)" ;;
+    *) warn "не удалось узнать, подключены ли репозитории (/health песочницы)" ;;
+  esac
   [ "$(val "$dgx_out" run_py)" = ok ] && ok "песочница выполняет Python" || bad "песочница не выполнила Python: $(val "$dgx_out" run_py)"
   [ "$(val "$dgx_out" run_bash)" = ok ] && ok "песочница выполняет bash" || bad "песочница не выполнила bash: $(val "$dgx_out" run_bash)"
   d=$(val "$dgx_out" disk)

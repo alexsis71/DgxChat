@@ -48,6 +48,7 @@ SSH: `ssh dgx-sl` (в `~/.ssh/config` `HostName 10.8.0.10`), поэтому ПК
 | vLLM (чат) | с 2026-10-20 контейнер `qwen38-fp4local` (nvidia/Qwen3.8-Flash-Next-FP4-Local на `eugr/spark-vllm-b12x`, порт 8002, имя модели `qwen3.8-flash-next`, `restart unless-stopped`); запуск — `PORT=8002 SERVED=qwen3.8-flash-next RESTART=unless-stopped bash tools/dgx/run-qwen38-fp4local.sh`. Прежний `qwen38-flash-v030` остановлен и оставлен для отката: `docker rm -f qwen38-fp4local && docker start qwen38-flash-v030` |
 | SearXNG | `~/searxng`, docker compose ([docs/searxng/](searxng/)) |
 | sd-server | контейнер `qwen-image-sd`, автозапуск |
+| Репозитории в песочнице (`/repos`, только чтение) | drop-in `~/.config/systemd/user/dgx-sandbox.service.d/repos.conf` (`DGX_SANDBOX_REPOS_DIR=%h/repos`); каталог `~/repos` — копии ваших репозиториев (`git clone --local …`); подробности в [CODE_SANDBOX.md](CODE_SANDBOX.md#репозитории-пользователя-repos) |
 | Песочница кода | `~/.config/systemd/user/dgx-sandbox.service` (`systemctl --user …`); после перезагрузки стартует благодаря `loginctl enable-linger` |
 | Сетевые правила песочницы | системный юнит `dgx-sandbox-network.service`, ставится `sudo sh tools/sandbox/systemd/install-network-autostart.sh` |
 | Интернет для кода по запросу | drop-in `~/.config/systemd/user/dgx-sandbox.service.d/network.conf` (`--network-on-request`); нет файла — сети нет |
@@ -103,6 +104,7 @@ powershell -File tools\deploy-phone.ps1 -Log       # ещё и логи прил
 |---|---|---|
 | `tests/check_sandbox_server.py` | ПК или DGX, `conda ai_env` | Контракт песочницы, токен, режимы сети, пределы и вывод; кэш файлов по хешу и сжатие; сессии диалога и служебные файлы (в том числе очередь и `busy`); `run_bash` и `timeout`; события загрузки страницы для снимков (проверки PDF и снимков пропускаются без нужных зависимостей, события снимков идут на DGX) |
 | `tools/nas-check.sh` | ПК, `bash` | Цепочка NAS → VPN → DGX → Caddy → внешний адрес после обновления DSM (см. выше) |
+| `tests/check_sandbox_repos.py` | **на DGX** с Docker | Репозитории пользователя в песочнице: чтение через git, запрет записи в оригиналы, правка через клон с патчем |
 | `tests/check_sandbox_isolation.py` | **на DGX** с Docker | Память, сеть, `docker.sock`, запись в корень, таймаут, лимит параллелизма, утечки контейнеров |
 | `tests/check_sandbox_network.py` | **на DGX** после установки сетевых правил | Интернет есть, LAN/хост/localhost/metadata закрыты |
 | `tests/check_fetch_workers.py` | ПК (с Pillow) или в образе песочницы | Приведение картинок (JPEG/PNG/GIF, прозрачность, уменьшение), имена файлов, поиск картинок в HTML (нужны bs4/lxml: запускать `docker run --rm -v $PWD:/w:ro --entrypoint python dgx-sandbox:latest /w/tests/check_fetch_workers.py`) |

@@ -70,6 +70,12 @@ IMAGE_WORKER_DIR = "/opt/sandbox"
 MAX_INPUT_FILES = 16
 # Модель может попросить больше времени на запуск (поле timeout запроса /run), но не больше этого предела
 MAX_RUN_TIMEOUT = 60.0
+# Репозитории пользователя (--repos-dir) монтируются в /repos только на чтение. Окружение git для каталога, владелец которого не
+# совпадает с пользователем контейнера: без глобального конфига, без блокировок индекса (каталог только для чтения), без пейджера и
+# вопросов в терминале. Настройки safe.directory=* и core.hooksPath=/dev/null лежат в /etc/gitconfig образа (не в переменных
+# окружения: при локальном клонировании git очищает их у дочернего процесса и safe.directory терялась бы)
+GIT_ENV = ["-e", "GIT_CONFIG_GLOBAL=/dev/null", "-e", "GIT_TERMINAL_PROMPT=0", "-e", "GIT_PAGER=cat",
+           "-e", "GIT_OPTIONAL_LOCKS=0"]
 MAX_INPUT_BYTES = 16 * 1024 * 1024
 MAX_INPUT_TOTAL_BYTES = 32 * 1024 * 1024
 MAX_OUTPUT_FILES = 8
@@ -548,16 +554,19 @@ class Runner:
                           proc.returncode, started, sinks["out"]["seen"], sinks["err"]["seen"], overflow,
                           b"".join(sinks["out"]["tail"]))
 
-    def _docker_cmd(self, tail, network, pids=64, memory=None):
+    def _docker_cmd(self, tail, network, pids=64, memory=None, repos=False):
         a = self.args
         name = "dgxsbx-" + uuid.uuid4().hex[:12]
         memory = memory or a.memory
+        extra = []
+        if repos and getattr(a, "repos_dir", ""):
+            extra = ["-v", a.repos_dir + ":/repos:ro"] + GIT_ENV
         cmd = ["docker", "run", "--rm", "-i", "--name", name,
                "--network", network, "--memory", memory, "--memory-swap", memory,
                "--cpus", str(a.cpus), "--pids-limit", str(pids), "--read-only",
                "--tmpfs", "/work:rw,size=192m,mode=1777", "--workdir", "/work",
                "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-               "--user", "65534:65534", "-e", "PYTHONDONTWRITEBYTECODE=1", "-e", "HOME=/work",
+               "--user", "65534:65534", "-e", "PYTHONDONTWRITEBYTECODE=1", "-e", "HOME=/work"] + extra + [
                a.image] + tail
 
         def kill():
@@ -571,12 +580,12 @@ class Runner:
                     pass
         return cmd, kill
 
-    def _run_isolated(self, tail, local_tail, stdin, timeout, network, pids=64, memory=None, **limits):
+    def _run_isolated(self, tail, local_tail, stdin, timeout, network, pids=64, memory=None, repos=False, **limits):
         """tail — команда внутри образа; local_tail — её аналог для --unsafe-local."""
         if self.args.unsafe_local:
             with tempfile.TemporaryDirectory() as cwd:
                 return self._exec([sys.executable, "-I"] + local_tail, stdin, timeout, cwd=cwd, **limits)
-        cmd, kill = self._docker_cmd(tail, network, pids, memory)
+        cmd, kill = self._docker_cmd(tail, network, pids, memory, repos)
         return self._exec(cmd, stdin, timeout, kill, **limits)
 
     def network_for(self, requested: bool) -> str:
@@ -640,7 +649,7 @@ class Runner:
                 limit_s = max(limit_s, min(float(timeout), MAX_RUN_TIMEOUT))
             res = self._run_isolated(
                 ["python", "-I", "-c", BOOT], ["-c", BOOT], request, limit_s, network,
-                tail_keep=FILES_TAIL_BYTES, marker=marker)
+                repos=True, tail_keep=FILES_TAIL_BYTES, marker=marker)
             exit_code = -1 if res.timed_out else res.returncode
             out_len, out_files, skipped, present = res.seen_out, [], [], None
             at = res.tail.rfind(marker) if res.tail else -1
@@ -780,6 +789,7 @@ def make_handler(runner: Runner, token: str = ""):
                                  "network_mode": ("always" if runner.args.allow_network else
                                                   "on_request" if runner.args.network_on_request else "off"),
                                  "pdf": True, "files": True, "file_cache": True, "timeout_s": runner.args.timeout,
+                                 "repos": bool(getattr(runner.args, "repos_dir", "")),
                                  "fetch": runner.network_for(True) != "none"})
             else:
                 self._send(404, {"error": "not found"})
@@ -920,6 +930,10 @@ def main():
     p.add_argument("--cache-dir", default="~/.cache/dgx-sandbox/files",
                    help="кэш файлов диалога по sha256 (PUT /files/<sha256>)")
     p.add_argument("--cache-max-gb", type=float, default=4.0, help="предел размера кэша файлов")
+    p.add_argument("--repos-dir", default=os.environ.get("DGX_SANDBOX_REPOS_DIR", ""),
+                   help="каталог с git-репозиториями пользователя: монтируется в /repos контейнеров /run ТОЛЬКО на чтение "
+                        "(код и bash могут читать историю и файлы, но не менять оригиналы); пусто — не монтируется. "
+                        "Можно задать переменной DGX_SANDBOX_REPOS_DIR (удобно для drop-in systemd)")
     p.add_argument("--cpus", type=float, default=1.0)
     p.add_argument("--concurrency", type=int, default=2)
     p.add_argument("--allow-network", action="store_true",
@@ -935,6 +949,11 @@ def main():
     p.add_argument("--unsafe-local", action="store_true",
                    help="выполнять без Docker (только для отладки, НЕТ изоляции)")
     args = p.parse_args()
+    if args.repos_dir:
+        repos = os.path.realpath(os.path.expanduser(args.repos_dir))
+        if not os.path.isdir(repos) or repos in ("/", os.path.realpath(os.path.expanduser("~"))):
+            sys.exit(f"--repos-dir {args.repos_dir}: нужен существующий каталог с репозиториями (не / и не домашняя папка целиком)")
+        args.repos_dir = repos
     token = load_token(args.token_file)
     if not token and args.host not in LOOPBACK_HOSTS:
         sys.exit(f"--host {args.host} не loopback: задайте --token-file (или DGX_SANDBOX_TOKEN), "
@@ -947,7 +966,7 @@ def main():
     server = ThreadingHTTPServer((args.host, args.port), make_handler(Runner(args), token))
     print(f"sandbox on {args.host}:{args.port} isolated={not args.unsafe_local} "
           f"network={'always' if args.allow_network else 'on_request' if args.network_on_request else 'off'} "
-          f"auth={'token' if token else 'none'}", flush=True)
+          f"auth={'token' if token else 'none'} repos={args.repos_dir or 'off'}", flush=True)
     server.serve_forever()
 
 
