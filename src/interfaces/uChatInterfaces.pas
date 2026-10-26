@@ -194,6 +194,9 @@ type
     procedure DeleteUnlinkedFiles(AConversationId: Int64);
     /// <summary>Заменяет текст последнего сообщения пользователя (правка вопроса).</summary>
     procedure UpdateLastUserMessage(AConversationId: Int64; const AContent: string);
+    /// <summary>Правка последнего вопроса и удаление AAfterCount сообщений после него одной операцией: в общем чате она
+    /// атомарна и отклоняется, если чат изменили с другого устройства.</summary>
+    procedure ReplaceLastUserMessage(AConversationId: Int64; const AContent: string; AAfterCount: Integer);
     /// <summary>Сколько сообщений в диалоге: перед отправкой в общем чате по нему видно, что другое устройство добавило свои.</summary>
     function MessageCount(AConversationId: Int64): Integer;
   end;

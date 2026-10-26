@@ -117,21 +117,43 @@ def main():
         # изменение последних сообщений: проверка номера (конфликт с другим устройством)
         status, last = call("GET", f"/shared/chats/{chat_id}")
         assert last["last_seq"] == 3, last
-        assert call("POST", f"/shared/chats/{chat_id}/update_last_user", {"content": "правка", "expected_seq": 2})[0] == 409
-        assert call("POST", f"/shared/chats/{chat_id}/update_last_user", {"content": "правка", "expected_seq": 3})[0] == 200
+        rev = last["revision"]
+        assert call("POST", f"/shared/chats/{chat_id}/update_last_user",
+                    {"content": "правка", "expected_revision": rev - 1, "drop_after": 2})[0] == 409
+        assert call("POST", f"/shared/chats/{chat_id}/update_last_user",
+                    {"content": "правка", "expected_revision": rev, "drop_after": 1})[0] == 409, "число сообщений после вопроса не совпало"
+        status, got = call("GET", f"/shared/chats/{chat_id}/messages")
+        assert got["messages"][0]["content"] != "правка" and len(got["messages"]) == 3, "409 ничего не меняет"
+        status, upd = call("POST", f"/shared/chats/{chat_id}/update_last_user",
+                           {"content": "правка", "expected_revision": rev, "drop_after": 2})
+        assert status == 200 and upd["last_seq"] == 1 and upd["revision"] == rev + 1, upd
+        # откат к трём сообщениям для проверок ниже
+        status, r = call("POST", f"/shared/chats/{chat_id}/messages", message(2, "ответ", files=[f2["id"]]) if False else message(2, "ответ"))
+        assert status == 200 and r["revision"] == rev + 2, r
+        status, r = call("POST", f"/shared/chats/{chat_id}/messages", message(2, "ещё"))
+        # устаревшая запись: добавление с чужой ревизией отклоняется
+        assert call("POST", f"/shared/chats/{chat_id}/messages", dict(message(2, "x"), expected_revision=rev))[0] == 409
+        assert call("POST", f"/shared/chats/{chat_id}/messages", dict(message(2, "y"), expected_revision=r["revision"]))[0] == 200
+        assert call("POST", f"/shared/chats/{chat_id}/delete_last", {"count": 1})[0] == 200
         status, got = call("GET", f"/shared/chats/{chat_id}/messages")
         assert got["messages"][0]["content"] == "правка", got
-        assert call("POST", f"/shared/chats/{chat_id}/delete_last", {"count": 1, "expected_seq": 2})[0] == 409
-        status, r = call("POST", f"/shared/chats/{chat_id}/delete_last", {"count": 1, "expected_seq": 3})
-        assert status == 200 and r["last_seq"] == 2, r
         assert call("GET", f"/shared/files/{f2['id']}")[0] == 404, "файл удалённого сообщения исчез"
         status, ws = call("GET", f"/shared/chats/{chat_id}/workspace")
         assert [f["name"] for f in ws["files"]] == ["data.csv"] and ws["files"][0]["id"] == f1["id"], ws
+        status, info = call("GET", f"/shared/chats/{chat_id}")
+        assert call("POST", f"/shared/chats/{chat_id}/delete_last", {"count": 1, "expected_revision": info["revision"] - 1})[0] == 409
+        status, r = call("POST", f"/shared/chats/{chat_id}/delete_last", {"count": 1, "expected_revision": info["revision"]})
+        assert status == 200 and r["last_seq"] == info["last_seq"] - 1, r
 
         # непривязанные файлы
         status, tmp = call("PUT", f"/shared/chats/{chat_id}/files?name=tmp.txt", raw=b"tmp")
         assert call("POST", f"/shared/chats/{chat_id}/delete_unlinked", {"file_id": tmp["id"]})[1]["deleted"] == 1
         assert call("GET", f"/shared/files/{tmp['id']}")[0] == 404
+        status, fresh = call("PUT", f"/shared/chats/{chat_id}/files?name=fresh.txt", raw=b"fresh")
+        assert call("POST", f"/shared/chats/{chat_id}/delete_unlinked", {"min_age": 3600})[1]["deleted"] == 0, "свежий файл идущего ответа цел"
+        assert call("GET", f"/shared/files/{fresh['id']}")[0] == 200
+        assert call("POST", f"/shared/chats/{chat_id}/delete_unlinked", {"min_age": 0})[1]["deleted"] >= 1
+        assert call("GET", f"/shared/files/{fresh['id']}")[0] == 404
         status, tmp2 = call("PUT", f"/shared/chats/{chat_id}/files?name=tmp2.txt", raw=b"tmp2")
         assert call("POST", f"/shared/files/{tmp2['id']}/delete_unlinked", {})[1]["deleted"] == 1
         assert call("GET", f"/shared/files/{tmp2['id']}")[0] == 404

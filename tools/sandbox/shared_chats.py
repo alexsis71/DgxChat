@@ -101,6 +101,9 @@ class SharedStore:
         self.db.execute("PRAGMA foreign_keys = ON")
         self.db.execute("PRAGMA journal_mode = WAL")
         self.db.executescript(SCHEMA)
+        # ревизия чата: растёт при каждом изменении журнала (число сообщений не годится: после удаления и добавления оно совпадает)
+        if "revision" not in [row["name"] for row in self.db.execute("PRAGMA table_info(chats)")]:
+            self.db.execute("ALTER TABLE chats ADD COLUMN revision INTEGER NOT NULL DEFAULT 0")
 
     # ------------------------------------------------------------------------------------------------ вспомогательное
     @staticmethod
@@ -150,7 +153,7 @@ class SharedStore:
             row = self._chat(chat_id)
             # key — ключ сессии песочницы: id и время создания, с префиксом «s», чтобы не пересекаться с локальными диалогами
             return {"id": row["id"], "title": row["title"], "created_at": row["created_at"],
-                    "updated_at": row["updated_at"], "last_seq": self._last_seq(chat_id),
+                    "updated_at": row["updated_at"], "last_seq": self._last_seq(chat_id), "revision": row["revision"],
                     "key": "s%d-%d" % (row["id"], row["created_at"])}
 
     def rename(self, chat_id, title):
@@ -190,7 +193,7 @@ class SharedStore:
                           "image_base64": row["image_base64"], "doc_name": row["doc_name"], "doc_text": row["doc_text"],
                           "file_name": row["file_name"], "file_base64": row["file_base64"], "ref_base64": row["ref_base64"],
                           "files": files.get(row["id"], [])})
-        return {"title": info["title"], "last_seq": info["last_seq"], "messages": items}
+        return {"title": info["title"], "last_seq": info["last_seq"], "revision": info["revision"], "messages": items}
 
     @staticmethod
     def _text(data, key, limit):
@@ -211,6 +214,7 @@ class SharedStore:
                   "file_name": self._text(data, "file_name", MAX_NAME),
                   "file_base64": self._text(data, "file_base64", MAX_BLOB_FIELD),
                   "ref_base64": self._text(data, "ref_base64", MAX_BLOB_FIELD)}
+        expected = data.get("expected_revision")
         client_id = data.get("client_msg_id")
         if client_id is not None and (not isinstance(client_id, str) or not 0 < len(client_id) <= MAX_MESSAGE_ID):
             raise ApiError(400, "bad client_msg_id")
@@ -225,7 +229,8 @@ class SharedStore:
                 row = self.db.execute("SELECT seq FROM messages WHERE chat_id = ? AND client_msg_id = ?",
                                       (chat_id, client_id)).fetchone()
                 if row is not None:
-                    return {"seq": row["seq"], "duplicate": True}
+                    return {"seq": row["seq"], "revision": self._chat(chat_id)["revision"], "duplicate": True}
+            self._check_expected(chat_id, expected)
             for file_id in file_ids:
                 row = self.db.execute("SELECT 1 FROM files WHERE id = ? AND chat_id = ? AND message_id IS NULL",
                                       (file_id, chat_id)).fetchone()
@@ -241,48 +246,66 @@ class SharedStore:
                      fields["file_name"], fields["file_base64"], fields["ref_base64"]))
                 for file_id in file_ids:
                     self.db.execute("UPDATE files SET message_id = ? WHERE id = ?", (cursor.lastrowid, file_id))
-                self.db.execute("UPDATE chats SET updated_at = ? WHERE id = ?", (now, chat_id))
+                self.db.execute("UPDATE chats SET updated_at = ?, revision = revision + 1 WHERE id = ?", (now, chat_id))
                 self.db.execute("COMMIT")
             except Exception:
                 self.db.execute("ROLLBACK")
                 raise
-        return {"seq": seq}
+        return {"seq": seq, "revision": self._chat(chat_id)["revision"]}
 
     def _check_expected(self, chat_id, expected):
         if expected is not None:
             if isinstance(expected, bool) or not isinstance(expected, int):
-                raise ApiError(400, "bad expected_seq")
-            if self._last_seq(chat_id) != expected:
+                raise ApiError(400, "bad expected_revision")
+            if self._chat(chat_id)["revision"] != expected:
                 raise ApiError(409, "chat changed on another device")
 
-    def delete_last(self, chat_id, count, expected_seq=None):
+    def _delete_messages(self, chat_id, count):
+        rows = self.db.execute("SELECT id FROM messages WHERE chat_id = ? ORDER BY seq DESC LIMIT ?", (chat_id, count)).fetchall()
+        ids = [row["id"] for row in rows]
+        if ids:
+            marks = ",".join("?" * len(ids))
+            shas = [row[0] for row in self.db.execute("SELECT sha256 FROM files WHERE message_id IN (%s)" % marks, ids)]
+            self.db.execute("DELETE FROM messages WHERE id IN (%s)" % marks, ids)  # файлы сообщений уходят каскадом
+            self._drop_unused_blobs(shas)
+
+    def _touch(self, chat_id):
+        self.db.execute("UPDATE chats SET updated_at = ?, revision = revision + 1 WHERE id = ?", (self._now(), chat_id))
+        return {"last_seq": self._last_seq(chat_id), "revision": self._chat(chat_id)["revision"]}
+
+    def delete_last(self, chat_id, count, expected_revision=None):
         if isinstance(count, bool) or not isinstance(count, int) or count < 1:
             raise ApiError(400, "bad count")
         with self.lock:
             self._chat(chat_id)
-            self._check_expected(chat_id, expected_seq)
-            rows = self.db.execute("SELECT id FROM messages WHERE chat_id = ? ORDER BY seq DESC LIMIT ?", (chat_id, count)).fetchall()
-            ids = [row["id"] for row in rows]
-            if ids:
-                marks = ",".join("?" * len(ids))
-                shas = [row[0] for row in self.db.execute("SELECT sha256 FROM files WHERE message_id IN (%s)" % marks, ids)]
-                self.db.execute("DELETE FROM messages WHERE id IN (%s)" % marks, ids)  # файлы сообщений уходят каскадом
-                self._drop_unused_blobs(shas)
-                self.db.execute("UPDATE chats SET updated_at = ? WHERE id = ?", (self._now(), chat_id))
-            return {"last_seq": self._last_seq(chat_id)}
+            self._check_expected(chat_id, expected_revision)
+            self._delete_messages(chat_id, count)
+            return self._touch(chat_id)
 
-    def update_last_user(self, chat_id, content, expected_seq=None):
+    def update_last_user(self, chat_id, content, expected_revision=None, drop_after=0):
+        """Правка последнего вопроса и удаление ответов после него — одна операция (drop_after — сколько сообщений идёт после вопроса)."""
         if not isinstance(content, str) or len(content) > MAX_TEXT:
             raise ApiError(400, "bad content")
+        if isinstance(drop_after, bool) or not isinstance(drop_after, int) or drop_after < 0:
+            raise ApiError(400, "bad drop_after")
         with self.lock:
             self._chat(chat_id)
-            self._check_expected(chat_id, expected_seq)
-            row = self.db.execute("SELECT id FROM messages WHERE chat_id = ? AND role = 1 ORDER BY seq DESC LIMIT 1",
+            self._check_expected(chat_id, expected_revision)
+            row = self.db.execute("SELECT id, seq FROM messages WHERE chat_id = ? AND role = 1 ORDER BY seq DESC LIMIT 1",
                                   (chat_id,)).fetchone()
             if row is None:
                 raise ApiError(404, "no user message")
-            self.db.execute("UPDATE messages SET content = ? WHERE id = ?", (content, row["id"]))
-        return {"ok": True}
+            if self._last_seq(chat_id) - row["seq"] != drop_after:
+                raise ApiError(409, "chat changed on another device")
+            self.db.execute("BEGIN")
+            try:
+                self.db.execute("UPDATE messages SET content = ? WHERE id = ?", (content, row["id"]))
+                self._delete_messages(chat_id, drop_after)
+                self.db.execute("COMMIT")
+            except Exception:
+                self.db.execute("ROLLBACK")
+                raise
+            return self._touch(chat_id)
 
     # ----------------------------------------------------------------------------------------------------- файлы
     def put_file(self, chat_id, name, data):
@@ -312,12 +335,16 @@ class SharedStore:
         except OSError:
             raise ApiError(404, "file content is missing")
 
-    def delete_unlinked(self, chat_id, file_id=None):
-        """Файл, не привязанный к сообщению (вытесненная версия, остаток оборванного запроса); без file_id — все такие файлы чата."""
+    def delete_unlinked(self, chat_id, file_id=None, min_age=0):
+        """Файл, не привязанный к сообщению (вытесненная версия, остаток оборванного запроса); без file_id — все такие файлы чата,
+        но только старше min_age секунд: свежие могут принадлежать ответу, который сейчас идёт на другом устройстве."""
+        if isinstance(min_age, bool) or not isinstance(min_age, int) or min_age < 0:
+            raise ApiError(400, "bad min_age")
         with self.lock:
             self._chat(chat_id)
             if file_id is None:
-                rows = self.db.execute("SELECT id, sha256 FROM files WHERE chat_id = ? AND message_id IS NULL", (chat_id,)).fetchall()
+                rows = self.db.execute("SELECT id, sha256 FROM files WHERE chat_id = ? AND message_id IS NULL AND created_at <= ?",
+                                       (chat_id, self._now() - min_age)).fetchall()
             else:
                 rows = self.db.execute("SELECT id, sha256 FROM files WHERE id = ? AND chat_id = ? AND message_id IS NULL",
                                        (file_id, chat_id)).fetchall()
@@ -432,11 +459,12 @@ class SharedApi:
             if action == "delete":
                 return 200, self.store.delete_chat(chat_id)
             if action == "delete_last":
-                return 200, self.store.delete_last(chat_id, data.get("count"), data.get("expected_seq"))
+                return 200, self.store.delete_last(chat_id, data.get("count"), data.get("expected_revision"))
             if action == "update_last_user":
-                return 200, self.store.update_last_user(chat_id, data.get("content"), data.get("expected_seq"))
+                return 200, self.store.update_last_user(chat_id, data.get("content"), data.get("expected_revision"),
+                                                       data.get("drop_after", 0))
             if action == "delete_unlinked":
-                return 200, self.store.delete_unlinked(chat_id, data.get("file_id"))
+                return 200, self.store.delete_unlinked(chat_id, data.get("file_id"), data.get("min_age", 0))
         raise ApiError(404, "not found")
 
     def put_file(self, path, query, body, deflated):

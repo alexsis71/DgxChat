@@ -1172,8 +1172,7 @@ begin
   LIndex := LastUserIndex;
   LAfter := FHistory.Count - 1 - LIndex;
   try
-    FRepository.UpdateLastUserMessage(FConversationId, LText);
-    FRepository.DeleteLastMessages(FConversationId, LAfter);
+    FRepository.ReplaceLastUserMessage(FConversationId, LText, LAfter);
   except
     on E: Exception do
       Exit(E.Message);

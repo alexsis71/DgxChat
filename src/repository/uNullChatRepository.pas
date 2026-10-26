@@ -28,6 +28,7 @@ type
     procedure DeleteUnlinkedFile(AFileId: Int64);
     procedure DeleteUnlinkedFiles(AConversationId: Int64);
     procedure UpdateLastUserMessage(AConversationId: Int64; const AContent: string);
+    procedure ReplaceLastUserMessage(AConversationId: Int64; const AContent: string; AAfterCount: Integer);
     function MessageCount(AConversationId: Int64): Integer;
   end;
 
@@ -104,6 +105,10 @@ begin
 end;
 
 procedure TNullChatRepository.UpdateLastUserMessage(AConversationId: Int64; const AContent: string);
+begin
+end;
+
+procedure TNullChatRepository.ReplaceLastUserMessage(AConversationId: Int64; const AContent: string; AAfterCount: Integer);
 begin
 end;
 

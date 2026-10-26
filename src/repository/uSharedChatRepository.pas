@@ -31,6 +31,8 @@ type
   private
     FSettingsStore: ISettingsStore;
     FKeys: TDictionary<Int64, string>;
+    // ревизия каждого открытого чата на момент нашего последнего чтения или записи: по ней сервер отклоняет устаревшие изменения
+    FRevisions: TDictionary<Int64, Int64>;
     FLock: TCriticalSection;
     class function ServerId(AId: Int64): Int64; static;
     class function DoExecute(const ASettings: TChatSettings; const AMethod, APath, AContentType: string;
@@ -39,6 +41,9 @@ type
     procedure CheckReply(const AReply: TCallResult);
     function CallJson(const AMethod, APath: string; ABody: TJSONObject = nil): TJSONObject;
     procedure Post(const APath: string; ABody: TJSONObject = nil);
+    procedure NoteRevision(AConversationId: Int64; AReply: TJSONObject);
+    procedure AddExpected(AConversationId: Int64; ABody: TJSONObject);
+    procedure PostRevised(AConversationId: Int64; const APath: string; ABody: TJSONObject);
     class function ParseMessage(AItem: TJSONObject): TChatMessage; static;
   public
     constructor Create(const ASettingsStore: ISettingsStore);
@@ -58,6 +63,7 @@ type
     procedure DeleteUnlinkedFile(AFileId: Int64);
     procedure DeleteUnlinkedFiles(AConversationId: Int64);
     procedure UpdateLastUserMessage(AConversationId: Int64; const AContent: string);
+    procedure ReplaceLastUserMessage(AConversationId: Int64; const AContent: string; AAfterCount: Integer);
     function MessageCount(AConversationId: Int64): Integer;
   end;
 
@@ -74,6 +80,8 @@ const
   RESPONSE_TIMEOUT_MS = 180000;
   // мелкие файлы не сжимаем: выигрыш меньше накладных расходов
   DEFLATE_MIN_BYTES = 8192;
+  // непривязанный файл моложе часа не убираем при очистке чата
+  UNLINKED_MIN_AGE_SEC = 3600;
 
 { TSharedChatRepository }
 
@@ -82,12 +90,14 @@ begin
   inherited Create;
   FSettingsStore := ASettingsStore;
   FKeys := TDictionary<Int64, string>.Create;
+  FRevisions := TDictionary<Int64, Int64>.Create;
   FLock := TCriticalSection.Create;
 end;
 
 destructor TSharedChatRepository.Destroy;
 begin
   FLock.Free;
+  FRevisions.Free;
   FKeys.Free;
   inherited;
 end;
@@ -239,6 +249,52 @@ begin
   end;
 end;
 
+procedure TSharedChatRepository.NoteRevision(AConversationId: Int64; AReply: TJSONObject);
+var
+  LRevision: Int64;
+begin
+  if not AReply.TryGetValue<Int64>('revision', LRevision) then
+    Exit;
+  FLock.Enter;
+  try
+    FRevisions.AddOrSetValue(AConversationId, LRevision);
+  finally
+    FLock.Leave;
+  end;
+end;
+
+procedure TSharedChatRepository.AddExpected(AConversationId: Int64; ABody: TJSONObject);
+var
+  LRevision: Int64;
+  LKnown: Boolean;
+begin
+  FLock.Enter;
+  try
+    LKnown := FRevisions.TryGetValue(AConversationId, LRevision);
+  finally
+    FLock.Leave;
+  end;
+  if LKnown then
+    ABody.AddPair('expected_revision', TJSONNumber.Create(LRevision));
+end;
+
+procedure TSharedChatRepository.PostRevised(AConversationId: Int64; const APath: string; ABody: TJSONObject);
+var
+  LReply: TJSONObject;
+begin
+  try
+    AddExpected(AConversationId, ABody);
+    LReply := CallJson('POST', APath, ABody);
+    try
+      NoteRevision(AConversationId, LReply);
+    finally
+      LReply.Free;
+    end;
+  finally
+    ABody.Free;
+  end;
+end;
+
 class function TSharedChatRepository.ParseMessage(AItem: TJSONObject): TChatMessage;
 var
   LRole: Integer;
@@ -318,6 +374,7 @@ begin
     LId := 0;
     LReply.TryGetValue<Int64>('id', LId);
     Result := SHARED_ID_BASE + LId;
+    NoteRevision(Result, LReply);
   finally
     LReply.Free;
   end;
@@ -373,6 +430,7 @@ begin
     if LReply.TryGetValue<TJSONArray>('messages', LItems) then
       for LValue in LItems do
         Result := Result + [ParseMessage(LValue as TJSONObject)];
+    NoteRevision(AConversationId, LReply);
   finally
     LReply.Free;
   end;
@@ -385,6 +443,7 @@ var
   LFile: TChatFileRef;
   LPath: string;
   LAttempt: Integer;
+  LReply: TJSONObject;
 begin
   LPath := '/shared/chats/' + IntToStr(ServerId(AConversationId)) + '/messages';
   // client_msg_id делает повтор безопасным: если ответ потерялся, второе сообщение не создаётся
@@ -409,9 +468,15 @@ begin
     for LFile in AMessage.Files do
       LFiles.AddElement(TJSONNumber.Create(LFile.Id));
     LBody.AddPair('client_msg_id', TGUID.NewGuid.ToString.Replace('{', '').Replace('}', ''));
+    AddExpected(AConversationId, LBody);
     for LAttempt := 1 to 2 do
       try
-        CallJson('POST', LPath, LBody).Free;
+        LReply := CallJson('POST', LPath, LBody);
+        try
+          NoteRevision(AConversationId, LReply);
+        finally
+          LReply.Free;
+        end;
         Break;
       except
         on E: EChatHttpException do
@@ -517,7 +582,7 @@ begin
     Exit;
   LBody := TJSONObject.Create;
   LBody.AddPair('count', TJSONNumber.Create(ACount));
-  Post('/shared/chats/' + IntToStr(ServerId(AConversationId)) + '/delete_last', LBody);
+  PostRevised(AConversationId, '/shared/chats/' + IntToStr(ServerId(AConversationId)) + '/delete_last', LBody);
 end;
 
 procedure TSharedChatRepository.DeleteUnlinkedFile(AFileId: Int64);
@@ -526,17 +591,28 @@ begin
 end;
 
 procedure TSharedChatRepository.DeleteUnlinkedFiles(AConversationId: Int64);
+var
+  LBody: TJSONObject;
 begin
-  Post('/shared/chats/' + IntToStr(ServerId(AConversationId)) + '/delete_unlinked');
+  // только давние остатки: свежие файлы могут принадлежать ответу, который сейчас идёт на другом устройстве
+  LBody := TJSONObject.Create;
+  LBody.AddPair('min_age', TJSONNumber.Create(UNLINKED_MIN_AGE_SEC));
+  Post('/shared/chats/' + IntToStr(ServerId(AConversationId)) + '/delete_unlinked', LBody);
 end;
 
 procedure TSharedChatRepository.UpdateLastUserMessage(AConversationId: Int64; const AContent: string);
+begin
+  ReplaceLastUserMessage(AConversationId, AContent, 0);
+end;
+
+procedure TSharedChatRepository.ReplaceLastUserMessage(AConversationId: Int64; const AContent: string; AAfterCount: Integer);
 var
   LBody: TJSONObject;
 begin
   LBody := TJSONObject.Create;
   LBody.AddPair('content', AContent);
-  Post('/shared/chats/' + IntToStr(ServerId(AConversationId)) + '/update_last_user', LBody);
+  LBody.AddPair('drop_after', TJSONNumber.Create(AAfterCount));
+  PostRevised(AConversationId, '/shared/chats/' + IntToStr(ServerId(AConversationId)) + '/update_last_user', LBody);
 end;
 
 function TSharedChatRepository.MessageCount(AConversationId: Int64): Integer;

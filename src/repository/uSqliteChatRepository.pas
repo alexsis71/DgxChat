@@ -56,6 +56,7 @@ type
     procedure DeleteUnlinkedFile(AFileId: Int64);
     procedure DeleteUnlinkedFiles(AConversationId: Int64);
     procedure UpdateLastUserMessage(AConversationId: Int64; const AContent: string);
+    procedure ReplaceLastUserMessage(AConversationId: Int64; const AContent: string; AAfterCount: Integer);
     function MessageCount(AConversationId: Int64): Integer;
   end;
 
@@ -437,6 +438,12 @@ begin
   FConnection.ExecSQL(
     'UPDATE messages SET content = :t WHERE id = (SELECT MAX(id) FROM messages WHERE conversation_id = :c AND role = :r)',
     [AContent, AConversationId, Ord(crUser)]);
+end;
+
+procedure TSqliteChatRepository.ReplaceLastUserMessage(AConversationId: Int64; const AContent: string; AAfterCount: Integer);
+begin
+  UpdateLastUserMessage(AConversationId, AContent);
+  DeleteLastMessages(AConversationId, AAfterCount);
 end;
 
 end.
