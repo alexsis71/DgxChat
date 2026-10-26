@@ -228,7 +228,7 @@ resourcestring
   STabShared = 'Общие';
   SHistoryRefresh = 'Обновить';
   SCopying = 'Копирую в общие…';
-  SCopied = 'Скопировано в «Общие»';
+  SCopiedShared = 'Скопировано в «Общие»';
   SCopyFailed = 'Не удалось скопировать: ';
   SSharedLoadFailed = 'Не удалось загрузить общие чаты: ';
   SSharedOpenFailed = 'Не удалось открыть общий чат: ';
@@ -1754,7 +1754,7 @@ begin
           LText: string;
         begin
           if AError = '' then
-            LText := SCopied
+            LText := SCopiedShared
           else
             LText := SCopyFailed + AError;
           // окно истории могли закрыть, пока шло копирование
