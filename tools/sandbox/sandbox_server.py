@@ -49,6 +49,10 @@ import uuid
 import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # shared_chats.py лежит рядом (в том числе при импорте из тестов)
+import shared_chats  # noqa: E402
 
 MAX_CODE_BYTES = 64 * 1024
 MAX_OUTPUT_BYTES = 16 * 1024
@@ -92,7 +96,11 @@ SESSION_TTL_S = 7 * 24 * 3600
 # дольше ждать нельзя: ожидание плюс выполнение должны уложиться в таймаут клиента
 SESSION_WAIT_S = 10.0
 SESSION_MAX_BYTES = 2 * 1024 * 1024 * 1024
-SESSION_KEY_RE = re.compile(r"^[0-9]{1,18}-[0-9]{1,12}$")
+# ключ сессии: «<id>-<время создания>» у локального диалога и «s<id>-<время создания>» у общего чата на DGX
+SESSION_KEY_RE = re.compile(r"^s?[0-9]{1,18}-[0-9]{1,12}$")
+# общие чаты: сообщение с картинками и документом в base64 может быть большим; файл чата — как файл песочницы
+MAX_SHARED_BODY = 96 * 1024 * 1024
+MAX_SHARED_FILE_BODY = 16 * 1024 * 1024 + 4096
 FILES_TAIL_BYTES = (MAX_OUTPUT_TOTAL_BYTES + MAX_SERVICE_TOTAL_BYTES) * 4 // 3 + 512 * 1024
 MAX_RUN_BODY = MAX_CODE_BYTES * 2 + MAX_INPUT_BYTES * 3 // 2 + 64 * 1024
 FETCH_TIMEOUT = 25.0
@@ -338,6 +346,17 @@ class FileCache:
             return False
         return size is None or info.st_size == size
 
+    def ensure(self, sha, size):
+        """Файл есть в кэше или найден в запасном источнике (хранилище общих чатов) и скопирован в кэш."""
+        if self.has(sha, size):
+            return True
+        fallback = getattr(self, "fallback", None)
+        data = fallback(sha, size) if fallback else None
+        if data is None:
+            return False
+        self.store(sha, data)
+        return True
+
     def read(self, sha):
         path = self.path(sha)
         data = path.read_bytes()
@@ -403,7 +422,7 @@ def parse_input_files(raw, cache=None):
                     or not isinstance(size, int) or isinstance(size, bool) or size < 0 or size > MAX_INPUT_BYTES):
                 return None, (400, "bad file")
             payload = None
-            if not cache.has(sha, size):
+            if not cache.ensure(sha, size):
                 if sha not in missing:
                     missing.append(sha)
         total += size
@@ -443,6 +462,11 @@ class Runner:
         self.cache = FileCache(os.path.expanduser(args.cache_dir), int(args.cache_max_gb * 1024 ** 3))
         # служебные файлы кода по диалогам лежат рядом с кэшем: <cache-dir>-sessions
         self.sessions = SessionStore(os.path.expanduser(args.cache_dir).rstrip("/\\") + "-sessions")
+        # общие чаты (вкладка «Общие» приложения): по умолчанию рядом с кэшем, в серверном режиме — --shared-dir
+        shared_dir = getattr(args, "shared_dir", "") or (os.path.expanduser(args.cache_dir).rstrip("/\\") + "-shared")
+        self.shared = shared_chats.SharedStore(os.path.expanduser(shared_dir))
+        self.shared_api = shared_chats.SharedApi(self.shared)
+        self.cache.fallback = self.shared.blob_bytes  # /run со ссылкой на файл общего чата берёт его прямо из хранилища
         self._session_locks = {}
         self._session_guard = threading.Lock()
 
@@ -755,6 +779,49 @@ def make_handler(runner: Runner, token: str = ""):
             self.end_headers()
             self.wfile.write(body)
 
+        def _shared_call(self, func):
+            """Вызов SharedApi: (статус, словарь) уходит JSON-ом, (имя, байты) — файлом, ApiError — ошибкой с кодом."""
+            try:
+                status, payload = func()
+            except shared_chats.ApiError as error:
+                return self._send(error.status, {"error": error.message})
+            if isinstance(payload, tuple):
+                data = payload[1]
+                self.send_response(status)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return
+            self._send(status, payload)
+
+        def _shared_get(self):
+            parts = urlsplit(self.path)
+            query = {key: values[0] for key, values in parse_qs(parts.query).items()}
+            self._shared_call(lambda: runner.shared_api.get(parts.path, query))
+
+        def _shared_post(self):
+            data = self._read_json(MAX_SHARED_BODY)
+            if data is None:
+                return
+            parts = urlsplit(self.path)
+            self._shared_call(lambda: runner.shared_api.post(parts.path, data))
+
+        def _shared_put(self):
+            """PUT /shared/chats/<id>/files?name=<имя>: байты файла чата (можно с Content-Encoding: deflate)."""
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                return self._send(400, {"error": "bad length"})
+            if length <= 0 or length > MAX_SHARED_FILE_BODY:
+                self._drain(length)
+                return self._send(413, {"error": "body too large"})
+            body = self.rfile.read(length)
+            deflated = (self.headers.get("Content-Encoding") or "").lower() == "deflate"
+            parts = urlsplit(self.path)
+            query = {key: values[0] for key, values in parse_qs(parts.query).items()}
+            self._shared_call(lambda: runner.shared_api.put_file(parts.path, query, body, deflated))
+
         def _read_json(self, limit):
             try:
                 length = int(self.headers.get("Content-Length", "0"))
@@ -783,13 +850,15 @@ def make_handler(runner: Runner, token: str = ""):
         def do_GET(self):
             if not self._authorized():
                 return
+            if self.path.startswith("/shared/"):
+                return self._shared_get()
             if self.path == "/health":
                 self._send(200, {"ok": True, "isolated": not runner.args.unsafe_local,
                                  "network": runner.args.allow_network or runner.args.network_on_request,
                                  "network_mode": ("always" if runner.args.allow_network else
                                                   "on_request" if runner.args.network_on_request else "off"),
                                  "pdf": True, "files": True, "file_cache": True, "timeout_s": runner.args.timeout,
-                                 "repos": bool(getattr(runner.args, "repos_dir", "")),
+                                 "repos": bool(getattr(runner.args, "repos_dir", "")), "shared_chats": True,
                                  "fetch": runner.network_for(True) != "none"})
             else:
                 self._send(404, {"error": "not found"})
@@ -807,6 +876,8 @@ def make_handler(runner: Runner, token: str = ""):
             """PUT /files/<sha256>: байты файла в кэш; тело может быть сжато (Content-Encoding: deflate)."""
             if not self._authorized():
                 return
+            if self.path.startswith("/shared/"):
+                return self._shared_put()
             match = re.match(r"^/files/([0-9a-f]{64})$", self.path)
             try:
                 length = int(self.headers.get("Content-Length", "0"))
@@ -839,6 +910,8 @@ def make_handler(runner: Runner, token: str = ""):
         def do_POST(self):
             if not self._authorized():
                 return
+            if self.path.startswith("/shared/"):
+                return self._shared_post()
             if self.path == "/run":
                 data = self._read_json(MAX_RUN_BODY)
                 if data is None:
@@ -934,6 +1007,9 @@ def main():
                    help="каталог с git-репозиториями пользователя: монтируется в /repos контейнеров /run ТОЛЬКО на чтение "
                         "(код и bash могут читать историю и файлы, но не менять оригиналы); пусто — не монтируется. "
                         "Можно задать переменной DGX_SANDBOX_REPOS_DIR (удобно для drop-in systemd)")
+    p.add_argument("--shared-dir", default=os.environ.get("DGX_SANDBOX_SHARED_DIR", ""),
+                   help="хранилище общих чатов для вкладки «Общие» приложения (SQLite и файлы по sha256): постоянные данные, не кэш; "
+                        "пусто — <cache-dir>-shared (только для проверок). На DGX задаётся переменной DGX_SANDBOX_SHARED_DIR (drop-in systemd)")
     p.add_argument("--cpus", type=float, default=1.0)
     p.add_argument("--concurrency", type=int, default=2)
     p.add_argument("--allow-network", action="store_true",

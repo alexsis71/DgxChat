@@ -5,7 +5,8 @@
 #   - маршрут POST /image (картинка со страницы для инструмента show_image) добавляется, если его ещё нет;
 #   - маршрут PUT /files/<sha256> (загрузка файла в кэш песочницы; тело до 32MB) добавляется, если его ещё нет;
 #   - маршрут POST /screenshot (снимок публичной страницы для инструмента screenshot_url) добавляется, если его ещё нет;
-#   - ожидание ответа /run поднимается с 35 до 85 с (запуск по просьбе модели может идти до 60 с).
+#   - ожидание ответа /run поднимается с 35 до 85 с (запуск по просьбе модели может идти до 60 с);
+#   - маршрут /shared/* (общие чаты на DGX, вкладка «Общие» приложения) добавляется, если его ещё нет.
 # Запуск на NAS от root:   sudo sh ~/caddy-bundle/caddy-update-files-route.sh
 # Проверка без root и без изменений:   DRY_RUN=1 sh ~/caddy-bundle/caddy-update-files-route.sh
 # Делает резервную копию Caddyfile, проверяет новый конфиг (caddy validate) и только потом делает reload;
@@ -181,6 +182,38 @@ ds888.dscloud.me:8002 {"""
 		path /screenshot
 	}
 """, 1).replace(FALLBACK3, SHOT + FALLBACK3, 1)
+
+# 7. маршрут /shared/* (общие чаты на DGX: вкладка «Общие» приложения; любой метод, тело до 100 МБ: сообщение с картинками и файлы чата)
+if "@sbx_shared" not in out:
+    SCREENSHOT_ANCHOR = """	@sbx_screenshot {
+		method POST
+		path /screenshot
+	}
+"""
+    FALLBACK4 = """	handle {
+		respond "Not found" 404
+	}
+}
+
+ds888.dscloud.me:8002 {"""
+    SHARED = """	handle @sbx_shared {
+		request_body {
+			max_size 100MB
+		}
+		reverse_proxy 10.8.0.10:8020 {
+			header_up Authorization "Bearer {file./var/packages/caddy/var/secrets/dgx-sandbox-token}"
+			transport http {
+				dial_timeout 5s
+				response_header_timeout 120s
+			}
+		}
+	}
+"""
+    for part in (SCREENSHOT_ANCHOR, FALLBACK4):
+        if out.count(part) != 1:
+            sys.exit("не нашёл ровно одно место правки для /shared (Caddyfile изменён?):\n" + part)
+    out = out.replace(SCREENSHOT_ANCHOR, SCREENSHOT_ANCHOR + """	@sbx_shared path /shared/*
+""", 1).replace(FALLBACK4, SHARED + FALLBACK4, 1)
 
 # 6. /run ждёт ответ дольше 35 с: модель может попросить до 60 с на запуск (поле timeout), плюс до 10 с ожидания сессии и запуск
 # контейнера; клиент ждёт 90 с
