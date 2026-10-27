@@ -90,6 +90,28 @@ def check_sessions():
                               "session": sess})
     assert r["stdout"].strip() == "['_cache_a.pkl']", r
 
+    # папка «_…» целиком служебная: файлы внутри живут между запусками, клиенту не отдаются, удаление кодом доходит до сервера
+    sess5 = "77-7777"
+    status, r = call("/run", {"code": "import os; os.makedirs('_tiles/z15', exist_ok=True); "
+                                      "open('_tiles/z15/1_2.png','wb').write(b'tile'); open('map.png','w').write('shown')",
+                              "session": sess5})
+    assert status == 200 and [f["name"] for f in r["files"]] == ["map.png"], r
+    status, r = call("/run", {"code": "print(open('_tiles/z15/1_2.png','rb').read())", "session": sess5})
+    assert status == 200 and "b'tile'" in r["stdout"] and r["files"] == [], r
+    status, r = call("/run", {"code": "open('_tiles/z15/3_4.png','wb').write(b'more')", "session": sess5})
+    status, r = call("/run", {"code": "import os; print(sorted(os.listdir('_tiles/z15')))", "session": sess5})
+    assert "['1_2.png', '3_4.png']" in r["stdout"], r
+    status, r = call("/run", {"code": "import shutil; shutil.rmtree('_tiles')", "session": sess5})
+    status, r = call("/run", {"code": "import os; print(os.path.exists('_tiles'))", "session": sess5})
+    assert r["stdout"].strip() == "False", r
+    # скрытая папка — временная: между запусками не живёт
+    call("/run", {"code": "import os; os.makedirs('.tmp'); open('.tmp/a','w').write('x'); open('_k','w').write('k')", "session": sess5})
+    status, r = call("/run", {"code": "import os; print(os.path.exists('.tmp/a'))", "session": sess5})
+    assert r["stdout"].strip() == "False", r
+    # без сессии файлы папки «_…» возвращаются как обычные
+    status, r = call("/run", {"code": "import os; os.makedirs('_d'); open('_d/x.txt','w').write('x')"})
+    assert [f["name"] for f in r["files"]] == ["_d/x.txt"], r
+
     # обход каталога ограничен 300 файлами, но служебные файлы от этого не теряются
     sess2 = "9-2000"
     call("/run", {"code": "open('_helpers.py','w').write('X = 1\\n')", "session": sess2})

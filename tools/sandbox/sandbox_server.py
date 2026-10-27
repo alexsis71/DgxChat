@@ -88,9 +88,12 @@ MAX_OUTPUT_TOTAL_BYTES = 16 * 1024 * 1024
 MAX_FILE_NAME = 200
 MAX_WALK_FILES = 300
 # Файлы выходят хвостом stdout (после маркера): хвост хранится отдельно, а в счёт «убегающего» вывода не идёт
-# Служебные файлы кода (имя начинается с «_», например _helpers.py, _cache_data.pkl) остаются на сервере в сессии диалога
-# и подкладываются коду в следующих запусках, но клиенту не возвращаются
+# Служебные файлы кода (имя начинается с «_», например _helpers.py, _cache_data.pkl, и всё внутри папок «_…», например _tiles/)
+# остаются на сервере в сессии диалога и подкладываются коду в следующих запусках, но клиенту не возвращаются
 MAX_SERVICE_TOTAL_BYTES = 32 * 1024 * 1024
+# служебных файлов в сессии: корневые «_…» и всё внутри папок «_…» (кэш тайлов, пакеты, промежуточные данные)
+MAX_SERVICE_FILES = 400
+MAX_SERVICE_WALK = 20000
 SESSION_TTL_S = 7 * 24 * 3600
 # Сколько запрос ждёт, пока закончится предыдущий запуск той же сессии (например, брошенный клиентом после «Стоп»);
 # дольше ждать нельзя: ожидание плюс выполнение должны уложиться в таймаут клиента
@@ -149,24 +152,42 @@ else:
     proc = subprocess.run([sys.executable, "-I", "-c", runner], input=req["code"].encode("utf-8"))
 code = proc.returncode if proc.returncode >= 0 else 128 - proc.returncode
 found, skipped, total, seen = [], [], 0, 0
-# Служебные файлы (корень, имя с «_») разбираем отдельно от ограниченного обхода: список present должен быть полным,
-# иначе сервер счёл бы «пропавшими» файлы, до которых обход не дошёл. Лимит считается по всему набору, не только по новым.
+# Служебные файлы (корень с «_» в имени и всё внутри папок «_…») разбираем отдельно от ограниченного обхода: список present
+# должен быть полным, иначе сервер счёл бы «пропавшими» файлы, до которых обход не дошёл. Лимит считается по всему набору.
 svc = []
+walked = 0
 for name in sorted(os.listdir(root)):
-    if name.startswith("_"):
-        try:
-            info = os.lstat(os.path.join(root, name))
-        except OSError:
-            continue
-        if stat.S_ISREG(info.st_mode):
-            svc.append((name, info))
+    if not name.startswith("_") or name == "__pycache__":
+        continue
+    top = os.path.join(root, name)
+    try:
+        info = os.lstat(top)
+    except OSError:
+        continue
+    if stat.S_ISREG(info.st_mode):
+        svc.append((name, info))
+    elif stat.S_ISDIR(info.st_mode) and req.get("session"):
+        # без сессии папка «_…» — обычная папка: её файлы идут пользователю общим обходом
+        for folder, dirs, names in os.walk(top):
+            dirs[:] = sorted(d for d in dirs if d != "__pycache__")
+            for item in sorted(names):
+                walked += 1
+                if walked > %(svcwalk)d:
+                    break
+                path = os.path.join(folder, item)
+                try:
+                    sub = os.lstat(path)
+                except OSError:
+                    continue
+                if stat.S_ISREG(sub.st_mode):
+                    svc.append((os.path.relpath(path, root).replace(os.sep, "/"), sub))
 present = [name for name, info in svc]
 service_total = sum(info.st_size for name, info in svc if before.get(name) == (info.st_size, info.st_mtime_ns))
 svc_found = []
 for name, info in svc:
     if before.get(name) == (info.st_size, info.st_mtime_ns):
         continue
-    if info.st_size > %(file)d or service_total + info.st_size > %(service)d:
+    if info.st_size > %(file)d or service_total + info.st_size > %(service)d or len(svc_found) >= %(svcfiles)d:
         skipped.append({"name": name, "size": info.st_size})
         continue
     service_total += info.st_size
@@ -175,7 +196,8 @@ for name, info in svc:
     svc_found.append({"name": name, "size": len(data), "b64": base64.b64encode(data).decode("ascii")})
 found = list(svc_found)
 for folder, dirs, names in os.walk(root):
-    dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d != "__pycache__")
+    dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d != "__pycache__"
+                     and not (req.get("session") and folder == root and d.startswith("_")))
     for name in sorted(names):
         if name.startswith("."):
             continue
@@ -191,7 +213,7 @@ for folder, dirs, names in os.walk(root):
             continue
         rel = os.path.relpath(path, root).replace(os.sep, "/")
         if "/" not in rel and rel.startswith("_"):
-            continue
+            continue  # служебный файл корня: разобран выше
         if before.get(rel) == (info.st_size, info.st_mtime_ns):
             continue
         if info.st_size > %(file)d or total + info.st_size > %(total)d or len(found) - len(svc_found) >= %(count)d:
@@ -207,7 +229,8 @@ sys.stdout.buffer.write(block.encode("utf-8"))
 sys.stdout.buffer.flush()
 sys.exit(code)
 """ % {"walk": MAX_WALK_FILES, "file": MAX_OUTPUT_FILE_BYTES, "total": MAX_OUTPUT_TOTAL_BYTES,
-       "count": MAX_OUTPUT_FILES, "service": MAX_SERVICE_TOTAL_BYTES}
+       "count": MAX_OUTPUT_FILES, "service": MAX_SERVICE_TOTAL_BYTES, "svcfiles": MAX_SERVICE_FILES,
+       "svcwalk": MAX_SERVICE_WALK}
 
 
 def clip(data: bytes, seen: int = -1, overflow: bool = False) -> str:
@@ -234,12 +257,13 @@ def safe_file_name(name):
 
 
 def is_service_name(name):
-    """Служебный файл кода: в корне рабочего каталога, имя начинается с «_»."""
-    return isinstance(name, str) and "/" not in name and name.startswith("_")
+    """Служебный файл кода: корень с именем «_…» или внутри папки «_…» (путь без «..»)."""
+    return (isinstance(name, str) and safe_file_name(name) == name and name.startswith("_")
+            and not name.endswith(".part") and not any(part.startswith(".") for part in name.split("/")))
 
 
 class SessionStore:
-    """Служебные файлы кода по сессиям диалогов: каталог на сессию, только файлы корня с именем «_…».
+    """Служебные файлы кода по сессиям диалогов: каталог на сессию; файлы корня «_…» и всё внутри папок «_…».
 
     Живут между запусками, клиенту не отдаются. Лишнее убирается по давности: старше SESSION_TTL_S и сверх лимита."""
 
@@ -260,10 +284,13 @@ class SessionStore:
         with self.lock:
             if not folder.is_dir():
                 return result
-            for entry in sorted(folder.iterdir()):
-                if entry.is_file() and is_service_name(entry.name) and not entry.name.endswith(".part"):
+            for entry in sorted(folder.rglob("*")):
+                if entry.is_symlink() or not entry.is_file():
+                    continue
+                rel = entry.relative_to(folder).as_posix()
+                if is_service_name(rel):
                     try:
-                        result.append({"name": entry.name, "b64": base64.b64encode(entry.read_bytes()).decode("ascii")})
+                        result.append({"name": rel, "b64": base64.b64encode(entry.read_bytes()).decode("ascii")})
                     except OSError:
                         continue
             try:
@@ -279,16 +306,24 @@ class SessionStore:
         with self.lock:
             folder.mkdir(parents=True, exist_ok=True)
             keep = set(present or []) | {c["name"] for c in changed}
-            for entry in folder.iterdir():
-                if entry.is_file() and entry.name not in keep:
+            for entry in folder.rglob("*"):
+                if entry.is_file() and not entry.name.endswith(".part") and entry.relative_to(folder).as_posix() not in keep:
                     entry.unlink(missing_ok=True)
+            # опустевшие папки убираем, глубокие первыми
+            for entry in sorted((e for e in folder.rglob("*") if e.is_dir()), key=lambda e: len(e.parts), reverse=True):
+                try:
+                    entry.rmdir()
+                except OSError:
+                    pass
             for item in changed:
                 name = item["name"]
                 if not is_service_name(name):
                     continue
-                tmp = folder / (name + "." + uuid.uuid4().hex[:8] + ".part")
+                target = folder / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                tmp = target.with_name(target.name + "." + uuid.uuid4().hex[:8] + ".part")
                 tmp.write_bytes(base64.b64decode(item["b64"]))
-                os.replace(tmp, folder / name)
+                os.replace(tmp, target)
             try:
                 os.utime(folder)
             except OSError:
@@ -303,10 +338,12 @@ class SessionStore:
                 if not folder.is_dir():
                     continue
                 size = 0
-                for entry in folder.iterdir():
+                for entry in folder.rglob("*"):
                     try:
                         info = entry.stat()
                     except OSError:
+                        continue
+                    if entry.is_dir():
                         continue
                     if entry.name.endswith(".part") and now - info.st_mtime > 3600:
                         entry.unlink(missing_ok=True)
@@ -666,7 +703,8 @@ class Runner:
                 # служебные файлы прошлых запусков диалога; одноимённый файл из запроса главнее
                 taken = {f["name"] for f in files}
                 files += [f for f in self.sessions.load(session) if f["name"] not in taken]
-            request = json.dumps({"code": code, "files": files, "nonce": nonce, "shell": bool(shell)}).encode("utf-8")
+            request = json.dumps({"code": code, "files": files, "nonce": nonce, "shell": bool(shell),
+                                  "session": bool(session)}).encode("utf-8")
             # Таймаут по умолчанию — из аргументов сервера; просьба модели может его только увеличить, до MAX_RUN_TIMEOUT
             limit_s = self.args.timeout
             if timeout is not None:
