@@ -107,6 +107,9 @@ class SharedStore:
         # ревизия чата: растёт при каждом изменении журнала (число сообщений не годится: после удаления и добавления оно совпадает)
         if "revision" not in [row["name"] for row in self.db.execute("PRAGMA table_info(chats)")]:
             self.db.execute("ALTER TABLE chats ADD COLUMN revision INTEGER NOT NULL DEFAULT 0")
+        # ревизия, которую дало добавление этого сообщения: повтор отправки возвращает её, а не текущую
+        if "revision" not in [row["name"] for row in self.db.execute("PRAGMA table_info(messages)")]:
+            self.db.execute("ALTER TABLE messages ADD COLUMN revision INTEGER NOT NULL DEFAULT 0")
 
     # ------------------------------------------------------------------------------------------------ вспомогательное
     @staticmethod
@@ -229,10 +232,11 @@ class SharedStore:
             self._chat(chat_id)
             if client_id is not None:
                 # повторная отправка того же сообщения (обрыв ответа) не создаёт дубль
-                row = self.db.execute("SELECT seq FROM messages WHERE chat_id = ? AND client_msg_id = ?",
+                row = self.db.execute("SELECT seq, revision FROM messages WHERE chat_id = ? AND client_msg_id = ?",
                                       (chat_id, client_id)).fetchone()
                 if row is not None:
-                    return {"seq": row["seq"], "revision": self._chat(chat_id)["revision"], "duplicate": True}
+                    # ревизия самой операции, а не чата: чужие изменения после неё клиент не читал
+                    return {"seq": row["seq"], "revision": row["revision"], "duplicate": True}
             self._check_expected(chat_id, expected)
             for file_id in file_ids:
                 row = self.db.execute("SELECT 1 FROM files WHERE id = ? AND chat_id = ? AND message_id IS NULL",
@@ -242,19 +246,20 @@ class SharedStore:
             self.db.execute("BEGIN")
             try:
                 seq = self._last_seq(chat_id) + 1
+                new_revision = self._chat(chat_id)["revision"] + 1
                 cursor = self.db.execute(
                     "INSERT INTO messages (chat_id, seq, client_msg_id, role, content, created_at, image_base64, doc_name, doc_text, "
-                    "file_name, file_base64, ref_base64) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "file_name, file_base64, ref_base64, revision) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (chat_id, seq, client_id, role, content, now, fields["image_base64"], fields["doc_name"], fields["doc_text"],
-                     fields["file_name"], fields["file_base64"], fields["ref_base64"]))
+                     fields["file_name"], fields["file_base64"], fields["ref_base64"], new_revision))
                 for file_id in file_ids:
                     self.db.execute("UPDATE files SET message_id = ? WHERE id = ?", (cursor.lastrowid, file_id))
-                self.db.execute("UPDATE chats SET updated_at = ?, revision = revision + 1 WHERE id = ?", (now, chat_id))
+                self.db.execute("UPDATE chats SET updated_at = ?, revision = ? WHERE id = ?", (now, new_revision, chat_id))
                 self.db.execute("COMMIT")
             except Exception:
                 self.db.execute("ROLLBACK")
                 raise
-        return {"seq": seq, "revision": self._chat(chat_id)["revision"]}
+            return {"seq": seq, "revision": new_revision}
 
     def _check_expected(self, chat_id, expected):
         if expected is not None:

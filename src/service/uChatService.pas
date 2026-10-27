@@ -71,6 +71,14 @@ type
     OnDone: TChatDoneProc;
   end;
 
+  /// <summary>Тексты загруженных скиллов (пустой — такого скилла нет). Потокобезопасен: им пользуется рабочий поток запроса.</summary>
+  ISkillCache = interface
+    ['{B4E1D7A2-93C5-4F08-A61E-5D2C8F70B193}']
+    function TryGet(const AName: string; out ABody: string): Boolean;
+    procedure Put(const AName, ABody: string);
+    procedure Clear;
+  end;
+
   /// <summary>Хранит текущий диалог, пишет его в репозиторий и гоняет запросы в фоне;
   /// все колбэки приходят в главном потоке.</summary>
   TChatService = class
@@ -81,7 +89,7 @@ type
     FLocalRepository: IChatRepository;
     FSharedRepository: IChatRepository;
     /// <summary>Тексты скиллов, уже загруженных в этой работе приложения (пустой — такого скилла нет). Главный поток.</summary>
-    FSkillCache: TDictionary<string, string>;
+    FSkillCache: ISkillCache;
     FHistory: TList<TChatMessage>;
     FActive: TChatRequest;
     FConversationId: Int64;
@@ -115,8 +123,8 @@ type
     function PickRepository(AId: Int64): IChatRepository;
     /// <summary>В общем чате другое устройство могло добавить сообщения: пусто — всё актуально, иначе текст ошибки.</summary>
     function SharedStaleError: string;
-    /// <summary>Тексты скиллов, вызванных в диалоге словом /имя (новые первыми), для системного промпта; главный поток.</summary>
-    function CollectSkills(const AStore: ISkillStore): string;
+    /// <summary>Имена скиллов, вызванных в диалоге словом /имя (новые первыми), и имя из последнего сообщения; без сети.</summary>
+    function CollectSkillNames(out ACurrent: string): TArray<string>;
     function GetBusy: Boolean;
     /// <summary>Идемпотентно завершает запрос: сохраняет ответ, освобождает «занято», уведомляет интерфейс.</summary>
     procedure CompleteRequest(ARequest: TChatRequest; AFinish: TChatFinish; const AError: string);
@@ -521,6 +529,92 @@ begin
   ABody := Trim(ABody);
 end;
 
+type
+  TSkillCache = class(TInterfacedObject, ISkillCache)
+  private
+    FLock: TCriticalSection;
+    FItems: TDictionary<string, string>;
+  public
+    constructor Create;
+    destructor Destroy; override;
+    function TryGet(const AName: string; out ABody: string): Boolean;
+    procedure Put(const AName, ABody: string);
+    procedure Clear;
+  end;
+
+constructor TSkillCache.Create;
+begin
+  inherited Create;
+  FLock := TCriticalSection.Create;
+  FItems := TDictionary<string, string>.Create;
+end;
+
+destructor TSkillCache.Destroy;
+begin
+  FItems.Free;
+  FLock.Free;
+  inherited;
+end;
+
+function TSkillCache.TryGet(const AName: string; out ABody: string): Boolean;
+begin
+  FLock.Enter;
+  try
+    Result := FItems.TryGetValue(AName, ABody);
+  finally
+    FLock.Leave;
+  end;
+end;
+
+procedure TSkillCache.Put(const AName, ABody: string);
+begin
+  FLock.Enter;
+  try
+    FItems.AddOrSetValue(AName, ABody);
+  finally
+    FLock.Leave;
+  end;
+end;
+
+procedure TSkillCache.Clear;
+begin
+  FLock.Enter;
+  try
+    FItems.Clear;
+  finally
+    FLock.Leave;
+  end;
+end;
+
+/// <summary>Рабочий поток: тексты вызванных скиллов для системного промпта. Скилл текущего сообщения читается с сервера
+/// заново (его могли поправить), ранние берутся из памяти. Сеть здесь, а не в главном потоке: при недоступном DGX
+/// интерфейс не замирает.</summary>
+function BuildSkillNote(const AStore: ISkillStore; const ACache: ISkillCache; const ANames: TArray<string>;
+  const ACurrent: string): string;
+var
+  LName, LBody: string;
+begin
+  Result := '';
+  for LName in ANames do
+  begin
+    if (LName = ACurrent) or not ACache.TryGet(LName, LBody) then
+    begin
+      LBody := '';
+      try
+        if not AStore.LoadSkill(LName, LBody) then
+          LBody := '';
+        ACache.Put(LName, LBody);
+      except
+        LBody := '';
+      end;
+    end;
+    if LBody <> '' then
+      Result := Result + sLineBreak + sLineBreak + '### /' + LName + sLineBreak + LBody
+    else if LName = ACurrent then
+      Result := Result + sLineBreak + sLineBreak + Format(SSkillMissing, [LName]);
+  end;
+end;
+
 constructor TChatService.Create(const ASettingsStore: ISettingsStore;
   const ARepository: IChatRepository; const ASharedRepository: IChatRepository);
 begin
@@ -530,7 +624,7 @@ begin
   FLocalRepository := ARepository;
   FSharedRepository := ASharedRepository;
   FHistory := TList<TChatMessage>.Create;
-  FSkillCache := TDictionary<string, string>.Create;
+  FSkillCache := TSkillCache.Create;
   FPendingFiles := TList<TSandboxFile>.Create;
   FNetworkGrant := TNetworkGrant.Create;
   FLife := TLifetime.Create;
@@ -542,7 +636,6 @@ begin
   FLife.Kill;
   FNetworkGrant.Free;
   FPendingFiles.Free;
-  FSkillCache.Free;
   FHistory.Free;
   inherited;
 end;
@@ -749,49 +842,28 @@ begin
     Result := FLocalRepository;
 end;
 
-function TChatService.CollectSkills(const AStore: ISkillStore): string;
+function TChatService.CollectSkillNames(out ACurrent: string): TArray<string>;
 const
   MAX_SKILLS = 3;
 var
   LNames: TList<string>;
-  LName, LCurrent, LBody: string;
+  LName: string;
   LIndex: Integer;
 begin
-  Result := '';
-  if AStore = nil then
-    Exit;
+  ACurrent := '';
   LNames := TList<string>.Create;
   try
-    LCurrent := '';
     // новые вызовы первыми: при лимите остаются самые свежие скиллы
     for LIndex := FHistory.Count - 1 downto 0 do
       if FHistory[LIndex].Role = crUser then
       begin
         LName := SkillCommandName(FHistory[LIndex].Content);
         if LIndex = FHistory.Count - 1 then
-          LCurrent := LName;
+          ACurrent := LName;
         if (LName <> '') and not LNames.Contains(LName) and (LNames.Count < MAX_SKILLS) then
           LNames.Add(LName);
       end;
-    for LName in LNames do
-    begin
-      // скилл текущего сообщения читаем заново: его могли поправить, а ранние берём из памяти
-      if (LName = LCurrent) or not FSkillCache.TryGetValue(LName, LBody) then
-      begin
-        LBody := '';
-        try
-          if not AStore.LoadSkill(LName, LBody) then
-            LBody := '';
-          FSkillCache.AddOrSetValue(LName, LBody);
-        except
-          LBody := '';
-        end;
-      end;
-      if LBody <> '' then
-        Result := Result + sLineBreak + sLineBreak + '### /' + LName + sLineBreak + LBody
-      else if LName = LCurrent then
-        Result := Result + sLineBreak + sLineBreak + Format(SSkillMissing, [LName]);
-    end;
+    Result := LNames.ToArray;
   finally
     LNames.Free;
   end;
@@ -1563,6 +1635,9 @@ var
   LUserMessage: TChatMessage;
   LSkillStore: ISkillStore;
   LSkillNote: string;
+  LSkillNames: TArray<string>;
+  LSkillCurrent: string;
+  LSkillCache: ISkillCache;
   LIndex: Integer;
   LImageCount: Integer;
   LDocCount: Integer;
@@ -1730,12 +1805,13 @@ begin
     LSystemPrompt := Trim(LSystemPrompt + sLineBreak + sLineBreak + SCodeReuseGuide);
   // Скиллы (/имя): тексты вызванных скиллов и подсказка про save_skill
   LSkillStore := nil;
+  LSkillNames := nil;
+  LSkillCurrent := '';
+  LSkillCache := FSkillCache;
   Supports(FSharedRepository, ISkillStore, LSkillStore);
   if LSkillStore <> nil then
   begin
-    LSkillNote := CollectSkills(LSkillStore);
-    if LSkillNote <> '' then
-      LSystemPrompt := Trim(LSystemPrompt + sLineBreak + sLineBreak + SSkillIntro + LSkillNote);
+    LSkillNames := CollectSkillNames(LSkillCurrent);
     LSystemPrompt := Trim(LSystemPrompt + sLineBreak + sLineBreak + SSkillSaveGuide);
   end;
   if LSystemPrompt <> '' then
@@ -1816,6 +1892,7 @@ begin
       LSkillError: string;
       LSkillOverwrite: Boolean;
       LSkillCount: Integer;
+      LSkillTries: Integer;
     begin
       LFinish := cfAborted;
       LError := '';
@@ -1887,8 +1964,18 @@ begin
                 LRequest.OnStatus(AStatus);
               end);
           end);
+        if (LSkillStore <> nil) and (Length(LSkillNames) > 0) then
+        begin
+          LSkillNote := BuildSkillNote(LSkillStore, LSkillCache, LSkillNames, LSkillCurrent);
+          if LSkillNote <> '' then
+            if (Length(LMessages) > 0) and (LMessages[0].Role = crSystem) then
+              LMessages[0].Content := LMessages[0].Content + sLineBreak + sLineBreak + SSkillIntro + LSkillNote
+            else
+              LMessages := [TChatMessage.Create(crSystem, SSkillIntro + LSkillNote)] + LMessages;
+        end;
         LPdfCount := 0;
         LSkillCount := 0;
+        LSkillTries := 0;
         LFetchCount := 0;
         LShowCount := 0;
         LShotCount := 0;
@@ -2142,20 +2229,18 @@ begin
                   LToolText := SSkillBad
                 else if LSkillCount >= 1 then
                   LToolText := 'Скилл уже сохранён в этом запросе. Не вызывай инструмент повторно.'
+                else if LSkillTries >= 3 then
+                  LToolText := 'Слишком много неудачных попыток сохранить скилл. Скажи пользователю, что не получилось.'
                 else
                 begin
-                  Inc(LSkillCount);
+                  Inc(LSkillTries);
                   LSkillError := LSkillStore.SaveSkill(LSkillName, LSkillDescription, LSkillBody, LSkillOverwrite);
                   if LSkillError = '' then
                   begin
+                    Inc(LSkillCount);
                     LToolText := Format(SSkillSaved, [LSkillName]);
-                    // сохранённый текст заменяет прежний в памяти: она трогается только в главном потоке
-                    TThread.Queue(nil,
-                      procedure
-                      begin
-                        if LLife.Alive then
-                          FSkillCache.Clear;
-                      end);
+                    // сохранённый текст заменяет прежний в памяти
+                    LSkillCache.Clear;
                   end
                   else
                     LToolText := SSkillFailed + LSkillError;

@@ -160,6 +160,18 @@ def main():
         assert call("POST", f"/shared/files/{f1['id']}/delete_unlinked", {})[1]["deleted"] == 0, "привязанный файл не удаляется"
         assert call("GET", f"/shared/files/{f1['id']}")[0] == 200
 
+        # потерянное подтверждение: повтор получает ревизию своей операции, а не чата
+        status, cur = call("GET", f"/shared/chats/{chat_id}")
+        dup = dict(message(1, "вопрос A"), client_msg_id="retry-1", expected_revision=cur["revision"])
+        status, first = call("POST", f"/shared/chats/{chat_id}/messages", dup)
+        assert status == 200 and first["revision"] == cur["revision"] + 1, first
+        assert call("POST", f"/shared/chats/{chat_id}/update_last_user",
+                    {"content": "правка B", "expected_revision": first["revision"], "drop_after": 0})[0] == 200
+        status, again = call("POST", f"/shared/chats/{chat_id}/messages", dup)
+        assert status == 200 and again.get("duplicate") and again["revision"] == first["revision"], again
+        assert call("POST", f"/shared/chats/{chat_id}/messages",
+                    dict(message(2, "ответ на старый"), expected_revision=again["revision"]))[0] == 409
+
         # скиллы
         assert call("GET", "/shared/skills")[1]["skills"] == []
         status, r = call("POST", "/shared/skills/route", {"description": "Маршрут между городами", "body": "1. Возьми расстояние с сайта А.\n2. Сверь с сайтом Б."})
