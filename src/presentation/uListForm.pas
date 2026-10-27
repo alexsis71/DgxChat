@@ -367,10 +367,8 @@ begin
   LColumn.Align := TAlignLayout.Client;
   LColumn.HitTest := False;
   LColumn.Margins.Rect := TRectF.Create(14, 8, 8, 8);
-  if LHasAction then
-    LColumn.Margins.Right := DELETE_WIDTH * 2
-  else if FCanDelete then
-    LColumn.Margins.Right := DELETE_WIDTH;
+  // Значки справа выровнены по правому краю строки и сами вычитаются из области колонки: запас под них здесь не нужен
+  // (иначе ширина вычитается дважды и название обрезается на трети строки)
 
   LCaption := CreateText(LColumn, AEntry.Caption, 15, clrText, TTextAlign.Leading);
   LCaption.Align := TAlignLayout.Top;
