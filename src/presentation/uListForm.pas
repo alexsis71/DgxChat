@@ -359,8 +359,9 @@ begin
   else
     LRow := CreateRect(FScroll, clrPanel, clrLine, 10);
   FRows.Add(LRow);
-  LRow.Align := TAlignLayout.Top;
+  // Позиция раньше выравнивания: после показа окна строка с позицией 0 вставала выше уже добавленных, и список шёл задом наперёд
   LRow.Position.Y := FRowCount;
+  LRow.Align := TAlignLayout.Top;
   // Длинное пояснение переносится на вторую строку: строке нужна высота побольше
   if Length(AEntry.Sub) > SUB_WRAP_CHARS then
     LRow.Height := ROW_HEIGHT_WRAP
