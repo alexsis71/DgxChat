@@ -1761,7 +1761,11 @@ begin
           if LClosed then
             ShowToast(LText)
           else
+          begin
+            // значок строки на время копирования был «…»: возвращаем его
+            LList.Reload;
             LList.ShowStatus(LText);
+          end;
         end);
     end);
 

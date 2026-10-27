@@ -75,6 +75,8 @@ type
       const ARefreshCaption: string; const AOnRowAction: TProc<string>);
     /// <summary>Короткое сообщение под вкладками (итог копирования, ошибка); пустая строка скрывает его.</summary>
     procedure ShowStatus(const AText: string);
+    /// <summary>Перечитывает текущую вкладку (например, после действия над строкой, чтобы вернуть значок на место).</summary>
+    procedure Reload;
     procedure Setup(const ATitle: string; const AEntries: TArray<TListEntry>;
       ACanDelete: Boolean; const AActionCaption: string; const AOnDelete: TProc<string>);
     property SelectedKey: string read FSelectedKey;
@@ -216,6 +218,11 @@ begin
   SelectTab(0);
 end;
 
+procedure TfrmList.Reload;
+begin
+  LoadCurrent;
+end;
+
 procedure TfrmList.ShowStatus(const AText: string);
 begin
   if FStatus = nil then
@@ -266,6 +273,8 @@ begin
     LRow.Free;
   FRows.Clear;
   FRowCount := 0;
+  // Новый список всегда с начала: иначе остаётся прежняя прокрутка и сверху видны не первые строки
+  FScroll.ViewportPosition := TPointF.Create(0, 0);
   if (AError <> '') or (Length(AEntries) = 0) then
   begin
     if AError <> '' then
