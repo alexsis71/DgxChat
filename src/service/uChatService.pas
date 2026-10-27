@@ -113,6 +113,12 @@ type
     /// <summary>Последнее присвоенное моделью название текущего диалога: подсказка для следующего пересчёта.</summary>
     FAutoTitle: string;
     FOnFilesCreated: TFilesCreatedProc;
+    /// <summary>Ответ оборван ошибкой связи, начало сохранено: диалог и число сообщений в нём, чтобы любое изменение
+    /// отменило возможность продолжить.</summary>
+    FInterruptedConv: Int64;
+    FInterruptedCount: Integer;
+    /// <summary>Начало оборванного ответа, которое дописывает ближайший запрос (см. ContinueAnswer).</summary>
+    FContinuePrefix: string;
     procedure StartRequest(const AText, AImage, AThinkingOverride: string; AAddUser: Boolean;
       const AOnDelta, AOnReasoning, AOnStatus: TChatDeltaProc; const AOnDone: TChatDoneProc;
       const AOnImage: TGeneratedImageProc; const AOnProgress: TImageProgressProc;
@@ -176,6 +182,10 @@ type
     function CanRetry: Boolean;
     /// <summary>Можно ли перегенерировать последний ответ: он есть, и у него есть вопрос пользователя.</summary>
     function CanRegenerate: Boolean;
+    /// <summary>Можно ли дописать оборванный ответ: он сохранён неполным после сбоя связи и после него ничего не менялось.</summary>
+    function CanContinue: Boolean;
+    /// <summary>Текст оборванного ответа (пусто, если продолжать нечего).</summary>
+    function InterruptedText: string;
     /// <summary>Можно ли изменить последний вопрос пользователя.</summary>
     function CanEditLast: Boolean;
     function LastUserText: string;
@@ -187,6 +197,10 @@ type
     procedure Retry(const AOnDelta, AOnReasoning, AOnStatus: TChatDeltaProc; const AOnDone: TChatDoneProc;
       const AThinkingOverride: string = ''; const AOnImage: TGeneratedImageProc = nil;
       const AOnProgress: TImageProgressProc = nil; const AOnFile: TGeneratedFileProc = nil);
+    /// <summary>Дописывает оборванный ответ: модель продолжает с того места, где он закончился; новый текст добавляется к сохранённому.</summary>
+    procedure ContinueAnswer(const AOnDelta, AOnReasoning, AOnStatus: TChatDeltaProc; const AOnDone: TChatDoneProc;
+      const AOnImage: TGeneratedImageProc = nil; const AOnProgress: TImageProgressProc = nil;
+      const AOnFile: TGeneratedFileProc = nil);
     /// <summary>«Стоп»: ответ завершается сразу, а недокачанный HTTP-запрос доживает в фоне.</summary>
     procedure Cancel;
     procedure NewConversation;
@@ -278,6 +292,7 @@ resourcestring
   SNetworkWaiting = 'Жду вашего решения про интернет…';
   SNetworkDenied = 'Пользователь не разрешил доступ в интернет, код не запускался. Перепиши решение без сети или объясни, что без интернета задача невыполнима.';
   SCodeOff = 'Выполнение кода выключено в приложении. Скажи пользователю, что его можно включить кнопкой «Код».';
+  SNothingToContinue = 'Нечего продолжать.';
   SCodeLimit = 'Лимит запусков кода исчерпан. Ответь по уже полученным результатам и скажи пользователю, что работу ' +
     'можно продолжить следующим сообщением: файлы и служебные данные диалога сохранятся.';
   SCodeBudget = '[Запуск кода %d из %d в этом ответе. Проверки и загрузки нескольких адресов объединяй в один запуск.]';
@@ -632,6 +647,7 @@ begin
   FRepository := ARepository;
   FLocalRepository := ARepository;
   FSharedRepository := ASharedRepository;
+  FInterruptedCount := -1;
   FHistory := TList<TChatMessage>.Create;
   FSkillCache := TSkillCache.Create;
   FPendingFiles := TList<TSandboxFile>.Create;
@@ -659,10 +675,13 @@ var
   LError: string;
   LMessage: TChatMessage;
   LRun: TChatRunInfo;
+  LSaved: Boolean;
 begin
   if ARequest.Finalized then
     Exit;
   ARequest.Finalized := True;
+  LSaved := False;
+  FInterruptedCount := -1;
   if FActive = ARequest then
     FActive := nil;
   // Открытый вопрос про интернет теряет силу вместе с запросом: билет закрывается отказом, окно убирается
@@ -706,6 +725,7 @@ begin
       if not ARequest.Detached then
         FHistory.Add(LMessage);
       ARequest.Repository.AddMessage(ARequest.ConversationId, LMessage);
+      LSaved := not ARequest.Detached;
     except
       on E: Exception do
       begin
@@ -719,6 +739,14 @@ begin
         end;
       end;
     end;
+  end;
+
+  // Ответ оборван сбоем связи, а его начало сохранено: его можно дописать (кнопка «Продолжить»)
+  if LSaved and (AError <> '') and (ARequest.Reply <> '') and (ARequest.ImageBase64 = '') and
+    (ARequest.FileBase64 = '') and (Length(ARequest.Files) = 0) then
+  begin
+    FInterruptedConv := ARequest.ConversationId;
+    FInterruptedCount := FHistory.Count;
   end;
 
   // После каждого ответа: название по смыслу вместо обрезка первого вопроса, смысл может уточняться
@@ -1256,6 +1284,55 @@ begin
     Result := not ((FHistory.Last.ImageBase64 = '') and FHistory.Last.Content.StartsWith(PHOTO_MARK));
 end;
 
+function TChatService.CanContinue: Boolean;
+begin
+  Result := (FActive = nil) and (FInterruptedCount >= 0) and (FConversationId <> 0) and
+    (FConversationId = FInterruptedConv) and (FHistory.Count = FInterruptedCount) and (FHistory.Count > 0) and
+    (FHistory.Last.Role = crAssistant) and (FHistory.Last.ImageBase64 = '') and (FHistory.Last.FileBase64 = '') and
+    (Length(FHistory.Last.Files) = 0) and (FHistory.Last.Content <> '');
+end;
+
+function TChatService.InterruptedText: string;
+begin
+  if CanContinue then
+    Result := FHistory.Last.Content
+  else
+    Result := '';
+end;
+
+procedure TChatService.ContinueAnswer(const AOnDelta, AOnReasoning, AOnStatus: TChatDeltaProc;
+  const AOnDone: TChatDoneProc; const AOnImage: TGeneratedImageProc; const AOnProgress: TImageProgressProc;
+  const AOnFile: TGeneratedFileProc);
+var
+  LStale: string;
+  LPrefix: string;
+begin
+  LStale := SharedStaleError;
+  if LStale <> '' then
+  begin
+    AOnDone(cfAborted, LStale);
+    Exit;
+  end;
+  if not CanContinue then
+  begin
+    AOnDone(cfAborted, SNothingToContinue);
+    Exit;
+  end;
+  LPrefix := FHistory.Last.Content;
+  // Начало ответа убираем из истории и базы: после дописывания оно сохранится заново целиком, одним сообщением
+  try
+    TrimLastAssistant;
+  except
+    on E: Exception do
+    begin
+      AOnDone(cfAborted, E.Message);
+      Exit;
+    end;
+  end;
+  FContinuePrefix := LPrefix;
+  StartRequest(FHistory.Last.Content, '', '', False, AOnDelta, AOnReasoning, AOnStatus, AOnDone, AOnImage, AOnProgress, AOnFile);
+end;
+
 function TChatService.LastUserIndex: Integer;
 begin
   Result := FHistory.Count - 1;
@@ -1648,6 +1725,8 @@ var
   LSkillNames: TArray<string>;
   LSkillCurrent: string;
   LSkillCache: ISkillCache;
+  LOpenClient: TOpenAiChatClient;
+  LContinuePrefix: string;
   LIndex: Integer;
   LImageCount: Integer;
   LDocCount: Integer;
@@ -1691,7 +1770,12 @@ begin
     // Уровень размышлений только для этого запроса; сохранённая настройка не меняется
     if AThinkingOverride <> '' then
       LSettings.ThinkingLevel := AThinkingOverride;
-    LClient := TOpenAiChatClient.Create(LSettings);
+    // Продолжение оборванного ответа: начало передаёт ContinueAnswer, здесь оно забирается один раз
+    LContinuePrefix := FContinuePrefix;
+    FContinuePrefix := '';
+    LOpenClient := TOpenAiChatClient.Create(LSettings);
+    LOpenClient.ContinueFinal := LContinuePrefix <> '';
+    LClient := LOpenClient;
     LSearch := TSearxSearch.Create(LSettings);
     LImages := TSdImageClient.Create(LSettings);
     LSandbox := TSandboxClient.Create(LSettings);
@@ -1775,6 +1859,9 @@ begin
   if LReference = '' then
     LReference := FHistory.Last.ImageBase64;
   LMessages := FHistory.ToArray;
+  // Дописываемый ответ идёт последним сообщением ассистента: сервер продолжит его, а не начнёт новый
+  if LContinuePrefix <> '' then
+    LMessages := LMessages + [TChatMessage.Create(crAssistant, LContinuePrefix)];
   // Оставляем картинки только у последних сообщений
   LImageCount := 0;
   for LIndex := High(LMessages) downto 0 do
@@ -1828,6 +1915,8 @@ begin
     LMessages := [TChatMessage.Create(crSystem, LSystemPrompt)] + LMessages;
 
   LRequest := TChatRequest.Create;
+  // Сохранится начало плюс дописанное
+  LRequest.Reply := LContinuePrefix;
   LRequest.Client := LClient;
   LRequest.Search := LSearch;
   LRequest.Images := LImages;
@@ -2012,7 +2101,8 @@ begin
           while True do
           begin
             // После MAX_TOOL_ROUNDS кругов поиска инструменты больше не объявляются — модель обязана ответить.
-            LFinish := LClient.StreamChat(LMessages, LDelta, LReasoning, LRound < MAX_TOOL_ROUNDS, LCalls);
+            LFinish := LClient.StreamChat(LMessages, LDelta, LReasoning,
+              (LRound < MAX_TOOL_ROUNDS) and (LContinuePrefix = ''), LCalls);
             // Когда инструменты уже не объявлялись, вызовы игнорируем: цикл обязан закончиться.
             if (LFinish <> cfToolCalls) or (Length(LCalls) = 0) or (LRound >= MAX_TOOL_ROUNDS) then
             begin

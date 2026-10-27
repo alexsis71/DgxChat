@@ -48,6 +48,7 @@ type
     FStreamError: string;
     FUsageTokens: Integer;
     FTotalTokens: Integer;
+    FContinueFinal: Boolean;
     FToolIds: TArray<string>;
     FToolNames: TArray<string>;
     FToolArgs: TArray<string>;
@@ -69,6 +70,9 @@ type
     procedure Cancel;
     function IsCancelled: Boolean;
     function CompletionTokens: Integer;
+    /// <summary>Последнее сообщение истории — начало ответа ассистента, и модель должна дописать его (продолжение оборванного
+    /// ответа): сервер продолжает с этого места, размышления выключены, инструменты не объявляются.</summary>
+    property ContinueFinal: Boolean read FContinueFinal write FContinueFinal;
   end;
 
 implementation
@@ -389,7 +393,7 @@ begin
     LBody.AddPair('stream_options', LStreamOptions);
     // qwen3.8-flash-next: уровни low | medium | xhigh (high -> xhigh); выключение — через
     // chat_template_kwargs.enable_thinking=false.
-    if SameText(FSettings.ThinkingLevel, 'off') then
+    if FContinueFinal or SameText(FSettings.ThinkingLevel, 'off') then
     begin
       LKwargs := TJSONObject.Create;
       LKwargs.AddPair('enable_thinking', TJSONBool.Create(False));
@@ -397,6 +401,12 @@ begin
     end
     else if FSettings.ThinkingLevel <> '' then
       LBody.AddPair('reasoning_effort', FSettings.ThinkingLevel);
+    if FContinueFinal then
+    begin
+      // vLLM: продолжить последнее сообщение ассистента, а не открывать новый ход
+      LBody.AddPair('continue_final_message', TJSONBool.Create(True));
+      LBody.AddPair('add_generation_prompt', TJSONBool.Create(False));
+    end;
     if AAllowTools then
     begin
       if FSettings.SearchEnabled then

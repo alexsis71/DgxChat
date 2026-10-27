@@ -117,7 +117,7 @@ type
     procedure UpdateSendCaption;
     procedure InputChanged(Sender: TObject);
     procedure StartRequest(const AText: string; ARetry: Boolean; const AImage: string = '';
-      const AThinkingOverride: string = '');
+      const AThinkingOverride: string = ''; AContinue: Boolean = False);
     procedure HideKeyboard;
     procedure OpenImage(const ABase64: string);
     procedure UseImage(const ABase64: string; AEdit: Boolean);
@@ -193,6 +193,7 @@ resourcestring
   SSend = 'Отправить';
   SStop = 'Стоп';
   SRetry = 'Повторить';
+  SContinue = 'Продолжить';
   SPhoto = '+';
   SPhotoTitle = 'Вложение к вопросу';
   SPdfAttach = 'Прикрепить PDF';
@@ -715,6 +716,9 @@ begin
     ButtonText(FBtnSend).Text := SSendEdit
   // «Повторить» вместо «Отправить», когда последний вопрос остался без ответа и поле пустое
   else if (Trim(FInput.Text) = '') and (FPendingImage = '') and (FService <> nil) and (FService.DocumentName = '') and
+    (FService.PendingFileCount = 0) and FService.CanContinue then
+    ButtonText(FBtnSend).Text := SContinue
+  else if (Trim(FInput.Text) = '') and (FPendingImage = '') and (FService <> nil) and (FService.DocumentName = '') and
     (FService.PendingFileCount = 0) and FService.CanRetry then
     ButtonText(FBtnSend).Text := SRetry
   else
@@ -861,8 +865,10 @@ begin
   LHasAttachment := (FPendingImage <> '') or (FService.DocumentName <> '') or (FService.PendingFileCount > 0);
   if (LText = '') and not LHasAttachment then
   begin
-    // пустое поле + «Повторить»
-    if FService.CanRetry then
+    // пустое поле + «Продолжить» (оборванный ответ) или «Повторить»
+    if FService.CanContinue then
+      StartRequest('', False, '', '', True)
+    else if FService.CanRetry then
       StartRequest('', True);
     Exit;
   end;
@@ -1477,7 +1483,7 @@ end;
 {$ENDIF}
 
 procedure TfrmMain.StartRequest(const AText: string; ARetry: Boolean; const AImage: string;
-  const AThinkingOverride: string);
+  const AThinkingOverride: string; AContinue: Boolean);
 var
   LDelta: TChatDeltaProc;
   LReasoning: TChatDeltaProc;
@@ -1489,12 +1495,17 @@ var
   LDocName: string;
   LFileNames: string;
   LPrefix: string;
+  LPartial: string;
 begin
   HideKeyboard;
   // Имя вложения запоминаем до отправки: сервис сбрасывает его, когда вопрос ушёл в историю
   LDocName := FService.DocumentName;
   LFileNames := FService.PendingFileNames;
-  if ARetry then
+  // Начало дописываемого ответа берём до того, как сервис уберёт его из истории
+  LPartial := '';
+  if AContinue then
+    LPartial := FService.InterruptedText;
+  if ARetry or AContinue then
     FView.RemoveLastAssistant
   else
   begin
@@ -1509,7 +1520,7 @@ begin
       FView.SetImage(LUserBubble, AImage);
   end;
   FCurrentBubble := FView.Add(crAssistant, SThinking);
-  FReply := '';
+  FReply := LPartial;
   FThought := '';
   FImageRequest := IsImageCommand(AText);
   FImageFinal := False;
@@ -1657,7 +1668,9 @@ begin
       FView.SetFile(FCurrentBubble, AName, ABase64);
     end;
 
-  if ARetry then
+  if AContinue then
+    FService.ContinueAnswer(LDelta, LReasoning, LStatus, LDone, LImageReceived, LImageProgress, LFileReceived)
+  else if ARetry then
     FService.Retry(LDelta, LReasoning, LStatus, LDone, AThinkingOverride, LImageReceived, LImageProgress, LFileReceived)
   else
     FService.Send(AText, AImage, LDelta, LReasoning, LStatus, LDone, LImageReceived, LImageProgress, LFileReceived);
