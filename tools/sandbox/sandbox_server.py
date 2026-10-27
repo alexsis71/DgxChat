@@ -169,8 +169,11 @@ for name in sorted(os.listdir(root)):
     elif stat.S_ISDIR(info.st_mode) and req.get("session"):
         # без сессии папка «_…» — обычная папка: её файлы идут пользователю общим обходом
         for folder, dirs, names in os.walk(top):
-            dirs[:] = sorted(d for d in dirs if d != "__pycache__")
+            # скрытые папки и файлы — временные, как везде: между запусками не живут и пользователю не возвращаются
+            dirs[:] = sorted(d for d in dirs if d != "__pycache__" and not d.startswith("."))
             for item in sorted(names):
+                if item.startswith("."):
+                    continue
                 walked += 1
                 if walked > %(svcwalk)d:
                     break

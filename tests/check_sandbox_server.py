@@ -108,6 +108,12 @@ def check_sessions():
     call("/run", {"code": "import os; os.makedirs('.tmp'); open('.tmp/a','w').write('x'); open('_k','w').write('k')", "session": sess5})
     status, r = call("/run", {"code": "import os; print(os.path.exists('.tmp/a'))", "session": sess5})
     assert r["stdout"].strip() == "False", r
+    # скрытые файлы внутри папки «_…» не сохраняются и пользователю не возвращаются, обычные соседи сохраняются
+    status, r = call("/run", {"code": "import os; os.makedirs('_cache/.meta'); open('_cache/.meta/state.json','w').write('s'); "
+                                      "open('_cache/normal.txt','w').write('n')", "session": sess5})
+    assert status == 200 and r["files"] == [], r
+    status, r = call("/run", {"code": "import os; print(sorted(os.listdir('_cache')))", "session": sess5})
+    assert "['normal.txt']" in r["stdout"], r
     # без сессии файлы папки «_…» возвращаются как обычные
     status, r = call("/run", {"code": "import os; os.makedirs('_d'); open('_d/x.txt','w').write('x')"})
     assert [f["name"] for f in r["files"]] == ["_d/x.txt"], r

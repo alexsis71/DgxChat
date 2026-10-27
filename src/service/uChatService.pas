@@ -117,12 +117,10 @@ type
     /// отменило возможность продолжить.</summary>
     FInterruptedConv: Int64;
     FInterruptedCount: Integer;
-    /// <summary>Начало оборванного ответа, которое дописывает ближайший запрос (см. ContinueAnswer).</summary>
-    FContinuePrefix: string;
     procedure StartRequest(const AText, AImage, AThinkingOverride: string; AAddUser: Boolean;
       const AOnDelta, AOnReasoning, AOnStatus: TChatDeltaProc; const AOnDone: TChatDoneProc;
       const AOnImage: TGeneratedImageProc; const AOnProgress: TImageProgressProc;
-      const AOnFile: TGeneratedFileProc);
+      const AOnFile: TGeneratedFileProc; const AContinuePrefix: string = '');
     function BuildTitle(const AText: string): string;
     /// <summary>Главный поток: после каждого ответа просит модель в фоне назвать диалог по смыслу (смысл уточняется по ходу
     /// разговора) и переименовывает его. Любой сбой молчаливый: остаётся прежнее название.</summary>
@@ -1287,7 +1285,7 @@ end;
 function TChatService.CanContinue: Boolean;
 begin
   Result := (FActive = nil) and (FInterruptedCount >= 0) and (FConversationId <> 0) and
-    (FConversationId = FInterruptedConv) and (FHistory.Count = FInterruptedCount) and (FHistory.Count > 0) and
+    (FConversationId = FInterruptedConv) and (FHistory.Count = FInterruptedCount) and (FHistory.Count >= 2) and
     (FHistory.Last.Role = crAssistant) and (FHistory.Last.ImageBase64 = '') and (FHistory.Last.FileBase64 = '') and
     (Length(FHistory.Last.Files) = 0) and (FHistory.Last.Content <> '');
 end;
@@ -1318,19 +1316,10 @@ begin
     AOnDone(cfAborted, SNothingToContinue);
     Exit;
   end;
+  // Начало ответа остаётся в истории и базе до самого запуска запроса: если подготовка не удастся, ничего не потеряно
   LPrefix := FHistory.Last.Content;
-  // Начало ответа убираем из истории и базы: после дописывания оно сохранится заново целиком, одним сообщением
-  try
-    TrimLastAssistant;
-  except
-    on E: Exception do
-    begin
-      AOnDone(cfAborted, E.Message);
-      Exit;
-    end;
-  end;
-  FContinuePrefix := LPrefix;
-  StartRequest(FHistory.Last.Content, '', '', False, AOnDelta, AOnReasoning, AOnStatus, AOnDone, AOnImage, AOnProgress, AOnFile);
+  StartRequest('', '', '', False, AOnDelta, AOnReasoning, AOnStatus, AOnDone, AOnImage,
+    AOnProgress, AOnFile, LPrefix);
 end;
 
 function TChatService.LastUserIndex: Integer;
@@ -1702,7 +1691,7 @@ end;
 procedure TChatService.StartRequest(const AText, AImage, AThinkingOverride: string; AAddUser: Boolean;
   const AOnDelta, AOnReasoning, AOnStatus: TChatDeltaProc; const AOnDone: TChatDoneProc;
       const AOnImage: TGeneratedImageProc; const AOnProgress: TImageProgressProc;
-      const AOnFile: TGeneratedFileProc);
+      const AOnFile: TGeneratedFileProc; const AContinuePrefix: string);
 var
   LClient: IChatClient;
   LSearch: IWebSearch;
@@ -1770,9 +1759,8 @@ begin
     // Уровень размышлений только для этого запроса; сохранённая настройка не меняется
     if AThinkingOverride <> '' then
       LSettings.ThinkingLevel := AThinkingOverride;
-    // Продолжение оборванного ответа: начало передаёт ContinueAnswer, здесь оно забирается один раз
-    LContinuePrefix := FContinuePrefix;
-    FContinuePrefix := '';
+    // Продолжение оборванного ответа: начало передаёт ContinueAnswer параметром именно этого запроса
+    LContinuePrefix := AContinuePrefix;
     LOpenClient := TOpenAiChatClient.Create(LSettings);
     LOpenClient.ContinueFinal := LContinuePrefix <> '';
     LClient := LOpenClient;
@@ -1859,9 +1847,7 @@ begin
   if LReference = '' then
     LReference := FHistory.Last.ImageBase64;
   LMessages := FHistory.ToArray;
-  // Дописываемый ответ идёт последним сообщением ассистента: сервер продолжит его, а не начнёт новый
-  if LContinuePrefix <> '' then
-    LMessages := LMessages + [TChatMessage.Create(crAssistant, LContinuePrefix)];
+  // Дописываемый ответ уже последнее сообщение истории (ассистента): сервер продолжит его, а не начнёт новый
   // Оставляем картинки только у последних сообщений
   LImageCount := 0;
   for LIndex := High(LMessages) downto 0 do
@@ -1913,6 +1899,19 @@ begin
   end;
   if LSystemPrompt <> '' then
     LMessages := [TChatMessage.Create(crSystem, LSystemPrompt)] + LMessages;
+
+  // Начало ответа убирается из истории и базы только теперь, когда всё готово к запуску: после дописывания оно
+  // сохранится заново целиком, одним сообщением
+  if LContinuePrefix <> '' then
+    try
+      TrimLastAssistant;
+    except
+      on E: Exception do
+      begin
+        AOnDone(cfAborted, E.Message);
+        Exit;
+      end;
+    end;
 
   LRequest := TChatRequest.Create;
   // Сохранится начало плюс дописанное
