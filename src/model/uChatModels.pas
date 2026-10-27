@@ -80,6 +80,8 @@ type
     SearchMs: Int64;         // сколько из TotalMs ушло на поиск
     CompletionTokens: Integer; // 0, если сервер не сообщил usage
     Sources: TArray<TSearchResult>;
+    /// <summary>Ответ оборван лимитом запусков кода или кругов инструментов: работу можно продолжить новым сообщением.</summary>
+    LimitReached: Boolean;
   end;
 
   TConversationInfo = record

@@ -60,6 +60,8 @@ type
     /// <summary>Не сохранять накопленный ответ (диалог удалён).</summary>
     SkipSave: Boolean;
     Finalized: Boolean;
+    /// <summary>Исчерпан лимит запусков кода или кругов инструментов (рабочий поток ставит, главный читает после завершения).</summary>
+    LimitReached: Boolean;
     Watch: TStopwatch;
     /// <summary>Мс от старта до первого текста ответа (не размышлений); -1 — текста не было.</summary>
     FirstTextMs: Int64;
@@ -240,8 +242,8 @@ const
   AUTO_TITLE_MAX_LENGTH = 60;
   AUTO_TITLE_SOURCE_CHARS = 600;
   // Поиск ограничен MAX_SEARCHES, код — MAX_CODE_RUNS; круги нужны на цикл «код → ошибка → исправление»
-  MAX_TOOL_ROUNDS = 10;
-  MAX_CODE_RUNS = 8;
+  MAX_TOOL_ROUNDS = 16;
+  MAX_CODE_RUNS = 12;
   MAX_SEARCHES = 2;
   // Старые фото в контексте не повторяем: каждый кадр — сотни КБ в каждом запросе
   MAX_HISTORY_IMAGES = 1;
@@ -276,7 +278,9 @@ resourcestring
   SNetworkWaiting = 'Жду вашего решения про интернет…';
   SNetworkDenied = 'Пользователь не разрешил доступ в интернет, код не запускался. Перепиши решение без сети или объясни, что без интернета задача невыполнима.';
   SCodeOff = 'Выполнение кода выключено в приложении. Скажи пользователю, что его можно включить кнопкой «Код».';
-  SCodeLimit = 'Лимит запусков кода исчерпан. Ответь по уже полученным результатам.';
+  SCodeLimit = 'Лимит запусков кода исчерпан. Ответь по уже полученным результатам и скажи пользователю, что работу ' +
+    'можно продолжить следующим сообщением: файлы и служебные данные диалога сохранятся.';
+  SCodeBudget = '[Запуск кода %d из %d в этом ответе. Проверки и загрузки нескольких адресов объединяй в один запуск.]';
   SCodeError = 'Ошибка песочницы: ';
   SPdfBad = 'Не указан текст документа.';
   SPdfError = 'Ошибка создания PDF: ';
@@ -318,7 +322,9 @@ resourcestring
     'служебные: они хранятся на сервере между запусками этого диалога (видны коду по имени), пользователю не показываются ' +
     'и в ответе о них упоминать не надо. Всё, что должно пережить запуск (скачанные данные, собранная карта, кэш), клади ' +
     'в такой файл или папку; обычные папки и скрытые («.tmp») между запусками не сохраняются, а /tmp недоступен для записи: ' +
-    'временные файлы делай в .tmp рабочего каталога. Перед повторной загрузкой проверяй, нет ли уже файла. Для разового ' +
+    'временные файлы делай в .tmp рабочего каталога. Перед повторной загрузкой проверяй, нет ли уже файла. Число запусков ' +
+    'кода в одном ответе ограничено: проверки доступности и загрузки нескольких адресов делай одним запуском параллельно ' +
+    '(concurrent.futures, общий таймаут), а не по одному адресу в запуске. Для разового ' +
     'расчёта этого не нужно; не создавай служебных файлов без пользы. Не рассчитывай на переменные прошлых запусков. ' +
     'Результат кода получай только вызовом run_python или run_bash: не пиши «Результат» и вывод программы сам. ' +
     'Выбор инструмента: по умолчанию run_python (анализ данных, расчёты, pandas дают проверяемый результат); run_bash ' +
@@ -671,6 +677,7 @@ begin
   LRun.SearchMs := ARequest.SearchMs;
   LRun.CompletionTokens := ARequest.Client.CompletionTokens;
   LRun.Sources := ARequest.Sources;
+  LRun.LimitReached := ARequest.LimitReached;
   FLastRun := LRun;
 
   LError := AError;
@@ -2010,7 +2017,10 @@ begin
             if (LFinish <> cfToolCalls) or (Length(LCalls) = 0) or (LRound >= MAX_TOOL_ROUNDS) then
             begin
               if LFinish = cfToolCalls then
+              begin
                 LFinish := cfComplete;
+                LRequest.LimitReached := True;
+              end;
               Break;
             end;
             Inc(LRound);
@@ -2064,7 +2074,10 @@ begin
                 else if LCode = '' then
                   LToolText := SCodeBad
                 else if LCodeCount >= MAX_CODE_RUNS then
-                  LToolText := SCodeLimit
+                begin
+                  LToolText := SCodeLimit;
+                  LRequest.LimitReached := True;
+                end
                 else
                 begin
                   Inc(LCodeCount);
@@ -2316,6 +2329,11 @@ begin
               end
               else
                 LToolText := 'Неизвестный инструмент: ' + LCall.Name;
+
+              // Модель видит остаток запусков и не тратит их на проверки по одной
+              if (SameText(LCall.Name, 'run_python') or SameText(LCall.Name, 'run_bash')) and (LCodeCount > 0) and
+                (LCodeCount <= MAX_CODE_RUNS) and (LToolText <> SCodeLimit) then
+                LToolText := LToolText + sLineBreak + Format(SCodeBudget, [LCodeCount, MAX_CODE_RUNS]);
 
               LToolMessage := TChatMessage.Create(crTool, LToolText);
               LToolMessage.ToolCallId := LCall.Id;

@@ -221,6 +221,8 @@ resourcestring
   SErrorPrefix = 'Ошибка: ';
   SModelAuto = 'модель: авто';
   SModelAutoShort = 'авто';
+  SLimitHint = 'Лимит запусков кода исчерпан. «Отправить» продолжит работу: файлы диалога сохранены.';
+  SLimitContinue = 'Продолжай';
   SModelsLoading = 'загрузка…';
   SHistoryTitle = 'История';
   SModelsTitle = 'Модель';
@@ -1620,6 +1622,13 @@ begin
       end;
       FCurrentBubble := nil;
       SetBusyUi(False);
+      // Лимит запусков кода: подставляем «Продолжай», остаётся нажать «Отправить» (бюджет запусков начнётся заново)
+      if (AError = '') and (AFinish in [cfComplete, cfLength]) and FService.LastRun.LimitReached and
+        (Trim(FInput.Text) = '') then
+      begin
+        FInput.Text := SLimitContinue;
+        ShowToast(SLimitHint);
+      end;
     end;
 
   LImageReceived :=
