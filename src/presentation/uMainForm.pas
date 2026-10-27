@@ -220,6 +220,7 @@ resourcestring
   SThinking = '…';
   SErrorPrefix = 'Ошибка: ';
   SModelAuto = 'модель: авто';
+  SModelAutoShort = 'авто';
   SModelsLoading = 'загрузка…';
   SHistoryTitle = 'История';
   SModelsTitle = 'Модель';
@@ -509,6 +510,11 @@ begin
   LModel := FService.CurrentModel;
   if LModel = '' then
     LModel := SModelAuto;
+  // В общем чате в панели лишняя кнопка «↻»: подпись «модель: авто» не помещается и переносилась на вторую строку
+  if (LModel = SModelAuto) and (FBtnRefresh <> nil) and FBtnRefresh.Visible then
+    LModel := SModelAutoShort;
+  ButtonText(FBtnModel).WordWrap := False;
+  ButtonText(FBtnModel).Trimming := TTextTrimming.Character;
   ButtonText(FBtnModel).Text := LModel + ' ▾';
 end;
 
@@ -1661,6 +1667,7 @@ procedure TfrmMain.UpdateSharedUi;
 begin
   FBtnRefresh.Visible := FService.ActiveShared;
   LayoutBars;
+  UpdateModelCaption;
 end;
 
 procedure TfrmMain.RefreshClick(Sender: TObject);
