@@ -26,6 +26,9 @@ MAX_TEXT = 8 * 1024 * 1024          # поле сообщения: текст, �
 MAX_BLOB_FIELD = 40 * 1024 * 1024   # картинка или PDF в base64 внутри сообщения
 MAX_MESSAGE_ID = 64
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+SKILL_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+MAX_SKILL_BODY = 20000
+MAX_SKILL_DESCRIPTION = 200
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS chats (
@@ -381,6 +384,64 @@ class SharedStore:
         files.reverse()  # старые первыми: так их увидит код, а MergeWorkspace вытесняет с начала
         return {"files": files, "skipped": skipped}
 
+    # ---------------------------------------------------------------------------------------------------- скиллы
+    # Скилл — короткие инструкции, которые пользователь вызывает словом /имя; файл skills/<имя>.md с описанием в первой строке.
+    def _skill_path(self, name):
+        if not isinstance(name, str) or not SKILL_NAME_RE.match(name):
+            raise ApiError(400, "bad skill name (a-z, 0-9, _ and -, up to 32 characters)")
+        return self.directory / "skills" / (name + ".md")
+
+    @staticmethod
+    def _read_skill(path):
+        text = path.read_text(encoding="utf-8")
+        description, _, body = text.partition("\n")
+        return description.strip(), body.strip()
+
+    def list_skills(self):
+        folder = self.directory / "skills"
+        items = []
+        with self.lock:
+            for path in sorted(folder.glob("*.md")) if folder.is_dir() else []:
+                if SKILL_NAME_RE.match(path.stem):
+                    items.append({"name": path.stem, "description": self._read_skill(path)[0]})
+        return {"skills": items}
+
+    def get_skill(self, name):
+        path = self._skill_path(name)
+        with self.lock:
+            if not path.is_file():
+                raise ApiError(404, "skill not found")
+            description, body = self._read_skill(path)
+        return {"name": name, "description": description, "body": body}
+
+    def put_skill(self, name, description, body, overwrite=False):
+        path = self._skill_path(name)
+        if not isinstance(description, str) or not description.strip() or "\n" in description.strip():
+            raise ApiError(400, "description is required (one line)")
+        if len(description.strip()) > MAX_SKILL_DESCRIPTION:
+            raise ApiError(413, "description too long")
+        if not isinstance(body, str) or not body.strip():
+            raise ApiError(400, "body is required")
+        if len(body) > MAX_SKILL_BODY:
+            raise ApiError(413, "skill too long (up to %d characters)" % MAX_SKILL_BODY)
+        with self.lock:
+            existed = path.is_file()
+            if existed and not overwrite:
+                raise ApiError(409, "skill already exists")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(path.name + "." + uuid.uuid4().hex[:8] + ".part")
+            tmp.write_text(description.strip() + "\n" + body.strip() + "\n", encoding="utf-8")
+            os.replace(tmp, path)
+        return {"name": name, "replaced": existed}
+
+    def delete_skill(self, name):
+        path = self._skill_path(name)
+        with self.lock:
+            if not path.is_file():
+                raise ApiError(404, "skill not found")
+            path.unlink()
+        return {"deleted": 1}
+
     # --------------------------------------------------- доступ песочницы к файлам общих чатов (по sha256 и размеру)
     def blob_bytes(self, sha, size):
         if not SHA256_RE.match(sha or ""):
@@ -416,6 +477,10 @@ class SharedApi:
 
     def get(self, path, query):
         parts = self._parts(path)
+        if parts == ["skills"]:
+            return 200, self.store.list_skills()
+        if len(parts) == 2 and parts[0] == "skills":
+            return 200, self.store.get_skill(parts[1])
         if parts == ["chats"]:
             return 200, {"chats": self.store.list_chats()}
         if len(parts) >= 2 and parts[0] == "chats":
@@ -440,6 +505,10 @@ class SharedApi:
         parts = self._parts(path)
         if not isinstance(data, dict):
             raise ApiError(400, "bad body")
+        if len(parts) == 2 and parts[0] == "skills":
+            return 200, self.store.put_skill(parts[1], data.get("description"), data.get("body"), data.get("overwrite") is True)
+        if len(parts) == 3 and parts[0] == "skills" and parts[2] == "delete":
+            return 200, self.store.delete_skill(parts[1])
         if parts == ["chats"]:
             return 200, self.store.create_chat(data.get("title"))
         if len(parts) == 3 and parts[0] == "files" and parts[2] == "delete_unlinked":

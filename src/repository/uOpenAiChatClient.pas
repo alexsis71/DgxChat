@@ -155,6 +155,19 @@ const
     '"content":{"type":"string","description":"Full document text in markdown"}},' +
     '"required":["title","content"]}}}';
 
+  SKILL_TOOL_JSON =
+    '{"type":"function","function":{"name":"save_skill",' +
+    '"description":"Save a skill: reusable instructions the user can call later by typing /name at the start of a message. ' +
+    'Call it ONLY when the user explicitly asks to save this conversation or way of working as a skill. ' +
+    'Generalise what worked into instructions for a future run; do not retell this conversation and leave out personal data.",' +
+    '"parameters":{"type":"object","properties":{' +
+    '"name":{"type":"string","description":"Short lowercase Latin name: letters, digits, _ or -, up to 32 characters, e.g. route"},' +
+    '"description":{"type":"string","description":"One line: what the skill is for"},' +
+    '"instructions":{"type":"string","description":"Self-contained instructions: goal, steps, which sites or sources to use and in ' +
+    'what order, the answer format, mistakes to avoid"},' +
+    '"overwrite":{"type":"boolean","description":"true only if the user agreed to replace an existing skill with this name"}},' +
+    '"required":["name","description","instructions"]}}}';
+
   IMAGE_TOOL_JSON =
     '{"type":"function","function":{"name":"generate_image",' +
     '"description":"Create an image or edit the photo attached to the current user message. ' +
@@ -399,6 +412,7 @@ begin
         LTools.AddElement(TJSONObject.ParseJSONValue(BASH_TOOL_JSON));
       end;
       LTools.AddElement(TJSONObject.ParseJSONValue(PDF_TOOL_JSON));
+      LTools.AddElement(TJSONObject.ParseJSONValue(SKILL_TOOL_JSON));
     end;
     LMessages := TJSONArray.Create;
     LBody.AddPair('messages', LMessages);

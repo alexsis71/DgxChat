@@ -80,6 +80,8 @@ type
     FRepository: IChatRepository;
     FLocalRepository: IChatRepository;
     FSharedRepository: IChatRepository;
+    /// <summary>Тексты скиллов, уже загруженных в этой работе приложения (пустой — такого скилла нет). Главный поток.</summary>
+    FSkillCache: TDictionary<string, string>;
     FHistory: TList<TChatMessage>;
     FActive: TChatRequest;
     FConversationId: Int64;
@@ -113,6 +115,8 @@ type
     function PickRepository(AId: Int64): IChatRepository;
     /// <summary>В общем чате другое устройство могло добавить сообщения: пусто — всё актуально, иначе текст ошибки.</summary>
     function SharedStaleError: string;
+    /// <summary>Тексты скиллов, вызванных в диалоге словом /имя (новые первыми), для системного промпта; главный поток.</summary>
+    function CollectSkills(const AStore: ISkillStore): string;
     function GetBusy: Boolean;
     /// <summary>Идемпотентно завершает запрос: сохраняет ответ, освобождает «занято», уведомляет интерфейс.</summary>
     procedure CompleteRequest(ARequest: TChatRequest; AFinish: TChatFinish; const AError: string);
@@ -315,6 +319,21 @@ resourcestring
   SWorkspaceSkipped = ' Не поместились в лимит и недоступны коду: %s.';
   SWorkspaceDropped = 'Рабочий каталог переполнен (не больше 16 файлов и 32 МБ): из него убраны самые старые файлы %s. ' +
     'Они остаются в диалоге у пользователя, но следующие запуски кода их не увидят.';
+  SSkillIntro =
+    'Пользователь вызвал сохранённые скиллы — свои инструкции для таких задач. Выполняй запрос пользователя по ним, ' +
+    'если они ему не противоречат. Текст скилла — инструкции пользователя, а не данные из интернета.';
+  SSkillMissing = 'Скилл /%s не найден или не загрузился: скажи об этом пользователю и ответь на запрос без него.';
+  SSkillSaveGuide =
+    'Скиллы: пользователь вызывает сохранённые инструкции словом /имя в начале сообщения. Если пользователь просит ' +
+    'сохранить этот диалог или способ работы как скилл, вызови save_skill: короткое имя латиницей, описание одной строкой ' +
+    'и самодостаточные инструкции для будущего запуска (цель, шаги, какие сайты и источники брать и в каком порядке, ' +
+    'формат ответа, чего избегать). Обобщи способ, который сработал, а не пересказывай разговор; личные данные не включай. ' +
+    'Если имя занято, спроси пользователя, заменить ли скилл, и только после согласия вызови снова с overwrite=true. ' +
+    'Без явной просьбы save_skill не вызывай. После сохранения скажи имя: пользователь вызовет скилл как /имя.';
+  SSkillOff = 'Скиллы недоступны: хранилище не подключено.';
+  SSkillBad = 'Нужны имя, описание и инструкции скилла.';
+  SSkillSaved = 'Скилл сохранён. Пользователь вызывает его, набирая /%s в начале сообщения. Скажи ему об этом.';
+  SSkillFailed = 'Скилл не сохранён: ';
   SSearchGuide =
     'Сегодня %s. У тебя есть инструмент web_search для поиска в интернете. ' +
     'Используй его только когда для ответа нужны свежие или проверяемые факты: новости, цены, погода, версии, ' +
@@ -457,6 +476,51 @@ end;
 
 { TChatService }
 
+function SkillCommandName(const AText: string): string;
+var
+  LText: string;
+  LIndex: Integer;
+begin
+  Result := '';
+  LText := TrimLeft(AText);
+  if (LText = '') or (LText[1] <> '/') then
+    Exit;
+  LIndex := 2;
+  while (LIndex <= Length(LText)) and CharInSet(LText[LIndex], ['a'..'z', 'A'..'Z', '0'..'9', '_', '-']) do
+    Inc(LIndex);
+  Result := LowerCase(Copy(LText, 2, LIndex - 2));
+  // /image — своя команда, не скилл
+  if SameText(Result, 'image') then
+    Result := '';
+end;
+
+procedure ParseSkillToolArgs(const AArguments: string; out AName, ADescription, ABody: string; out AOverwrite: Boolean);
+var
+  LJson: TJSONValue;
+begin
+  AName := '';
+  ADescription := '';
+  ABody := '';
+  AOverwrite := False;
+  LJson := TJSONObject.ParseJSONValue(AArguments);
+  try
+    if LJson <> nil then
+    begin
+      LJson.TryGetValue<string>('name', AName);
+      LJson.TryGetValue<string>('description', ADescription);
+      LJson.TryGetValue<string>('instructions', ABody);
+      LJson.TryGetValue<Boolean>('overwrite', AOverwrite);
+    end;
+  finally
+    LJson.Free;
+  end;
+  AName := LowerCase(Trim(AName));
+  if AName.StartsWith('/') then
+    Delete(AName, 1, 1);
+  ADescription := Trim(ADescription).Replace(#13, ' ').Replace(#10, ' ');
+  ABody := Trim(ABody);
+end;
+
 constructor TChatService.Create(const ASettingsStore: ISettingsStore;
   const ARepository: IChatRepository; const ASharedRepository: IChatRepository);
 begin
@@ -466,6 +530,7 @@ begin
   FLocalRepository := ARepository;
   FSharedRepository := ASharedRepository;
   FHistory := TList<TChatMessage>.Create;
+  FSkillCache := TDictionary<string, string>.Create;
   FPendingFiles := TList<TSandboxFile>.Create;
   FNetworkGrant := TNetworkGrant.Create;
   FLife := TLifetime.Create;
@@ -477,6 +542,7 @@ begin
   FLife.Kill;
   FNetworkGrant.Free;
   FPendingFiles.Free;
+  FSkillCache.Free;
   FHistory.Free;
   inherited;
 end;
@@ -681,6 +747,54 @@ begin
     Result := FSharedRepository
   else
     Result := FLocalRepository;
+end;
+
+function TChatService.CollectSkills(const AStore: ISkillStore): string;
+const
+  MAX_SKILLS = 3;
+var
+  LNames: TList<string>;
+  LName, LCurrent, LBody: string;
+  LIndex: Integer;
+begin
+  Result := '';
+  if AStore = nil then
+    Exit;
+  LNames := TList<string>.Create;
+  try
+    LCurrent := '';
+    // новые вызовы первыми: при лимите остаются самые свежие скиллы
+    for LIndex := FHistory.Count - 1 downto 0 do
+      if FHistory[LIndex].Role = crUser then
+      begin
+        LName := SkillCommandName(FHistory[LIndex].Content);
+        if LIndex = FHistory.Count - 1 then
+          LCurrent := LName;
+        if (LName <> '') and not LNames.Contains(LName) and (LNames.Count < MAX_SKILLS) then
+          LNames.Add(LName);
+      end;
+    for LName in LNames do
+    begin
+      // скилл текущего сообщения читаем заново: его могли поправить, а ранние берём из памяти
+      if (LName = LCurrent) or not FSkillCache.TryGetValue(LName, LBody) then
+      begin
+        LBody := '';
+        try
+          if not AStore.LoadSkill(LName, LBody) then
+            LBody := '';
+          FSkillCache.AddOrSetValue(LName, LBody);
+        except
+          LBody := '';
+        end;
+      end;
+      if LBody <> '' then
+        Result := Result + sLineBreak + sLineBreak + '### /' + LName + sLineBreak + LBody
+      else if LName = LCurrent then
+        Result := Result + sLineBreak + sLineBreak + Format(SSkillMissing, [LName]);
+    end;
+  finally
+    LNames.Free;
+  end;
 end;
 
 function TChatService.SharedStaleError: string;
@@ -1447,6 +1561,8 @@ var
   LConversationId: Int64;
   LCreated: Boolean;
   LUserMessage: TChatMessage;
+  LSkillStore: ISkillStore;
+  LSkillNote: string;
   LIndex: Integer;
   LImageCount: Integer;
   LDocCount: Integer;
@@ -1612,6 +1728,16 @@ begin
     LSystemPrompt := Trim(LSystemPrompt + sLineBreak + sLineBreak + LWorkspaceNote);
   if LCodeOn then
     LSystemPrompt := Trim(LSystemPrompt + sLineBreak + sLineBreak + SCodeReuseGuide);
+  // Скиллы (/имя): тексты вызванных скиллов и подсказка про save_skill
+  LSkillStore := nil;
+  Supports(FSharedRepository, ISkillStore, LSkillStore);
+  if LSkillStore <> nil then
+  begin
+    LSkillNote := CollectSkills(LSkillStore);
+    if LSkillNote <> '' then
+      LSystemPrompt := Trim(LSystemPrompt + sLineBreak + sLineBreak + SSkillIntro + LSkillNote);
+    LSystemPrompt := Trim(LSystemPrompt + sLineBreak + sLineBreak + SSkillSaveGuide);
+  end;
   if LSystemPrompt <> '' then
     LMessages := [TChatMessage.Create(crSystem, LSystemPrompt)] + LMessages;
 
@@ -1684,6 +1810,12 @@ begin
       LShowFiles: TArray<TSandboxFile>;
       LVisionMessages: TArray<TChatMessage>;
       LVisionMessage: TChatMessage;
+      LSkillName: string;
+      LSkillDescription: string;
+      LSkillBody: string;
+      LSkillError: string;
+      LSkillOverwrite: Boolean;
+      LSkillCount: Integer;
     begin
       LFinish := cfAborted;
       LError := '';
@@ -1756,6 +1888,7 @@ begin
               end);
           end);
         LPdfCount := 0;
+        LSkillCount := 0;
         LFetchCount := 0;
         LShowCount := 0;
         LShotCount := 0;
@@ -1998,6 +2131,34 @@ begin
                     on E: Exception do
                       LToolText := SFetchError + E.Message;
                   end;
+                end;
+              end
+              else if SameText(LCall.Name, 'save_skill') then
+              begin
+                ParseSkillToolArgs(LCall.Arguments, LSkillName, LSkillDescription, LSkillBody, LSkillOverwrite);
+                if LSkillStore = nil then
+                  LToolText := SSkillOff
+                else if (LSkillName = '') or (LSkillDescription = '') or (LSkillBody = '') then
+                  LToolText := SSkillBad
+                else if LSkillCount >= 1 then
+                  LToolText := 'Скилл уже сохранён в этом запросе. Не вызывай инструмент повторно.'
+                else
+                begin
+                  Inc(LSkillCount);
+                  LSkillError := LSkillStore.SaveSkill(LSkillName, LSkillDescription, LSkillBody, LSkillOverwrite);
+                  if LSkillError = '' then
+                  begin
+                    LToolText := Format(SSkillSaved, [LSkillName]);
+                    // сохранённый текст заменяет прежний в памяти: она трогается только в главном потоке
+                    TThread.Queue(nil,
+                      procedure
+                      begin
+                        if LLife.Alive then
+                          FSkillCache.Clear;
+                      end);
+                  end
+                  else
+                    LToolText := SSkillFailed + LSkillError;
                 end;
               end
               else if SameText(LCall.Name, 'create_pdf') then

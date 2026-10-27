@@ -20,7 +20,7 @@ type
   /// ({BaseUrl}/sandbox/shared/...). Идентификаторы диалогов в приложении смещены на SHARED_ID_BASE, файлы и сообщения
   /// лежат на сервере. Каждый вызов блокирует вызывающий поток, пока сетевой запрос идёт в отдельном потоке: на Android сетевой
   /// запрос из главного потока запрещён, а сервис обращается к репозиторию из главного потока.</summary>
-  TSharedChatRepository = class(TInterfacedObject, IChatRepository)
+  TSharedChatRepository = class(TInterfacedObject, IChatRepository, ISkillStore)
   private
     type
       TCallResult = record
@@ -65,6 +65,8 @@ type
     procedure UpdateLastUserMessage(AConversationId: Int64; const AContent: string);
     procedure ReplaceLastUserMessage(AConversationId: Int64; const AContent: string; AAfterCount: Integer);
     function MessageCount(AConversationId: Int64): Integer;
+    function LoadSkill(const AName: string; out ABody: string): Boolean;
+    function SaveSkill(const AName, ADescription, ABody: string; AOverwrite: Boolean): string;
   end;
 
 implementation
@@ -613,6 +615,55 @@ begin
   LBody.AddPair('content', AContent);
   LBody.AddPair('drop_after', TJSONNumber.Create(AAfterCount));
   PostRevised(AConversationId, '/shared/chats/' + IntToStr(ServerId(AConversationId)) + '/update_last_user', LBody);
+end;
+
+function TSharedChatRepository.LoadSkill(const AName: string; out ABody: string): Boolean;
+var
+  LReply: TJSONObject;
+begin
+  ABody := '';
+  Result := False;
+  try
+    LReply := CallJson('GET', '/shared/skills/' + AName);
+  except
+    on E: EChatHttpException do
+      // нет такого скилла или имя не годится для скилла (например, это путь «/etc/hosts»)
+      if (E.StatusCode = 404) or (E.StatusCode = 400) then
+        Exit
+      else
+        raise;
+  end;
+  try
+    Result := LReply.TryGetValue<string>('body', ABody) and (ABody <> '');
+  finally
+    LReply.Free;
+  end;
+end;
+
+function TSharedChatRepository.SaveSkill(const AName, ADescription, ABody: string; AOverwrite: Boolean): string;
+var
+  LBody: TJSONObject;
+begin
+  Result := '';
+  LBody := TJSONObject.Create;
+  try
+    LBody.AddPair('description', ADescription);
+    LBody.AddPair('body', ABody);
+    LBody.AddPair('overwrite', TJSONBool.Create(AOverwrite));
+    try
+      CallJson('POST', '/shared/skills/' + AName, LBody).Free;
+    except
+      on E: EChatHttpException do
+        if E.StatusCode = 409 then
+          Result := 'Скилл с таким именем уже есть.'
+        else
+          Result := E.Message;
+      on E: EChatNetworkException do
+        Result := E.Message;
+    end;
+  finally
+    LBody.Free;
+  end;
 end;
 
 function TSharedChatRepository.MessageCount(AConversationId: Int64): Integer;

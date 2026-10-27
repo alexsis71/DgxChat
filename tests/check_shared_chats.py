@@ -160,6 +160,23 @@ def main():
         assert call("POST", f"/shared/files/{f1['id']}/delete_unlinked", {})[1]["deleted"] == 0, "привязанный файл не удаляется"
         assert call("GET", f"/shared/files/{f1['id']}")[0] == 200
 
+        # скиллы
+        assert call("GET", "/shared/skills")[1]["skills"] == []
+        status, r = call("POST", "/shared/skills/route", {"description": "Маршрут между городами", "body": "1. Возьми расстояние с сайта А.\n2. Сверь с сайтом Б."})
+        assert status == 200 and r["replaced"] is False, r
+        assert call("POST", "/shared/skills/route", {"description": "x", "body": "y"})[0] == 409, "перезапись только с overwrite"
+        status, r = call("POST", "/shared/skills/route", {"description": "Маршрут", "body": "новый текст", "overwrite": True})
+        assert status == 200 and r["replaced"] is True, r
+        status, r = call("GET", "/shared/skills/route")
+        assert r["description"] == "Маршрут" and r["body"] == "новый текст", r
+        assert call("GET", "/shared/skills")[1]["skills"] == [{"name": "route", "description": "Маршрут"}]
+        for bad in ("Route", "../x", "a b", ""):
+            assert call("POST", "/shared/skills/" + bad.replace(" ", "%20"), {"description": "d", "body": "b"})[0] in (400, 404), bad
+        assert call("POST", "/shared/skills/big", {"description": "d", "body": "x" * 20001})[0] == 413
+        assert call("POST", "/shared/skills/empty", {"description": "d", "body": "  "})[0] == 400
+        assert call("POST", "/shared/skills/route/delete", {})[0] == 200
+        assert call("GET", "/shared/skills/route")[0] == 404
+
         # переименование
         assert call("POST", f"/shared/chats/{chat_id}/rename", {"title": "Новое имя"})[0] == 200
         assert call("GET", "/shared/chats")[1]["chats"][0]["title"] == "Новое имя"

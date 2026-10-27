@@ -419,7 +419,7 @@ begin
   FBottom := CreateRect(Self, clrSidebar, TAlphaColorRec.Null, 0);
   FBottom.Align := TAlignLayout.Bottom;
   FBottom.Height := INPUT_BAR_HEIGHT;
-  FInput := CreateMemo(FBottom, SInputHint + ' · /image описание — создать картинку');
+  FInput := CreateMemo(FBottom, SInputHint + ' · /image описание — создать картинку · /имя — скилл');
   FInputBox := FInput.Parent as TRectangle;
   FInput.OnKeyDown := InputKeyDown;
   FInput.OnChangeTracking := InputChanged;

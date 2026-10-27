@@ -160,6 +160,16 @@ type
     procedure Cancel;
   end;
 
+  /// <summary>Скиллы пользователя: сохранённые инструкции, которые вызываются словом /имя в начале сообщения.
+  /// Лежат на DGX и одинаковы для всех устройств. Вызовы блокирующие: из главного потока допустимы только короткие.</summary>
+  ISkillStore = interface
+    ['{7A3C5E19-4D82-4B6F-9E07-1C8D2F5A6B34}']
+    /// <summary>Текст скилла; False — такого скилла нет. Сетевые сбои — исключением.</summary>
+    function LoadSkill(const AName: string; out ABody: string): Boolean;
+    /// <summary>Сохраняет скилл; пустая строка — готово, иначе текст ошибки (в том числе «имя занято»).</summary>
+    function SaveSkill(const AName, ADescription, ABody: string; AOverwrite: Boolean): string;
+  end;
+
   ISettingsStore = interface
     ['{2B7D9F40-1C35-4E6A-8D13-A94E0B6C7F02}']
     function Load: TChatSettings;
