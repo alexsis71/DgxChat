@@ -14,7 +14,7 @@
   const SOURCES_MARK = '\n\nИсточники:\n';
 
   // ----------------------------------------------------------------------------------------------- settings
-  const DEFAULTS = { base: '/llm', key: '', model: '', system: '', thinking: 'medium' };
+  const DEFAULTS = { base: '/llm', key: '', model: '', system: '', thinking: 'medium', imageSize: '' };
   let settings = Object.assign({}, DEFAULTS);
   try {
     Object.assign(settings, JSON.parse(localStorage.getItem('dgxchat.settings') || '{}'));
@@ -210,6 +210,14 @@
     ctx.fillRect(0, 0, canvas.width, canvas.height);
     ctx.drawImage(bmp, 0, 0, canvas.width, canvas.height);
     return canvas.toDataURL('image/jpeg', 0.85);
+  }
+  function normalizeImageSize(text) {
+    const t = String(text || '').trim().toLowerCase().replace(/[×х*]/g, 'x').replace(/\s+/g, '');
+    if (!t) return '';
+    const m = t.match(/^(\d{1,5})x(\d{1,5})$/);
+    if (!m) return null;
+    const w = +m[1], h = +m[2];
+    return w >= 64 && w <= 4096 && h >= 64 && h <= 4096 && w % 32 === 0 && h % 32 === 0 ? w + 'x' + h : null;
   }
   const formatSize = (n) => (n < 1024 ? n + ' Б' : n < 1048576 ? Math.round(n / 1024) + ' КБ' : (n / 1048576).toFixed(1).replace('.', ',') + ' МБ');
 
@@ -570,6 +578,7 @@
     try {
       const body = Object.assign({ chat_id: conv.id, thinking: settings.thinking, auto_title: true }, extra);
       if (settings.model) body.model = settings.model;
+      if (settings.imageSize) body.image_size = settings.imageSize;
       if (settings.system.trim()) body.system = settings.system.trim();
       let created;
       try {
@@ -734,7 +743,7 @@
   });
   function openSettings() {
     $('setBase').value = settings.base; $('setKey').value = settings.key;
-    $('setModel').value = settings.model; $('setSystem').value = settings.system;
+    $('setModel').value = settings.model; $('setImageSize').value = settings.imageSize; $('setSystem').value = settings.system;
     $('settings').showModal();
   }
   $('settings').addEventListener('close', () => {
@@ -742,6 +751,10 @@
     settings.base = $('setBase').value.trim() || '/llm';
     settings.key = $('setKey').value.trim();
     settings.model = $('setModel').value.trim();
+    // размер картинки по умолчанию, как в приложении: ШxВ, кратно 32, от 64 до 4096; пусто — 1024x1024
+    const size = normalizeImageSize($('setImageSize').value);
+    if (size === null) setStatus('Размер картинки: ширина и высота кратны 32, от 64 до 4096, например 1024x768.');
+    else settings.imageSize = size;
     settings.system = $('setSystem').value;
     saveSettings();
     if (conv) refreshList(); else init();
