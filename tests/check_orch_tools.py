@@ -473,6 +473,15 @@ def main():
         finally:
             orchestrator.GC_INTERVAL_S, orchestrator.ABANDON_S = old_interval, old_abandon
 
+        # --- «Стоп» в разные моменты потока: задача всегда заканчивается как stopped, а не внутренней ошибкой чтения закрытого соединения
+        for delay in (0.05, 0.15, 0.3, 0.45, 0.6, 0.8):
+            STATE["script"] = [("slow", "")]
+            job = orch.get(orch.start({"chat_id": chat, "text": "стоп %s" % delay})["job_id"])
+            time.sleep(delay)
+            job.cancel()
+            events = collect(job)
+            assert events[-1]["state"] == "stopped" and not any(e["t"] == "error" for e in events), (delay, events[-2:])
+
         # --- группы инструментов: выключенные не объявляются и не выполняются
         events, requests = ask("без инструментов", [("calls", [("run_python", {"code": "print(1)"})]), ("text", "ok")], tools=["pdf"])
         names = [t["function"]["name"] for t in requests[0]["tools"]]

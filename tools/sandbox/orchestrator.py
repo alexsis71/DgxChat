@@ -855,9 +855,12 @@ class Orchestrator:
                 if conn.sock is not None:
                     conn.sock.settimeout(LLM_READ_TIMEOUT)
                 reply = conn.getresponse()
-            except (OSError, http.client.HTTPException) as error:
+            except (OSError, http.client.HTTPException, AttributeError, ValueError) as error:
+                # «Стоп» закрывает соединение из другого потока: чтение тогда падает не только OSError, но и AttributeError/ValueError
                 if job.cancelled:
                     raise Cancelled()
+                if isinstance(error, (AttributeError, ValueError)):
+                    raise
                 raise LlmError("Нет связи с моделью: %s" % error)
             if reply.status != 200:
                 detail = reply.read(300).decode("utf-8", "replace")
@@ -868,9 +871,11 @@ class Orchestrator:
                     if not line:
                         break
                     self._handle_line(job, line.decode("utf-8", "replace").rstrip("\r\n"), out)
-            except (OSError, http.client.HTTPException) as error:
+            except (OSError, http.client.HTTPException, AttributeError, ValueError) as error:
                 if job.cancelled:
                     raise Cancelled()
+                if isinstance(error, (AttributeError, ValueError)):
+                    raise
                 raise LlmError("Соединение с моделью оборвалось: %s" % error)
         finally:
             conn.close()
