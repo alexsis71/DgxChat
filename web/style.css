@@ -108,3 +108,7 @@ dialog input, dialog textarea { display: block; width: 100%; margin-top: 4px; ba
 .notice { align-self: stretch; color: var(--danger); font-size: 14px; white-space: pre-wrap; border: 1px solid var(--line); border-radius: 10px; padding: 8px 12px; background: var(--panel); }
 #attach .thumb.file { display: flex; align-items: center; gap: 6px; border: 1px solid var(--line); border-radius: 999px; padding: 4px 10px; font-size: 13px; background: var(--panel2); white-space: nowrap; }
 #attach .thumb.file button { position: static; flex: none; }
+
+.msg .live { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--muted); margin-bottom: 6px; }
+.spin { flex: none; width: 14px; height: 14px; border: 2px solid var(--line); border-top-color: var(--accent); border-radius: 50%; animation: spin .8s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }

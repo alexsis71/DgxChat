@@ -230,6 +230,7 @@
   let viewToken = 0;          // растёт при смене чата: старое чтение событий больше не трогает страницу
   let interrupted = 0;        // чат, ответ которого оборван: для него предлагается «Дописать»
   let notice = '';            // последняя ошибка задачи (показывается под сообщениями до следующей отправки)
+  let lastStats = null;       // итоги последнего ответа {chatId, stats}: подпись «до текста · всего · токены · ток/с»
   let pendingImages = [];     // прикреплённые, но ещё не отправленные изображения (dataURL)
   let pendingFiles = [];      // и файлы (File)
   let viewerImage = '';
@@ -334,9 +335,27 @@
     if (msg.files.length || msg.pdfName) addFiles(b, msg);
     return b;
   }
+  // Подпись под последним ответом: как в приложении («до текста X с · всего Y с»), плюс число токенов и скорость, если модель прислала usage
+  function footerText(st) {
+    const sec = (ms) => (ms / 1000).toFixed(1).replace('.', ',') + ' с';
+    const parts = [];
+    if (st.first_ms >= 0) parts.push('до текста ' + sec(st.first_ms));
+    parts.push('всего ' + sec(st.total_ms));
+    if (st.tokens > 0) parts.push(st.tokens.toLocaleString('ru-RU') + ' ток.');
+    const gen = st.total_ms - st.tool_ms;
+    if (st.tokens > 0 && gen > 500) parts.push('~' + Math.round(st.tokens * 1000 / gen) + ' ток/с');
+    return parts.join(' · ');
+  }
   function renderAll() {
     elMessages.textContent = '';
-    messages.forEach(renderMessage);
+    const bubbles = messages.map(renderMessage);
+    const lastMsg = messages[messages.length - 1];
+    if (lastStats && conv && lastStats.chatId === conv.id && lastMsg && lastMsg.role === 'assistant') {
+      const f = document.createElement('div');
+      f.className = 'meta';
+      f.textContent = footerText(lastStats.stats);
+      bubbles[bubbles.length - 1].el.appendChild(f);
+    }
     if (notice) {
       const n = document.createElement('div');
       n.className = 'notice';
@@ -492,19 +511,44 @@
   // Пузырь идущего ответа: куски текста и размышлений рисуются с задержкой, чтобы не перерисовывать на каждый токен
   function liveBubble(base) {
     const b = makeBubble('assistant');
-    const live = { b, content: base || '', thought: '', timer: 0, image: '', done: null, errors: [] };
-    b.body.textContent = 'Думаю…';
+    const live = { b, content: base || '', thought: '', timer: 0, image: '', done: null, errors: [], status: '', startedAt: Date.now(),
+      synced: false, tick: 0, baseLen: (base || '').length };
+    // Строка состояния над текстом (как в приложении): крутилка, что делает модель, время и примерное число токенов
+    b.head = document.createElement('div');
+    b.head.className = 'live';
+    const spin = document.createElement('span');
+    spin.className = 'spin';
+    b.headText = document.createElement('span');
+    b.head.appendChild(spin); b.head.appendChild(b.headText);
+    b.el.insertBefore(b.head, b.body);
+    live.updateHead = () => {
+      const sec = Math.max(0, Math.floor((Date.now() - live.startedAt) / 1000));
+      const label = live.status || (live.content.length > live.baseLen ? 'Пишу' : live.thought ? 'Размышляю' : 'Жду ответ');
+      let text = label + ' ' + Math.floor(sec / 60) + ':' + String(sec % 60).padStart(2, '0');
+      // usage приходит в конце, на лету токены оцениваем по длине (размышления ~2,5 символа на токен, русский текст ~3,5) и округляем, чтобы число не мелькало
+      let tokens = Math.round(live.thought.length / 2.5 + Math.max(0, live.content.length - live.baseLen) / 3.5);
+      if (!live.status && tokens > 0) {
+        tokens = tokens >= 1000 ? Math.round(tokens / 100) * 100 : Math.round(tokens / 10) * 10;
+        text += ' · ~' + tokens.toLocaleString('ru-RU') + ' ток.';
+      }
+      b.headText.textContent = text;
+    };
+    live.updateHead();
+    live.tick = setInterval(live.updateHead, 1000);
     const paint = () => {
       live.timer = 0;
       if (live.content) renderMarkdown(b.body, live.content);
       else if (live.thought) b.body.textContent = '';
       if (b.thinkBody) b.thinkBody.textContent = live.thought;
+      live.updateHead();
       scrollDown(false);
     };
     live.paint = paint;
     live.schedule = () => { if (!live.timer) live.timer = setTimeout(paint, 60); };
     if (live.content) paint();
     live.progress = (status, step, total, preview) => {
+      live.status = status;
+      live.updateHead();
       setStatus(status);
       if (!b.prog) {
         b.prog = document.createElement('div'); b.prog.className = 'prog'; b.prog.appendChild(document.createElement('i'));
@@ -512,10 +556,10 @@
       }
       b.prog.firstChild.style.width = total ? Math.round((step / total) * 100) + '%' : '0';
       if (preview) setPicture(b, preview, true);
-      if (!live.content && !live.thought) b.body.textContent = status;
     };
     live.think = (text) => {
       live.thought += text;
+      live.status = '';
       if (!b.think) {
         b.think = document.createElement('details'); b.think.className = 'think';
         const s = document.createElement('summary'); s.textContent = 'Размышления';
@@ -532,7 +576,7 @@
     switch (ev.t) {
       case 'status': live.progress(ev.text, 0, 0); break;
       case 'think': live.think(ev.text); break;
-      case 'delta': live.content += ev.text; setStatus(''); live.schedule(); break;
+      case 'delta': live.content += ev.text; live.status = ''; setStatus(''); live.schedule(); break;
       case 'preview': if (ev.b64) live.progress('Рисую: шаг ' + ev.step + ' из ' + ev.total, ev.step, ev.total, dataUrl(ev.b64)); break;
       case 'image': live.image = dataUrl(ev.b64); setPicture(live.b, live.image, false); break;
       case 'file': setStatus('Файл: ' + ev.name); break;
@@ -561,6 +605,7 @@
         try { await sleep(Math.min(1000 * fails, 5000), signal); } catch (x) { return false; }
         continue;
       }
+      if (!live.synced && typeof r.elapsed_ms === 'number') { live.startedAt = Date.now() - r.elapsed_ms; live.synced = true; }
       r.events.forEach((ev) => handleEvent(ev, live));
       after = r.next;
       if (r.done) return true;
@@ -572,6 +617,7 @@
     if (controller) controller.abort();
     controller = new AbortController();
     jobId = '';
+    lastStats = null;
     setBusy(true);
     const live = liveBubble(base);
     scrollDown(true);
@@ -616,12 +662,15 @@
   // Конец задачи: канонический вид берём с сервера (код и вывод, источники, файлы, название), а не собираем из событий
   async function finishJob(live, view) {
     if (live.timer) clearTimeout(live.timer);
+    clearInterval(live.tick);
     live.paint();
     const done = live.done;
     const chatId = conv && conv.id;
     jobId = '';
     controller = null;
     notice = live.errors.join('\n');
+    if (done && done.truncated && !notice) notice = 'Ответ обрезан: достигнут лимит токенов. Нажмите «Дописать».';
+    lastStats = done && done.stats ? { chatId, stats: done.stats } : null;
     if (done && (done.truncated || (done.state === 'error' && done.text))) interrupted = chatId; else if (interrupted === chatId) interrupted = 0;
     try {
       if (chatId) messages = await loadMessages(chatId);
