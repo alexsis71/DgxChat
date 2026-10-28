@@ -201,6 +201,20 @@ def skill_command(text):
     return "" if name == "image" else name
 
 
+def normalize_image_size(value):
+    """Размер картинки «ШxВ» (как в настройках приложения): разделитель x, ×, х или *, кратно 32, от 64 до 4096; пусто — без размера."""
+    text = re.sub(r"[×х*]", "x", str(value or "").strip().lower()).replace(" ", "")
+    if not text:
+        return ""
+    match = re.match(r"^(\d{1,5})x(\d{1,5})$", text)
+    if not match:
+        raise ValueError("bad image size")
+    width, height = int(match.group(1)), int(match.group(2))
+    if not (64 <= width <= 4096 and 64 <= height <= 4096 and width % 32 == 0 and height % 32 == 0):
+        raise ValueError("bad image size")
+    return "%dx%d" % (width, height)
+
+
 def parse_image_command(text):
     rest = re.sub(r"^\s*/image\s*", "", text, flags=re.I).strip()
     opts = {"png": False, "size": "", "prompt": ""}
@@ -232,6 +246,7 @@ class Job:
         self.finished = 0.0
         self.last_poll = time.time()
         self.reply = ""                 # накопленный текст ответа (в том числе частичный)
+        self.image_size = ""            # размер картинки по умолчанию (настройка клиента): когда нет размера в команде и образца
         self.base_seq = 0               # при продолжении — номер сохранённого сообщения, которое будет заменено
         self.truncated = False          # модель остановилась по лимиту токенов (finish_reason = length): ответ обрезан
         self.base = ""                  # при продолжении ответа — его уже сохранённое начало (с него начинается reply)
@@ -404,6 +419,10 @@ class Orchestrator:
         client_id = data.get("client_msg_id")
         if client_id is not None and (not isinstance(client_id, str) or not 0 < len(client_id) <= 60):
             raise ApiError(400, "bad client_msg_id")
+        try:
+            default_size = normalize_image_size(data.get("image_size"))
+        except ValueError:
+            raise ApiError(400, "bad image_size")
         tools = data.get("tools")
         if tools is not None and (not isinstance(tools, list) or any(t not in orch_tools.GROUPS for t in tools)):
             raise ApiError(400, "bad tools")
@@ -416,12 +435,13 @@ class Orchestrator:
             if running is not None and not running.done:
                 raise ApiError(409, "chat is busy")
             job = Job(uuid.uuid4().hex[:16], chat_id)
+            job.image_size = default_size
             self.jobs[job.id] = job
             self.by_chat[chat_id] = job.id
         request = {"text": text.strip(), "images": images, "retry": retry, "thinking": thinking, "system": system,
                    "client_id": client_id or (job.id + "u"), "model": data.get("model") if isinstance(data.get("model"), str) else "",
                    "tools": tools, "network": data.get("network") is not False, "files": files, "continue": cont,
-                   "auto_title": data.get("auto_title") is True}
+                   "auto_title": data.get("auto_title") is True, "image_size": default_size}
         threading.Thread(target=self._run, args=(job, request), daemon=True, name="job-" + job.id).start()
         return {"job_id": job.id}
 
@@ -951,6 +971,8 @@ class Orchestrator:
             size = image_size(base64.b64decode(reference))
             if size:
                 width, height = (round(size[0] / 32) * 32, round(size[1] / 32) * 32)
+        elif job.image_size:
+            width, height = (int(n) for n in job.image_size.split("x"))
         if not (limits["min_width"] <= width <= limits["max_width"] and limits["min_height"] <= height <= limits["max_height"]
                 and width % 32 == 0 and height % 32 == 0):
             raise LlmError("Размер должен быть кратен 32: ширина %d–%d, высота %d–%d." % (
