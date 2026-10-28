@@ -20,8 +20,25 @@ python3 serve.py --port 8801 --sandbox-upstream http://10.8.0.10:8020 --sandbox-
 ssh -L 8801:127.0.0.1:8801 dgx-sl        # со своего компьютера; страница: http://127.0.0.1:8801
 ```
 
-`serve.py` нужен только для разработки: он отдаёт страницу и проксирует `/llm/*`, чтобы страница и API были одного origin. За Caddy на NAS так же:
-статика в `/app/*`, остальное через уже существующие маршруты `/llm/*`, без CORS.
+`serve.py` нужен только для разработки: он отдаёт страницу и проксирует `/llm/*`, чтобы страница и API были одного origin.
+
+## Публикация на NAS (Caddy)
+
+Страница живёт на `https://ds888.dscloud.me:8002/app/`, API — на тех же origin по `/llm/sandbox/*` (без CORS; ключ чата вводится в настройках страницы ⚙).
+Скрипт [deploy/caddy-add-app-route.sh](deploy/caddy-add-app-route.sh) кладёт `index.html`, `style.css`, `app.js` в `www-app` рядом с Caddyfile и добавляет маршрут
+`/app/*` (статика без пароля, свой CSP с `data:` и `blob:` для картинок; общий заголовок `/llm/*` их запрещает, поэтому страница вне `/llm`). Старый веб-чат
+в `www` и маршрут `/llm/*` не затрагиваются. Скрипт делает резервную копию Caddyfile, проверяет конфиг и откатывает правку, если `reload` не прошёл.
+
+```bash
+# на компьютере: положить страницу и скрипт на NAS (scp на этом NAS не работает, поэтому tar поверх ssh)
+mkdir -p /tmp/webapp && cp web/index.html web/style.css web/app.js web/deploy/caddy-add-app-route.sh /tmp/webapp/
+tar cf - -C /tmp/webapp . | ssh nas-sl 'mkdir -p ~/caddy-bundle/web-app && tar xf - -C ~/caddy-bundle/web-app'
+# на NAS: проверка без root (покажет diff), затем применение от root
+DRY_RUN=1 sh ~/caddy-bundle/web-app/caddy-add-app-route.sh
+sudo sh ~/caddy-bundle/web-app/caddy-add-app-route.sh
+```
+
+Обновление страницы после правок: те же две команды с `tar`, затем `sudo sh ~/caddy-bundle/web-app/caddy-add-app-route.sh` (маршрут не дублируется, файлы заменяются).
 
 ## Что умеет
 
