@@ -22,13 +22,14 @@ import time
 import uuid
 from urllib.parse import urlsplit
 
+import orch_tools
 from shared_chats import ApiError, SKILL_NAME_RE
 
 ROLE_SYSTEM, ROLE_USER, ROLE_ASSISTANT, ROLE_TOOL = 0, 1, 2, 3
 MAX_IMAGES = 6
 MAX_IMAGE_B64 = ((2 * 1024 * 1024 + 2) // 3) * 4          # как в приложении: фото до 2 МБ
 MAX_TEXT = 200000
-MAX_ROUNDS = 3
+MAX_ROUNDS = 16                                            # кругов «модель → инструменты» в одном ответе; последний без инструментов
 MAX_SKILLS = 3
 FLUSH_INTERVAL = 0.04                                      # куски текста склеиваются в события не чаще 25 раз в секунду
 JOB_KEEP_S = 1800                                          # готовая задача хранится полчаса
@@ -196,6 +197,8 @@ class Job:
         self.finished = 0.0
         self.last_poll = time.time()
         self.reply = ""                 # накопленный текст ответа (в том числе частичный)
+        self.tools = None               # orch_tools.ToolState: файлы, источники и PDF этого ответа
+        self.limit_reached = False      # исчерпан лимит запусков кода
         self.image = ""                 # итоговое изображение (base64)
         self._pend_kind = ""
         self._pend_text = ""
@@ -286,8 +289,9 @@ class Job:
 
 
 class Orchestrator:
-    def __init__(self, store, llm_url, sd_url="", llm_key="", system_prompt="", model=""):
+    def __init__(self, store, llm_url, sd_url="", llm_key="", system_prompt="", model="", toolbox=None):
         self.store = store
+        self.toolbox = toolbox
         self.llm = Upstream(llm_url, llm_key)
         self.sd = Upstream(sd_url) if sd_url else None
         self.system_prompt = system_prompt
@@ -326,7 +330,7 @@ class Orchestrator:
         self.store.chat_info(chat_id)                     # 404, если чата нет
         retry = data.get("retry") is True
         text = data.get("text") or ""
-        if not retry and not str(text).strip() and not data.get("images"):
+        if not retry and not str(text).strip() and not data.get("images") and not data.get("files"):
             raise ApiError(400, "text is required")
         if not isinstance(text, str) or len(text) > MAX_TEXT:
             raise ApiError(413 if isinstance(text, str) else 400, "bad text")
@@ -348,6 +352,12 @@ class Orchestrator:
         client_id = data.get("client_msg_id")
         if client_id is not None and (not isinstance(client_id, str) or not 0 < len(client_id) <= 60):
             raise ApiError(400, "bad client_msg_id")
+        tools = data.get("tools")
+        if tools is not None and (not isinstance(tools, list) or any(t not in orch_tools.GROUPS for t in tools)):
+            raise ApiError(400, "bad tools")
+        files = data.get("files") or []
+        if not isinstance(files, list) or any(isinstance(i, bool) or not isinstance(i, int) for i in files):
+            raise ApiError(400, "bad files")
         with self.lock:
             self._gc()
             running = self.jobs.get(self.by_chat.get(chat_id))
@@ -357,7 +367,8 @@ class Orchestrator:
             self.jobs[job.id] = job
             self.by_chat[chat_id] = job.id
         request = {"text": text.strip(), "images": images, "retry": retry, "thinking": thinking, "system": system,
-                   "client_id": client_id or (job.id + "u"), "model": data.get("model") if isinstance(data.get("model"), str) else ""}
+                   "client_id": client_id or (job.id + "u"), "model": data.get("model") if isinstance(data.get("model"), str) else "",
+                   "tools": tools, "network": data.get("network") is True, "files": files}
         threading.Thread(target=self._run, args=(job, request), daemon=True, name="job-" + job.id).start()
         return {"job_id": job.id}
 
@@ -385,7 +396,11 @@ class Orchestrator:
                 job.emit("error", text="Внутренняя ошибка: %s" % error)
                 state = "error"
             seq = revision = 0
-            if job.reply or job.image:
+            tools = job.tools
+            if tools is not None and tools.sources and job.reply:
+                job.emit("sources", items=list(tools.sources))
+                job.reply += orch_tools.format_sources(tools.sources)
+            if job.reply or job.image or (tools is not None and (tools.file_ids or tools.pdf)):
                 try:
                     saved = self._save_answer(job)
                     seq, revision = saved["seq"], saved["revision"]
@@ -393,16 +408,40 @@ class Orchestrator:
                     log("job %s: saving the answer failed: %r" % (job.id, error))
                     job.emit("error", text="Не удалось сохранить ответ: %s" % error)
                     state = "error"
+                    self._drop_files(job)
+            else:
+                self._drop_files(job)
             job.emit("done", state=state, seq=seq, revision=revision, text=job.reply)
         finally:
             job.finish(state)
 
     def _save_answer(self, job):
-        content = job.reply or ("Изображение создано." if job.image else "")
+        tools = job.tools
+        content = job.reply or ("Изображение создано." if job.image else "Готово." if tools is not None else "")
         data = {"role": ROLE_ASSISTANT, "content": content, "client_msg_id": job.id}
         if job.image:
             data["image_base64"] = job.image
+        if tools is not None:
+            if tools.file_ids:
+                data["files"] = list(tools.file_ids)
+            if tools.pdf:
+                data["file_name"], data["file_base64"] = tools.pdf
         return self.store.add_message(job.chat_id, data)
+
+    def _drop_files(self, job):
+        """Файлы ответа, который не сохранился, никому не нужны: убираем их, а не оставляем висеть без сообщения."""
+        if job.tools is None:
+            return
+        for file_id in job.tools.file_ids:
+            try:
+                self.store.delete_unlinked(job.chat_id, file_id)
+            except ApiError:
+                pass
+
+    def say(self, job, text):
+        """Текст в ответ от оркестратора (не от модели): блок кода и вывода, он сохраняется вместе с ответом."""
+        job.reply += text
+        job.text("delta", text)
 
     def _answer(self, job, request):
         chat_id = job.chat_id
@@ -414,10 +453,14 @@ class Orchestrator:
             if not rows or rows[-1]["role"] != ROLE_USER:
                 raise ApiError(409, "nothing to retry")
         else:
-            message = {"role": ROLE_USER, "content": request["text"] or ("Что на этих изображениях?" if len(request["images"]) > 1 else "Что на фото?"),
+            message = {"role": ROLE_USER, "content": request["text"] or (
+                           "Что на этих изображениях?" if len(request["images"]) > 1 else "Что на фото?" if request["images"] else
+                           "Посмотри приложенные файлы."),
                        "client_msg_id": request["client_id"]}
             if request["images"]:
                 message["image_base64"] = "\n".join(request["images"])
+            if request["files"]:
+                message["files"] = request["files"]
             saved = self.store.add_message(chat_id, message)
             job.emit("user", seq=saved["seq"], revision=saved["revision"])
         rows = self.store.messages(chat_id)["messages"]
@@ -483,7 +526,7 @@ class Orchestrator:
                 else:
                     out.append({"role": "user", "content": row["content"]})
             elif row["role"] == ROLE_ASSISTANT:
-                content = row["content"] or ("Изображение создано." if row.get("image_base64") else "")
+                content = orch_tools.strip_sources(row["content"]) or ("Изображение создано." if row.get("image_base64") else "")
                 out.append({"role": "assistant", "content": content})
         return out
 
@@ -500,23 +543,42 @@ class Orchestrator:
 
     def _chat(self, job, rows, request):
         messages = self._api_messages(rows, request)
+        box = self.toolbox
+        state = None
+        if box is not None:
+            state = box.new_state(job.chat_id, request["tools"], request["network"])
+            job.tools = state
+            note = box.notes(state)
+            if note:
+                messages[0]["content"] += "\n\n" + note
         user_images = (rows[-1].get("image_base64") or "").split("\n")[0]
         image_done = False
         skill_tries = 0
         skill_saved = False
         for round_no in range(MAX_ROUNDS):
+            last = round_no >= MAX_ROUNDS - 1
             tools = []
-            if self.sd is not None and not image_done and round_no < MAX_ROUNDS - 1:
-                tools.append(IMAGE_TOOL)
-            if not skill_saved and round_no < MAX_ROUNDS - 1:
-                tools.append(SKILL_TOOL)
+            if not last:
+                if box is not None:
+                    tools.extend(box.declarations(state))
+                if self.sd is not None and not image_done:
+                    tools.append(IMAGE_TOOL)
+                if not skill_saved:
+                    tools.append(SKILL_TOOL)
             result = self._stream(job, messages, tools, request)
             if not result["calls"]:
+                return "complete"
+            if last:
+                job.limit_reached = True
                 return "complete"
             messages.append({"role": "assistant", "content": result["text"] or None, "tool_calls": [
                 {"id": c["id"], "type": "function", "function": {"name": c["name"], "arguments": c["args"]}} for c in result["calls"]]})
             for call in result["calls"]:
-                if call["name"] == "generate_image" and self.sd is not None:
+                if job.cancelled:
+                    raise Cancelled()
+                if box is not None and box.handles(call["name"]):
+                    tool_text = box.execute(self, job, call, state)
+                elif call["name"] == "generate_image" and self.sd is not None:
                     if image_done:
                         tool_text = "Изображение уже создано в этом запросе. Не вызывай инструмент повторно."
                     else:
@@ -533,6 +595,12 @@ class Orchestrator:
                 else:
                     tool_text = "Неизвестный инструмент: " + call["name"]
                 messages.append({"role": "tool", "tool_call_id": call["id"], "content": tool_text})
+            if job.cancelled:
+                raise Cancelled()
+            # Сообщения с картинками идут только после всех ответов инструментов: порядок tool_calls → tool не прерывается
+            if state is not None and state.vision:
+                messages.extend(state.vision)
+                state.vision = []
         return "complete"
 
     def _tool_image(self, job, call, reference):

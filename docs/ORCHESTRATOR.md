@@ -7,15 +7,15 @@
 
 ## Включение
 
-Drop-in [dgx-sandbox-orchestrator.conf](../tools/sandbox/systemd/dgx-sandbox-orchestrator.conf) задаёт `DGX_SANDBOX_LLM_URL` (сервер модели) и
-`DGX_SANDBOX_SD_URL` (sd-server). Необязательно: `DGX_SANDBOX_LLM_KEY_FILE`, `DGX_SANDBOX_SYSTEM_PROMPT_FILE`. `GET /health` показывает
+Drop-in [dgx-sandbox-orchestrator.conf](../tools/sandbox/systemd/dgx-sandbox-orchestrator.conf) задаёт `DGX_SANDBOX_LLM_URL` (сервер модели),
+`DGX_SANDBOX_SD_URL` (sd-server) и `DGX_SANDBOX_SEARX_URL` (SearXNG, JSON включён; без него нет `web_search`). Необязательно: `DGX_SANDBOX_LLM_KEY_FILE`, `DGX_SANDBOX_SYSTEM_PROMPT_FILE`. `GET /health` показывает
 `"orchestrator": true`. Маршруты идут под префиксом `/shared/`, поэтому настройки Caddy не меняются.
 
 ## API (все маршруты с токеном песочницы)
 
 | Запрос | Что делает |
 |---|---|
-| `POST /shared/jobs {chat_id, text, images[], thinking, system, model, retry, client_msg_id}` | Записывает вопрос в чат и запускает ответ; `{job_id}`. `images` — JPEG/PNG (data URL или base64), до 6 штук по 2 МБ; `thinking` — `off`, `low`, `medium`, `xhigh`; `retry: true` повторяет ответ на последний вопрос. Чат занят — 409 |
+| `POST /shared/jobs {chat_id, text, images[], files[], thinking, system, model, retry, client_msg_id, tools[], network}` | Записывает вопрос в чат и запускает ответ; `{job_id}`. `images` — JPEG/PNG (data URL или base64), до 6 штук по 2 МБ; `files` — номера файлов, уже загруженных в чат (`PUT /shared/chats/<id>/files`): они привязываются к вопросу и лежат в рабочем каталоге кода; `thinking` — `off`, `low`, `medium`, `xhigh`; `retry: true` повторяет ответ на последний вопрос; `tools` — какие группы инструментов включить (`search`, `code`, `pdf`; без поля — все доступные на сервере); `network: true` — клиент разрешил коду интернет для этого вопроса. Чат занят — 409 |
 | `GET /shared/jobs/<id>/events?after=N&wait=20` | События с номером больше N; если новых нет, ждёт до `wait` секунд (не более 25). Ответ: `{events, next, done, state}`; следующий запрос — `after=next` |
 | `GET /shared/jobs/<id>` | Состояние задачи |
 | `POST /shared/jobs/<id>/cancel` | Остановить: частично полученный ответ сохраняется |
@@ -23,19 +23,30 @@ Drop-in [dgx-sandbox-orchestrator.conf](../tools/sandbox/systemd/dgx-sandbox-orc
 
 События (`i` — подряд идущий номер, `t` — тип): `user` (вопрос сохранён: `seq`, `revision`), `status` (`text`), `think` и `delta` (`text`, куски склеены не чаще
 25 раз в секунду), `preview` (`b64`, `step`, `total`: кадр генерации, в старых событиях `b64` обнуляется), `image` (`b64` итоговой картинки),
-`error` (`text`), `done` (`state`: `complete`, `stopped`, `error`; `seq`, `revision` сохранённого ответа, `text`).
+`file` (`id`, `name`, `size`: код или страница создали файл, он будет привязан к ответу; у PDF `id` равен 0), `sources` (`items`: `[{title, url}]`, перед `done`),
+`error` (`text`), `done` (`state`: `complete`, `stopped`, `error`; `seq`, `revision` сохранённого ответа, `text`). Итоговый `text` в `done` — то, что
+сохранено в чате: к потоку `delta` в нём добавлены блок «Источники:» (как в приложении) и текст оркестратора (код и его вывод); клиент показывает именно его.
 
-## Что умеет первый этап
+## Что умеет
 
 * Поток текста и размышлений модели, vision (все изображения последнего вопроса с ними), повтор ответа.
 * `/image [--png] [ШxВ] описание` напрямую в sd-server (с превью шагов и отменой) и инструмент `generate_image` для модели; фото вопроса служит образцом.
 * Скиллы: `/имя` подмешивает текст скилла (до трёх, новые первыми), инструмент `save_skill` сохраняет новый.
 * Обрыв потока модели: начало ответа сохраняется, в событиях `error` и `done` со `state: error`.
+* Инструменты ([orch_tools.py](../tools/sandbox/orch_tools.py)) те же, что у приложения, и с теми же лимитами на ответ (до 16 кругов «модель → инструменты»):
+  * `search`: `web_search` (SearXNG, до 2 запросов), `fetch_url` (до 3 страниц), `show_image` (до 4), `screenshot_url` (до 3). Найденные и прочитанные
+    страницы попадают в блок «Источники:» ответа.
+  * `code`: `run_python` и `run_bash` в песочнице (до 12 запусков). Рабочий каталог — файлы чата (вложения и созданные ранее), служебные файлы `_*`
+    живут между вопросами чата (сессия `s<chat_id>-0`). Блок кода и вывода дописывается к ответу; новые файлы сохраняются в чате и привязываются к
+    ответу. Интернет коду даёт только клиент (`network: true`) и только если сервер его выдаёт (`--network-on-request`).
+  * `pdf`: `create_pdf`, файл лежит в полях `file_name`/`file_base64` ответа, как у приложения.
+* Картинки страниц и снимки модель видит отдельным сообщением после ответов инструментов круга.
 
-Не вошло (следующие этапы): поиск и чтение страниц, запуск кода, PDF, документы, автоназвание диалога, «Дописать» оборванного ответа.
+Не вошло (следующие этапы): документы (PDF и текстовые файлы в вопросе), автоназвание диалога, «Дописать» оборванного ответа.
 
 ## Служебное
 
 * Задача хранится 30 минут после завершения; задачу, которую никто не читает 10 минут, сервер отменяет, чтобы не жечь GPU впустую.
 * Один чат — одна идущая задача. Перезапуск сервера песочницы обрывает идущие задачи (начало ответа при этом не сохраняется).
-* Проверки: `python tests/check_orchestrator.py` (подмена модели и sd-server, затем сквозная проверка через настоящий HTTP-сервер).
+* Проверки: `python tests/check_orchestrator.py` (подмена модели и sd-server, затем сквозная проверка через настоящий HTTP-сервер) и
+  `python tests/check_orch_tools.py` (инструменты на подмене модели, поиска и песочницы).

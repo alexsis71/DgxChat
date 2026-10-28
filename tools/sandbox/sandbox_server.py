@@ -52,6 +52,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # shared_chats.py лежит рядом (в том числе при импорте из тестов)
+import orch_tools  # noqa: E402
 import orchestrator  # noqa: E402
 import shared_chats  # noqa: E402
 
@@ -522,7 +523,10 @@ class Runner:
             if prompt_file and os.path.isfile(os.path.expanduser(prompt_file)):
                 with open(os.path.expanduser(prompt_file), encoding="utf-8") as handle:
                     prompt = handle.read().strip()
-            self.orch = orchestrator.Orchestrator(self.shared, llm_url, getattr(args, "sd_url", ""), key, prompt)
+            searx_url = getattr(args, "searx_url", "")
+            searx = orch_tools.Searx(orchestrator.Upstream(searx_url)) if searx_url else None
+            toolbox = orch_tools.ToolBox(self.shared, RunnerBackend(self), searx)
+            self.orch = orchestrator.Orchestrator(self.shared, llm_url, getattr(args, "sd_url", ""), key, prompt, toolbox=toolbox)
             self.orch_api = orchestrator.OrchApi(self.orch)
         self.cache.fallback = self.shared.blob_bytes  # /run со ссылкой на файл общего чата берёт его прямо из хранилища
         self._session_locks = {}
@@ -793,6 +797,62 @@ class Runner:
             self.slots.release()
 
 
+def valid_url(url):
+    """Адрес для чтения страниц и картинок: http(s) без пробелов и управляющих символов, не длиннее MAX_URL_LENGTH."""
+    return (isinstance(url, str) and bool(url.strip()) and len(url) <= MAX_URL_LENGTH
+            and not any(c.isspace() or ord(c) < 32 for c in url.strip())
+            and url.strip().lower().startswith(("http://", "https://")))
+
+
+class RunnerBackend:
+    """Что оркестратору нужно от песочницы (orch_tools.ToolBox): запуск кода, чтение страниц и картинок, PDF.
+
+    Те же операции, что у маршрутов /run, /fetch, /image, /screenshot и /pdf/create, но вызываются внутри процесса."""
+
+    def __init__(self, runner):
+        self.runner = runner
+
+    def can_fetch(self):
+        return self.runner.network_for(True) != "none"
+
+    can_network = can_fetch
+
+    def run(self, code, network, files, session, shell, timeout):
+        if len(code.encode("utf-8")) > MAX_CODE_BYTES:
+            return {"error": "код слишком длинный"}
+        parsed, problem = parse_input_files(files, self.runner.cache)
+        if problem:
+            return {"error": "файлы диалога недоступны коду: %s" % problem[1]}
+        return self.runner.run(code, network is True, parsed, session, shell is True, timeout)
+
+    def _page_worker(self, script, url, limit, **extra):
+        if not valid_url(url):
+            return {"error": "некорректный адрес"}
+        net = self.runner.network_for(True)
+        if net == "none":
+            return {"error": "доступ в интернет на сервере выключен"}
+        payload = json.dumps(dict({"url": url.strip()}, **extra.pop("payload", {}))).encode()
+        return self.runner.worker(script, payload, limit, network=net, **extra)
+
+    def fetch(self, url):
+        return self._page_worker("fetch_url.py", url, MAX_FETCH_RESULT_BYTES, timeout=FETCH_TIMEOUT)
+
+    def image(self, url):
+        return self._page_worker("fetch_image.py", url, MAX_IMAGE_RESULT_BYTES, timeout=IMAGE_TIMEOUT)
+
+    def screenshot(self, url, part):
+        if not 1 <= part <= MAX_SHOT_PART:
+            return {"error": "часть страницы от 1 до %d" % MAX_SHOT_PART}
+        return self._page_worker("screenshot_url.py", url, MAX_IMAGE_RESULT_BYTES, timeout=SHOT_TIMEOUT,
+                                 pids=SHOT_PIDS, memory=SHOT_MEMORY, payload={"part": part})
+
+    def pdf(self, title, content):
+        if len(content.encode("utf-8")) > MAX_CONTENT_BYTES:
+            return {"error": "документ слишком длинный"}
+        payload = json.dumps({"title": title or "", "content": content}).encode()
+        return self.runner.worker("render_pdf.py", payload, MAX_PDF_RESULT_BYTES)
+
+
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
 
 
@@ -1004,9 +1064,7 @@ def make_handler(runner: Runner, token: str = ""):
                 if data is None:
                     return
                 url = data.get("url")
-                if (not isinstance(url, str) or not url.strip() or len(url) > MAX_URL_LENGTH
-                        or any(c.isspace() or ord(c) < 32 for c in url.strip())
-                        or not url.strip().lower().startswith(("http://", "https://"))):
+                if not valid_url(url):
                     return self._send(400, {"error": "bad url"})
                 net = runner.network_for(True)
                 if net == "none":
@@ -1081,6 +1139,9 @@ def main():
                    help="файл с ключом API сервера модели (Bearer), если он его требует")
     p.add_argument("--sd-url", default=os.environ.get("DGX_SANDBOX_SD_URL", ""),
                    help="адрес sd-server (например http://127.0.0.1:8010): генерация изображений оркестратором")
+    p.add_argument("--searx-url", default=os.environ.get("DGX_SANDBOX_SEARX_URL", ""),
+                   help="адрес SearXNG (например http://127.0.0.1:8888, JSON включён): поиск в интернете для оркестратора. "
+                        "Пусто — без web_search. Переменная DGX_SANDBOX_SEARX_URL")
     p.add_argument("--system-prompt-file", default=os.environ.get("DGX_SANDBOX_SYSTEM_PROMPT_FILE", ""),
                    help="файл системного промпта оркестратора по умолчанию (клиент может прислать свой)")
     p.add_argument("--cpus", type=float, default=1.0)
