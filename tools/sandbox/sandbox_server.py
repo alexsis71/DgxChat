@@ -52,6 +52,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # shared_chats.py лежит рядом (в том числе при импорте из тестов)
+import orchestrator  # noqa: E402
 import shared_chats  # noqa: E402
 
 MAX_CODE_BYTES = 64 * 1024
@@ -506,6 +507,23 @@ class Runner:
         shared_dir = getattr(args, "shared_dir", "") or (os.path.expanduser(args.cache_dir).rstrip("/\\") + "-shared")
         self.shared = shared_chats.SharedStore(os.path.expanduser(shared_dir))
         self.shared_api = shared_chats.SharedApi(self.shared)
+        # оркестратор ответов (цикл «вопрос → модель → инструменты» на сервере): нужен адрес сервера модели
+        self.orch = None
+        self.orch_api = None
+        llm_url = getattr(args, "llm_url", "")
+        if llm_url:
+            key = ""
+            key_file = getattr(args, "llm_key_file", "")
+            if key_file:
+                with open(os.path.expanduser(key_file), encoding="utf-8") as handle:
+                    key = handle.read().strip()
+            prompt = ""
+            prompt_file = getattr(args, "system_prompt_file", "")
+            if prompt_file and os.path.isfile(os.path.expanduser(prompt_file)):
+                with open(os.path.expanduser(prompt_file), encoding="utf-8") as handle:
+                    prompt = handle.read().strip()
+            self.orch = orchestrator.Orchestrator(self.shared, llm_url, getattr(args, "sd_url", ""), key, prompt)
+            self.orch_api = orchestrator.OrchApi(self.orch)
         self.cache.fallback = self.shared.blob_bytes  # /run со ссылкой на файл общего чата берёт его прямо из хранилища
         self._session_locks = {}
         self._session_guard = threading.Lock()
@@ -839,6 +857,8 @@ def make_handler(runner: Runner, token: str = ""):
         def _shared_get(self):
             parts = urlsplit(self.path)
             query = {key: values[0] for key, values in parse_qs(parts.query).items()}
+            if runner.orch_api is not None and runner.orch_api.handles("GET", parts.path):
+                return self._shared_call(lambda: runner.orch_api.get(parts.path, query))
             self._shared_call(lambda: runner.shared_api.get(parts.path, query))
 
         def _shared_post(self):
@@ -846,6 +866,8 @@ def make_handler(runner: Runner, token: str = ""):
             if data is None:
                 return
             parts = urlsplit(self.path)
+            if runner.orch_api is not None and runner.orch_api.handles("POST", parts.path):
+                return self._shared_call(lambda: runner.orch_api.post(parts.path, data))
             self._shared_call(lambda: runner.shared_api.post(parts.path, data))
 
         def _shared_put(self):
@@ -900,6 +922,7 @@ def make_handler(runner: Runner, token: str = ""):
                                                   "on_request" if runner.args.network_on_request else "off"),
                                  "pdf": True, "files": True, "file_cache": True, "timeout_s": runner.args.timeout,
                                  "repos": bool(getattr(runner.args, "repos_dir", "")), "shared_chats": True,
+                                 "orchestrator": runner.orch is not None,
                                  "fetch": runner.network_for(True) != "none"})
             else:
                 self._send(404, {"error": "not found"})
@@ -1051,6 +1074,15 @@ def main():
     p.add_argument("--shared-dir", default=os.environ.get("DGX_SANDBOX_SHARED_DIR", ""),
                    help="хранилище общих чатов для вкладки «Общие» приложения (SQLite и файлы по sha256): постоянные данные, не кэш; "
                         "пусто — <cache-dir>-shared (только для проверок). На DGX задаётся переменной DGX_SANDBOX_SHARED_DIR (drop-in systemd)")
+    p.add_argument("--llm-url", default=os.environ.get("DGX_SANDBOX_LLM_URL", ""),
+                   help="адрес сервера модели (OpenAI-совместимый, например http://127.0.0.1:8002): включает оркестратор ответов "
+                        "(маршруты /shared/jobs). Пусто — оркестратор выключен. Переменная DGX_SANDBOX_LLM_URL")
+    p.add_argument("--llm-key-file", default=os.environ.get("DGX_SANDBOX_LLM_KEY_FILE", ""),
+                   help="файл с ключом API сервера модели (Bearer), если он его требует")
+    p.add_argument("--sd-url", default=os.environ.get("DGX_SANDBOX_SD_URL", ""),
+                   help="адрес sd-server (например http://127.0.0.1:8010): генерация изображений оркестратором")
+    p.add_argument("--system-prompt-file", default=os.environ.get("DGX_SANDBOX_SYSTEM_PROMPT_FILE", ""),
+                   help="файл системного промпта оркестратора по умолчанию (клиент может прислать свой)")
     p.add_argument("--cpus", type=float, default=1.0)
     p.add_argument("--concurrency", type=int, default=2)
     p.add_argument("--allow-network", action="store_true",
