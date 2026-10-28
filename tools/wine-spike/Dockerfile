@@ -9,7 +9,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY deb/*.deb /tmp/deb/
 RUN apt-get update && apt-get install -y --no-install-recommends /tmp/deb/hangover-*.deb \
     && rm -rf /var/lib/apt/lists/* /tmp/deb
-ENV WINEPREFIX=/wine WINEDEBUG=-all WINEDLLOVERRIDES="mscoree,mshtml=" DISPLAY=:99
+ENV WINEPREFIX=/wine WINEDEBUG=-all WINEDLLOVERRIDES="mscoree,mshtml="
 COPY local.conf /etc/fonts/local.conf
 RUN fc-cache -f
 COPY run.sh /run.sh

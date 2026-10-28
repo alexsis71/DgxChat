@@ -8,7 +8,9 @@ mkdir -p "$OUT"
 EXE=${EXE:-/app/DgxChat.exe}
 WAIT=${WAIT:-25}
 export HODLL=${HODLL:-libwow64fex.dll}
-Xvfb :99 -screen 0 1280x900x24 >"$OUT/xvfb.log" 2>&1 &
+# при --network host абстрактные сокеты X общие у всех контейнеров: для параллельных запусков задавайте разные DISPLAY
+export DISPLAY=${DISPLAY:-:99}
+Xvfb "$DISPLAY" -screen 0 1280x900x24 >"$OUT/xvfb.log" 2>&1 &
 sleep 2
 {
   echo "emulator: $HODLL"
@@ -18,6 +20,13 @@ sleep 2
 START=$(date +%s)
 wineboot -i >"$OUT/wineboot.log" 2>&1
 echo "wineboot: $(( $(date +%s) - START )) s" >>"$OUT/info.txt"
+
+# Отрисовка Direct3D в Wine: gdi (программная), vulkan, gl; пусто — по умолчанию
+D3D_RENDERER=${D3D_RENDERER-gdi}
+if [ -n "${D3D_RENDERER:-}" ]; then
+  wine reg add "HKCU\Software\Wine\Direct3D" /v renderer /d "$D3D_RENDERER" /f >/dev/null 2>&1
+  echo "d3d renderer: $D3D_RENDERER" >>"$OUT/info.txt"
+fi
 
 # Шрифт с символами (☰ ▾ ⚙ в интерфейсе) вместо отсутствующего Segoe UI
 wine reg add "HKCU\\Software\\Wine\\Fonts\\Replacements" /v "Segoe UI" /d "DejaVu Sans" /f >/dev/null 2>&1
@@ -31,7 +40,7 @@ if [ -n "${BASEURL:-}" ] && [ -n "$APPDATA_DIR" ]; then
 fi
 
 if [ "${VNC:-0}" = "1" ]; then
-  x11vnc -display :99 -forever -shared -nopw -quiet -rfbport 5900 >"$OUT/x11vnc.log" 2>&1 &
+  x11vnc -display "$DISPLAY" -forever -shared -nopw -quiet -rfbport 5900 >"$OUT/x11vnc.log" 2>&1 &
   websockify --web /usr/share/novnc 6080 localhost:5900 >"$OUT/novnc.log" 2>&1 &
 fi
 
