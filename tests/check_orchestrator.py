@@ -295,6 +295,23 @@ def main():
         job, events = ask("/image 100x100 bad size")
         assert events[-1]["state"] == "error" and any(e["t"] == "error" and "кратен 32" in e["text"] for e in events)
 
+        # --- размер по умолчанию (настройка клиента): без размера в команде и без образца; размер в команде и образец главнее
+        job, events = ask("/image a green apple", image_size="768 × 512")
+        body = STATE["sd_bodies"][-1]
+        assert (body["width"], body["height"]) == (768, 512), body
+        job, events = ask("/image 256x256 a green apple", image_size="768x512")
+        assert (STATE["sd_bodies"][-1]["width"], STATE["sd_bodies"][-1]["height"]) == (256, 256)
+        job, events = ask("draw a cat", image_size="640x384")
+        assert (STATE["sd_bodies"][-1]["width"], STATE["sd_bodies"][-1]["height"]) == (640, 384), "инструмент тоже берёт размер по умолчанию"
+        job, events = ask("/image a green apple")
+        assert (STATE["sd_bodies"][-1]["width"], STATE["sd_bodies"][-1]["height"]) == (1024, 1024)
+        for bad_size in ("100x100", "1000x1000", "abc", "8192x8192", "1024"):
+            try:
+                orch.start({"chat_id": chat, "text": "x", "image_size": bad_size})
+                raise AssertionError("ожидалась ошибка для размера %r" % bad_size)
+            except ApiError as error:
+                assert error.status == 400, bad_size
+
         # --- обрыв потока модели: начало ответа сохраняется, ошибка в событиях
         job, events = ask("partial")
         assert events[-1]["state"] == "error" and events[-1]["text"] == "abc", events[-1]
