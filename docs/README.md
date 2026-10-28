@@ -47,6 +47,7 @@
 - [OPERATIONS.md](OPERATIONS.md): схема инфраструктуры, маршруты Caddy, сервисы на DGX, сборка и установка, тесты, разбор неисправностей.
 - [CAMERA_VISION.md](CAMERA_VISION.md): фото и распознавание.
 - [IMAGE_GENERATION.md](IMAGE_GENERATION.md): генерация и правка картинок.
+- [ORCHESTRATOR.md](ORCHESTRATOR.md): оркестратор ответов на DGX: задачи с возобновляемым чтением событий, основа для веб-клиента.
 - [SKILLS.md](SKILLS.md): скиллы, вызов `/имя`, сохранение из диалога, хранение на DGX.
 - [SHARED_CHATS.md](SHARED_CHATS.md): общие чаты на DGX, копирование, хранилище и резервная копия.
 - [CODE_SANDBOX.md](CODE_SANDBOX.md): песочница кода и bash, файлы и кэш, служебные файлы, снимки страниц, PDF и OCR, согласие на интернет.

@@ -211,6 +211,9 @@ resourcestring
   SPhotoFile = 'Выбрать файл…';
   SPhotoRemove = 'Убрать фото';
   SPhotoRemoveSub = 'Фото к вопросу уже прикреплено';
+  SPhotoRemoveManySub = 'Прикреплено фото: %d (убираются все)';
+  SImagesPrefix = '[Фото: %d]';
+  SImagesLimit = 'Не больше %d фото в сообщении';
   SPhotoQuestion = 'Что на этом изображении?';
   SCameraDenied = 'Нет доступа к камере. Разрешите её в настройках приложения.';
   SPhotoFailed = 'Не удалось получить снимок.';
@@ -835,9 +838,11 @@ begin
       end;
       LPrefix := LPrefix + Format(SFilesPrefix, [LNames]) + sLineBreak;
     end;
+    if (AMessage.Role = crUser) and (ImageCount(AMessage.ImageBase64) > 1) then
+      LPrefix := LPrefix + Format(SImagesPrefix, [ImageCount(AMessage.ImageBase64)]) + sLineBreak;
     LBubble := FView.Add(AMessage.Role, LPrefix + AMessage.Content);
     if AMessage.ImageBase64 <> '' then
-      FView.SetImage(LBubble, AMessage.ImageBase64);
+      FView.SetImage(LBubble, FirstImage(AMessage.ImageBase64));
   end;
   if (AMessage.Role = crAssistant) and (AMessage.FileBase64 <> '') then
     FView.SetFile(LBubble, AMessage.FileName, AMessage.FileBase64);
@@ -909,7 +914,12 @@ begin
   // «+» крупный значок, подписи «PDF» и «Файл» — обычным мелким текстом
   ButtonText(FBtnPhoto).Font.Size := 12;
   if FPendingImage <> '' then
-    ButtonText(FBtnPhoto).Text := ''
+  begin
+    if ImageCount(FPendingImage) > 1 then
+      ButtonText(FBtnPhoto).Text := '×' + IntToStr(ImageCount(FPendingImage))
+    else
+      ButtonText(FBtnPhoto).Text := '';
+  end
   else if (FService <> nil) and (FService.DocumentName <> '') then
   begin
     // PDF и файлы вместе: под «PDF» второй строкой число файлов
@@ -941,7 +951,14 @@ var
 begin
   if (ABitmap = nil) or ABitmap.IsEmpty then
     raise Exception.Create(SPhotoFailed);
-  FService.ClearReference;
+  // Фото добавляются по одному, до предела; образец для правки сбрасывается только при первом
+  if ImageCount(FPendingImage) >= MAX_MESSAGE_IMAGES then
+  begin
+    ShowToast(Format(SImagesLimit, [MAX_MESSAGE_IMAGES]));
+    Exit;
+  end;
+  if FPendingImage = '' then
+    FService.ClearReference;
   LBitmap := TBitmap.Create;
   try
     LBitmap.Assign(ABitmap);
@@ -969,13 +986,17 @@ begin
       LSurface.Free;
     end;
 
-    // Миниатюра вместо подписи «Фото»; нажатие снова открывает меню с удалением вложения.
-    FBtnPhoto.Fill.Kind := TBrushKind.Bitmap;
-    FBtnPhoto.Fill.Bitmap.WrapMode := TWrapMode.TileStretch;
-    FBtnPhoto.Fill.Bitmap.Bitmap.Assign(LBitmap);
-    FPendingImage := LEncoded;
-    ButtonText(FBtnPhoto).Text := '';
-    UpdateSendCaption;
+    // Миниатюра первого фото вместо подписи «Фото» (при нескольких на ней число); нажатие открывает меню с удалением вложений.
+    if FPendingImage = '' then
+    begin
+      FBtnPhoto.Fill.Kind := TBrushKind.Bitmap;
+      FBtnPhoto.Fill.Bitmap.WrapMode := TWrapMode.TileStretch;
+      FBtnPhoto.Fill.Bitmap.Bitmap.Assign(LBitmap);
+      FPendingImage := LEncoded;
+    end
+    else
+      FPendingImage := FPendingImage + #10 + LEncoded;
+    UpdateAttachCaption;
   finally
     LBitmap.Free;
   end;
@@ -1085,13 +1106,19 @@ var
   LList: TfrmList;
   LEntries: TArray<TListEntry>;
   LLife: ILifetime;
+  LRemoveSub: string;
 begin
   if FBusyUi or FPhotoBusy then
     Exit;
   LLife := FLife;
   LEntries := nil;
   if FPendingImage <> '' then
-    LEntries := LEntries + [TListEntry.Create('remove', SPhotoRemove, SPhotoRemoveSub, False)];
+  begin
+    LRemoveSub := SPhotoRemoveSub;
+    if ImageCount(FPendingImage) > 1 then
+      LRemoveSub := Format(SPhotoRemoveManySub, [ImageCount(FPendingImage)]);
+    LEntries := LEntries + [TListEntry.Create('remove', SPhotoRemove, LRemoveSub, False)];
+  end;
   if FService.DocumentName <> '' then
     LEntries := LEntries + [TListEntry.Create('removepdf', SPdfRemove, FService.DocumentName, False)];
   if FService.PendingFileCount > 0 then
@@ -1435,7 +1462,10 @@ begin
       LBitmap := TBitmap.Create;
       try
         LBitmap.LoadFromStream(LStream);
-        // Для vision — то же вложение, что снимок: уменьшение до предела и JPEG
+        // Для vision — то же вложение, что снимок: уменьшение до предела и JPEG. «В сообщение» добавляет фото к уже
+        // прикреплённым, «Изменить» заменяет их: образцом для правки служит одна картинка
+        if AEdit then
+          ClearPhoto;
         AttachBitmap(LBitmap);
       finally
         LBitmap.Free;
@@ -1516,9 +1546,12 @@ begin
       LPrefix := Format(SPdfPrefix, [LDocName]) + sLineBreak;
     if LFileNames <> '' then
       LPrefix := LPrefix + Format(SFilesPrefix, [LFileNames]) + sLineBreak;
+    // Несколько фото: в пузыре миниатюра первого и число
+    if ImageCount(AImage) > 1 then
+      LPrefix := LPrefix + Format(SImagesPrefix, [ImageCount(AImage)]) + sLineBreak;
     LUserBubble := FView.Add(crUser, LPrefix + AText);
     if AImage <> '' then
-      FView.SetImage(LUserBubble, AImage);
+      FView.SetImage(LUserBubble, FirstImage(AImage));
   end;
   FCurrentBubble := FView.Add(crAssistant, SThinking);
   FReply := LPartial;

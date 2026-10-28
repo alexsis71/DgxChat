@@ -110,6 +110,9 @@ class SharedStore:
         # ревизия, которую дало добавление этого сообщения: повтор отправки возвращает её, а не текущую
         if "revision" not in [row["name"] for row in self.db.execute("PRAGMA table_info(messages)")]:
             self.db.execute("ALTER TABLE messages ADD COLUMN revision INTEGER NOT NULL DEFAULT 0")
+        # название дал сервер (автоназвание): его можно обновлять; ручное переименование признак снимает
+        if "auto_title" not in [row["name"] for row in self.db.execute("PRAGMA table_info(chats)")]:
+            self.db.execute("ALTER TABLE chats ADD COLUMN auto_title INTEGER NOT NULL DEFAULT 0")
 
     # ------------------------------------------------------------------------------------------------ вспомогательное
     @staticmethod
@@ -162,13 +165,18 @@ class SharedStore:
                     "updated_at": row["updated_at"], "last_seq": self._last_seq(chat_id), "revision": row["revision"],
                     "key": "s%d-%d" % (row["id"], row["created_at"])}
 
-    def rename(self, chat_id, title):
+    def rename(self, chat_id, title, auto=False):
         if not isinstance(title, str) or not title.strip():
             raise ApiError(400, "title is required")
         with self.lock:
             self._chat(chat_id)
-            self.db.execute("UPDATE chats SET title = ? WHERE id = ?", (title.strip()[:MAX_TITLE], chat_id))
+            self.db.execute("UPDATE chats SET title = ?, auto_title = ? WHERE id = ?",
+                            (title.strip()[:MAX_TITLE], 1 if auto else 0, chat_id))
         return {"ok": True}
+
+    def is_auto_title(self, chat_id):
+        with self.lock:
+            return bool(self._chat(chat_id)["auto_title"])
 
     def delete_chat(self, chat_id):
         with self.lock:
