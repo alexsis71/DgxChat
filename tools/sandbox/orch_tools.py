@@ -15,7 +15,7 @@ import json
 import re
 from urllib.parse import quote
 
-from shared_chats import ApiError, format_size
+from shared_chats import ApiError, clean_name, format_size
 
 GROUPS = ("search", "code", "pdf")
 MAX_SEARCHES = 2
@@ -445,8 +445,14 @@ class ToolBox:
                 {"type": "image_url", "image_url": {"url": "data:%s;base64,%s" % (mime, vision)}}]})
         return text
 
-    def _keep_file(self, job, state, name, data):
-        """Файл становится файлом диалога (лента показывает его, код видит рядом с данными); возвращает вытесненные из каталога имена."""
+    def _keep_file(self, job, state, name, data, replace=False):
+        """Файл становится файлом диалога (лента показывает его, код видит рядом с данными); возвращает вытесненные из каталога имена.
+        replace — файл кода: новая версия того же имени заменяет прежнюю версию этого ответа, пользователю нужна последняя."""
+        if replace:
+            for old in [f for f in state.files if f["name"] == clean_name(name)]:
+                state.files.remove(old)
+                state.file_ids.remove(old["id"])
+                self.store.delete_unlinked(state.chat_id, old["id"])
         saved = self.store.put_file(state.chat_id, name, data)
         state.file_ids.append(saved["id"])
         state.files.append({"id": saved["id"], "name": saved["name"], "size": saved["size"]})
@@ -486,7 +492,7 @@ class ToolBox:
         for name, data in out_files:
             if name:
                 kept.append("- %s (%s)" % (name, format_size(len(data))))
-                dropped += self._keep_file(job, state, name, data)
+                dropped += self._keep_file(job, state, name, data, replace=True)
         if kept:
             text += ("\nФайлы, созданные или изменённые кодом (сохранены в диалоге, пользователь открывает их кнопками под "
                      "ответом): \n" + "\n".join(kept))

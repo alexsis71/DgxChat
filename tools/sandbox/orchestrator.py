@@ -33,6 +33,7 @@ MAX_ROUNDS = 16                                            # кругов «мо
 MAX_SKILLS = 3
 FLUSH_INTERVAL = 0.04                                      # куски текста склеиваются в события не чаще 25 раз в секунду
 JOB_KEEP_S = 1800                                          # готовая задача хранится полчаса
+GC_INTERVAL_S = 30                                         # как часто сервер проверяет брошенные и устаревшие задачи
 ABANDON_S = 600                                            # задача, которую никто не читает 10 минут, отменяется
 LLM_CONNECT_TIMEOUT = 10
 LLM_READ_TIMEOUT = 600
@@ -112,6 +113,14 @@ def log(message):
 
 class Cancelled(Exception):
     """Задачу остановил пользователь (или она заброшена)."""
+
+
+class AlreadyAnswered(Exception):
+    """Повтор уже обработанного вопроса (тот же client_msg_id): ответ на него есть, модель второй раз не вызываем."""
+
+    def __init__(self, row):
+        super().__init__("already answered")
+        self.row = row
 
 
 class LlmError(Exception):
@@ -223,6 +232,8 @@ class Job:
         self.finished = 0.0
         self.last_poll = time.time()
         self.reply = ""                 # накопленный текст ответа (в том числе частичный)
+        self.base_seq = 0               # при продолжении — номер сохранённого сообщения, которое будет заменено
+        self.truncated = False          # модель остановилась по лимиту токенов (finish_reason = length): ответ обрезан
         self.base = ""                  # при продолжении ответа — его уже сохранённое начало (с него начинается reply)
         self.tools = None               # orch_tools.ToolState: файлы, источники и PDF этого ответа
         self.limit_reached = False      # исчерпан лимит запусков кода
@@ -319,7 +330,6 @@ class Orchestrator:
     def __init__(self, store, llm_url, sd_url="", llm_key="", system_prompt="", model="", toolbox=None):
         self.store = store
         self.toolbox = toolbox
-        self.auto_titles = {}                                 # чат → название, которое дали мы (его можно обновлять)
         self.llm = Upstream(llm_url, llm_key)
         self.sd = Upstream(sd_url) if sd_url else None
         self.system_prompt = system_prompt
@@ -328,8 +338,16 @@ class Orchestrator:
         self.jobs = {}
         self.by_chat = {}
         self.lock = threading.Lock()
+        threading.Thread(target=self._gc_loop, daemon=True, name="orchestrator-gc").start()
 
     # ------------------------------------------------------------------------------------------------ задачи
+    def _gc_loop(self):
+        """Уборка не зависит от новых задач: брошенную задачу надо отменить, а готовые забыть, даже если новых не будет."""
+        while True:
+            time.sleep(GC_INTERVAL_S)
+            with self.lock:
+                self._gc()
+
     def _gc(self):
         now = time.time()
         for job_id, job in list(self.jobs.items()):
@@ -365,8 +383,11 @@ class Orchestrator:
             raise ApiError(400, "text is required")
         if not isinstance(text, str) or len(text) > MAX_TEXT:
             raise ApiError(413 if isinstance(text, str) else 400, "bad text")
+        raw_images = data.get("images") or []
+        if not isinstance(raw_images, list):
+            raise ApiError(400, "bad images")
         images = []
-        for item in data.get("images") or []:
+        for item in raw_images:
             if not isinstance(item, str):
                 raise ApiError(400, "bad images")
             b64 = strip_data_url(item)
@@ -413,8 +434,13 @@ class Orchestrator:
     def _run(self, job, request):
         state = "complete"
         try:
+            known = None
             try:
                 state = self._answer(job, request)
+            except AlreadyAnswered as dup:
+                known = dup.row
+                job.reply = job.base = known["content"]
+                state = "complete"
             except Cancelled:
                 state = "stopped"
             except LlmError as error:
@@ -428,6 +454,8 @@ class Orchestrator:
                 job.emit("error", text="Внутренняя ошибка: %s" % error)
                 state = "error"
             seq = revision = 0
+            if known is not None:
+                seq, revision = known["seq"], self.store.chat_info(job.chat_id)["revision"]
             tools = job.tools
             if tools is not None and tools.sources and job.reply:
                 job.emit("sources", items=list(tools.sources))
@@ -443,11 +471,11 @@ class Orchestrator:
                     self._drop_files(job)
             else:
                 self._drop_files(job)
-            job.emit("done", state=state, seq=seq, revision=revision, text=job.reply)
+            job.emit("done", state=state, seq=seq, revision=revision, text=job.reply, truncated=job.truncated)
         finally:
             job.finish(state)
         # название чата по смыслу: после ответа и вне задачи, чтобы клиент не ждал лишнюю модель; новое название видно в списке чатов
-        if request["auto_title"] and state == "complete" and seq:
+        if request["auto_title"] and state == "complete" and seq and known is None:
             threading.Thread(target=self._auto_title, args=(job.chat_id,), daemon=True, name="title-" + job.id).start()
 
     def _save_answer(self, job):
@@ -464,7 +492,11 @@ class Orchestrator:
         if not job.base:
             return self.store.add_message(job.chat_id, data)
         # продолжение: начало ответа и дописанное — одно сообщение, прежнее заменяется; не получилось сохранить — прежнее возвращается
-        self.store.delete_last(job.chat_id, 1)
+        # заменяется ровно то сообщение, которое дописывали: пока шла генерация, с другого устройства могло появиться новое
+        info = self.store.messages(job.chat_id, after=job.base_seq - 1)
+        if len(info["messages"]) != 1 or info["messages"][0]["role"] != ROLE_ASSISTANT:
+            raise ApiError(409, "chat changed on another device")
+        self.store.delete_last(job.chat_id, 1, expected_revision=info["revision"])
         try:
             return self.store.add_message(job.chat_id, data)
         except Exception:
@@ -491,9 +523,11 @@ class Orchestrator:
         if request["continue"]:
             return self._continue(job, request)
         if request["retry"]:
-            rows = self.store.messages(chat_id)["messages"]
+            info = self.store.messages(chat_id)
+            rows = info["messages"]
             if rows and rows[-1]["role"] == ROLE_ASSISTANT:
-                self.store.delete_last(chat_id, 1)
+                # удаляется именно прочитанный ответ: появилось что-то новое с другого устройства — 409, а не чужое сообщение
+                self.store.delete_last(chat_id, 1, expected_revision=info["revision"])
             rows = self.store.messages(chat_id)["messages"]
             if not rows or rows[-1]["role"] != ROLE_USER:
                 raise ApiError(409, "nothing to retry")
@@ -511,6 +545,10 @@ class Orchestrator:
                     message["doc_name"], message["doc_text"] = document
             saved = self.store.add_message(chat_id, message)
             job.emit("user", seq=saved["seq"], revision=saved["revision"])
+            if saved.get("duplicate"):
+                after = self.store.messages(chat_id, after=saved["seq"])["messages"]
+                if len(after) == 1 and after[0]["role"] == ROLE_ASSISTANT:
+                    raise AlreadyAnswered(after[0])
         rows = self.store.messages(chat_id)["messages"]
         last_user = rows[-1]
         text = last_user["content"]
@@ -567,6 +605,7 @@ class Orchestrator:
                 or last["files"] or len(rows) < 2):
             raise ApiError(409, "nothing to continue")
         job.base = orch_tools.strip_sources(last["content"])
+        job.base_seq = last["seq"]
         job.reply = job.base
         job.emit("status", text="Дописываю ответ…")
         messages = self._api_messages(rows, request)
@@ -589,7 +628,7 @@ class Orchestrator:
                       "Разговор мог сместиться или уточниться: название отражает, о чём он сейчас в целом. "
                       "Называй по теме, а не по служебным просьбам вроде «повтори», «продолжи», «проверь», «ещё раз»: если последний "
                       "вопрос только такой, возьми тему из предыдущих. ")
-            if current == self.auto_titles.get(chat_id):
+            if self.store.is_auto_title(chat_id):
                 prompt += "Текущее название: «%s». Если оно всё ещё точное, повтори его без изменений. " % current
             prompt += "Ответь только названием.\n\nНачало разговора: " + users[0][:TITLE_SOURCE_CHARS]
             if users[-1] != users[0]:
@@ -601,15 +640,18 @@ class Orchestrator:
             title = clean_model_title(((reply.get("choices") or [{}])[0].get("message") or {}).get("content") or "")
             if not title:
                 return
-            self.store.rename(chat_id, title)
-            self.auto_titles[chat_id] = title
+            # модель думала несколько секунд: чат могли переименовать вручную, перед записью название проверяется ещё раз
+            with self.store.lock:
+                now = self.store.chat_info(chat_id)["title"]
+                if now == current and self._title_is_auto(chat_id, now, users[0]):
+                    self.store.rename(chat_id, title, auto=True)
         except Exception as error:                              # noqa: BLE001 — название необязательно
             log("auto title for chat %s failed: %r" % (chat_id, error))
 
     def _title_is_auto(self, chat_id, current, first_question):
-        """Название можно менять, если оно создано автоматически: прежнее автоназвание или обрезок первого вопроса
-        (так клиент называет новый чат); вручную переименованный чат не трогаем."""
-        if current == self.auto_titles.get(chat_id):
+        """Название можно менять, если оно автоматическое: дано сервером (признак хранится в чате и снимается ручным переименованием)
+        или это обрезок первого вопроса (40 символов и «…»: так клиент называет новый чат)."""
+        if self.store.is_auto_title(chat_id):
             return True
         cut = " ".join(first_question.split())
         cut = cut[:INITIAL_TITLE_LENGTH] + ("…" if len(cut) > INITIAL_TITLE_LENGTH else "")
@@ -882,6 +924,7 @@ class Orchestrator:
                 slot["args"] += function["arguments"]
         if choice.get("finish_reason"):
             out["finish"] = choice["finish_reason"]
+            job.truncated = choice["finish_reason"] == "length"
 
     # ------------------------------------------------------------------------------------------------ картинки
     def _generate_image(self, job, opts, reference):

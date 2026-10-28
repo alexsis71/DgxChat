@@ -48,7 +48,13 @@ class ScriptedLlm(BaseHTTPRequestHandler):
     def do_POST(self):
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         STATE["requests"].append(request)
+        hook = STATE.pop("hook", None)
+        if hook:
+            hook()
         if not request.get("stream"):
+            title_hook = STATE.pop("title_hook", None)
+            if title_hook:
+                title_hook()
             body = json.dumps({"choices": [{"message": {"content": STATE.get("title", "Название чата")}}]}).encode()
             self.send_response(200)
             self.send_header("Content-Length", str(len(body)))
@@ -69,9 +75,14 @@ class ScriptedLlm(BaseHTTPRequestHandler):
                     {"index": index, "id": "c%d" % index, "function": {"name": name, "arguments": json.dumps(args)}}]},
                     "finish_reason": None}]})
             sse(self, {"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]})
+        elif turn[0] == "slow":
+            for index in range(60):
+                sse(self, {"choices": [{"index": 0, "delta": {"content": "w%d " % index}, "finish_reason": None}]})
+                time.sleep(0.1)
+            sse(self, {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]})
         else:
             sse(self, {"choices": [{"index": 0, "delta": {"content": turn[1]}, "finish_reason": None}]})
-            sse(self, {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]})
+            sse(self, {"choices": [{"index": 0, "delta": {}, "finish_reason": "length" if turn[0] == "length" else "stop"}]})
         sse(self, b"[DONE]")
 
 
@@ -379,6 +390,88 @@ def main():
         collect(orch.get(orch.start({"chat_id": chat3, "text": "Привет, как дела"})["job_id"]))
         time.sleep(0.3)
         assert store.chat_info(chat3)["title"] == "Привет, как дела" and len(title_requests()) == before, "без auto_title названия не меняются"
+
+        # --- замечания ревью: images не список — 400, а не обрыв соединения
+        for bad in ({"images": 1}, {"images": "x"}, {"images": {"a": 1}}):
+            try:
+                orch.start(dict({"chat_id": chat, "text": "x"}, **bad))
+                raise AssertionError("ожидалась ошибка для %r" % bad)
+            except shared_chats.ApiError as error:
+                assert error.status == 400
+
+        # --- повтор уже обработанного вопроса (тот же client_msg_id) не вызывает модель второй раз
+        events, requests = ask("один раз", [("text", "ответ")], client_msg_id="same-1")
+        count, calls = len(rows()), len(STATE["requests"])
+        events, requests = ask("один раз", [("text", "второй ответ")], client_msg_id="same-1")
+        assert len(STATE["requests"]) == calls and len(rows()) == count, "модель не вызывалась, сообщений не прибавилось"
+        assert events[-1]["state"] == "complete" and events[-1]["text"] == "ответ" and events[-1]["seq"] == rows()[-1]["seq"], events[-1]
+        # вопрос сохранён, а ответа нет (прежняя задача погибла): тот же client_msg_id достраивает ответ
+        store.add_message(chat, {"role": 1, "content": "без ответа", "client_msg_id": "same-2"})
+        events, requests = ask("без ответа", [("text", "достроено")], client_msg_id="same-2")
+        assert rows()[-1]["content"] == "достроено" and [r["role"] for r in rows()[-2:]] == [1, 2]
+
+        # --- обрыв по лимиту токенов виден клиенту
+        events, requests = ask("длинный", [("length", "обрезано")])
+        assert events[-1]["state"] == "complete" and events[-1]["truncated"] is True, events[-1]
+        events, requests = ask("короткий", [("text", "целиком")])
+        assert events[-1]["truncated"] is False
+
+        # --- новая версия файла с тем же именем заменяет прежнюю в этом ответе
+        events, requests = ask("перезапиши", [("calls", [("run_python", {"code": "print(1) # WRITE"})]),
+                                              ("calls", [("run_python", {"code": "print(2) # WRITE"})]), ("text", "готово")])
+        assert [f["name"] for f in rows()[-1]["files"]] == ["out.csv"], rows()[-1]["files"]
+        assert [e["name"] for e in events if e["t"] == "file"] == ["out.csv", "out.csv"]
+        assert store.delete_unlinked(chat, None, 0)["deleted"] == 0, "заменённая версия не осталась висеть без сообщения"
+
+        # --- продолжение: пока шла генерация, пришло сообщение с другого устройства — оно не удаляется
+        events, requests = ask("чужое сообщение", [("text", "начало и ")])
+        STATE["hook"] = lambda: store.add_message(chat, {"role": 1, "content": "с другого устройства"})
+        events, requests = ask("", [("text", "конец")], **{"continue": True})
+        assert events[-1]["state"] == "error" and any("changed on another device" in e.get("text", "") for e in events if e["t"] == "error"), events
+        assert [r["content"] for r in rows()[-2:]] == ["начало и ", "с другого устройства"], "ни одно сообщение не потеряно"
+        store.delete_last(chat, 1)
+
+        # --- название: ручное переименование во время ответа модели побеждает; признак автоназвания хранится в чате
+        question4 = "Вопрос про погоду в Москве завтра утром и вечером?"
+        chat4 = store.create_chat(question4[:40] + "…")["id"]
+        STATE["title"] = "Погода в Москве"
+        STATE["script"] = [("text", "Тепло.")]
+        job = orch.get(orch.start({"chat_id": chat4, "text": question4, "auto_title": True})["job_id"])
+        collect(job)
+        for _ in range(100):
+            if store.is_auto_title(chat4):
+                break
+            time.sleep(0.05)
+        assert store.chat_info(chat4)["title"] == "Погода в Москве" and store.is_auto_title(chat4)
+        orch2 = orchestrator.Orchestrator(store, llm_url, system_prompt="SYS", toolbox=orch_tools.ToolBox(store, backend, searx))
+        STATE["title"] = "Погода завтра"
+        STATE["script"] = [("text", "Дождь.")]
+        collect(orch2.get(orch2.start({"chat_id": chat4, "text": "а завтра?", "auto_title": True})["job_id"]))
+        for _ in range(100):
+            if store.chat_info(chat4)["title"] != "Погода в Москве":
+                break
+            time.sleep(0.05)
+        assert store.chat_info(chat4)["title"] == "Погода завтра", "после перезапуска автоназвание по-прежнему обновляется"
+        STATE["title"] = "Модель придумала"
+        STATE["script"] = [("text", "Ясно.")]
+        STATE["title_hook"] = lambda: store.rename(chat4, "Моё имя")      # ручное переименование, пока модель готовит название
+        collect(orch2.get(orch2.start({"chat_id": chat4, "text": "и потом?", "auto_title": True})["job_id"]))
+        time.sleep(0.6)
+        assert store.chat_info(chat4)["title"] == "Моё имя" and not store.is_auto_title(chat4), (store.chat_info(chat4)["title"], store.is_auto_title(chat4))
+
+        # --- сборка мусора идёт сама: брошенную задачу отменяют, не дожидаясь новой
+        old_interval, old_abandon = orchestrator.GC_INTERVAL_S, orchestrator.ABANDON_S
+        orchestrator.GC_INTERVAL_S, orchestrator.ABANDON_S = 0.2, 0.5
+        try:
+            orch3 = orchestrator.Orchestrator(store, llm_url, toolbox=None)
+            STATE["script"] = [("slow", "")]
+            lost = orch3.get(orch3.start({"chat_id": chat, "text": "брошенная"})["job_id"])
+            deadline = time.time() + 10
+            while not lost.done and time.time() < deadline:
+                time.sleep(0.1)
+            assert lost.done and lost.state == "stopped", "брошенная задача отменена сборщиком"
+        finally:
+            orchestrator.GC_INTERVAL_S, orchestrator.ABANDON_S = old_interval, old_abandon
 
         # --- группы инструментов: выключенные не объявляются и не выполняются
         events, requests = ask("без инструментов", [("calls", [("run_python", {"code": "print(1)"})]), ("text", "ok")], tools=["pdf"])
