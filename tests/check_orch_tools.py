@@ -83,6 +83,7 @@ class ScriptedLlm(BaseHTTPRequestHandler):
         else:
             sse(self, {"choices": [{"index": 0, "delta": {"content": turn[1]}, "finish_reason": None}]})
             sse(self, {"choices": [{"index": 0, "delta": {}, "finish_reason": "length" if turn[0] == "length" else "stop"}]})
+        sse(self, {"choices": [], "usage": {"completion_tokens": 7}})
         sse(self, b"[DONE]")
 
 
@@ -194,6 +195,13 @@ def main():
             assert name in names, (name, names)
         system = requests[0]["messages"][0]["content"]
         assert "web_search" in system and "run_python" in system and "SYS" in system, system[:300]
+
+        # --- статистика ответа: токены по usage модели за все круги, время до текста и на инструменты
+        assert events[-1]["stats"]["tokens"] == 7 and events[-1]["stats"]["first_ms"] >= 0, events[-1]["stats"]
+        events, requests = ask("ищи", [("calls", [("web_search", {"query": "x"})]), ("text", "итог")])
+        stats = events[-1]["stats"]
+        assert stats["tokens"] == 14 and stats["total_ms"] >= stats["tool_ms"] >= 0 and stats["first_ms"] >= 0, stats
+        searx.queries.clear()
 
         # --- поиск и чтение страницы: источники в событии и в сохранённом ответе, лимит поисков
         events, requests = ask("что нового", [
