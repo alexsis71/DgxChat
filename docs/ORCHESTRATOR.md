@@ -16,7 +16,7 @@ Drop-in [dgx-sandbox-orchestrator.conf](../tools/sandbox/systemd/dgx-sandbox-orc
 | Запрос | Что делает |
 |---|---|
 | `POST /shared/jobs {chat_id, text, images[], files[], thinking, system, model, retry, continue, client_msg_id, tools[], network, auto_title, image_size}` | Записывает вопрос в чат и запускает ответ; `{job_id}`. `images` — JPEG/PNG (data URL или base64), до 6 штук по 2 МБ; `files` — номера файлов, уже загруженных в чат (`PUT /shared/chats/<id>/files`): они привязываются к вопросу и лежат в рабочем каталоге кода; `thinking` — `off`, `low`, `medium`, `xhigh`; `retry: true` повторяет ответ на последний вопрос; `tools` — какие группы инструментов включить (`search`, `code`, `pdf`; без поля — все доступные на сервере); `network: false` запрещает коду интернет в этом вопросе (по умолчанию код получает сеть, если её выдаёт сервер); `continue: true` дописывает последний ответ ассистента (без других полей); `auto_title: true` — после ответа дать чату название по смыслу. `image_size` — размер картинки по умолчанию «ШxВ» (как в настройках приложения: кратно 32, от 64 до 4096; пусто — 1024x1024): для `/image` и `generate_image`, когда размера нет в команде и нет образца; размер в команде и размер образца главнее. Чат занят — 409 |
-| `GET /shared/jobs/<id>/events?after=N&wait=20` | События с номером больше N; если новых нет, ждёт до `wait` секунд (не более 25). Ответ: `{events, next, done, state}`; следующий запрос — `after=next` |
+| `GET /shared/jobs/<id>/events?after=N&wait=20` | События с номером больше N; если новых нет, ждёт до `wait` секунд (не более 25). Ответ: `{events, next, done, state, elapsed_ms}` (`elapsed_ms` — сколько идёт задача: клиент, подключившийся позже, показывает верное время); следующий запрос — `after=next` |
 | `GET /shared/jobs/<id>` | Состояние задачи |
 | `POST /shared/jobs/<id>/cancel` | Остановить: частично полученный ответ сохраняется |
 | `GET /shared/chats/<id>/job` | Идущая задача чата (подключиться после перезапуска клиента): `{job_id}` или `{job_id: null}` |
@@ -25,7 +25,9 @@ Drop-in [dgx-sandbox-orchestrator.conf](../tools/sandbox/systemd/dgx-sandbox-orc
 25 раз в секунду), `preview` (`b64`, `step`, `total`: кадр генерации, в старых событиях `b64` обнуляется), `image` (`b64` итоговой картинки),
 `file` (`id`, `name`, `size`: код или страница создали файл, он будет привязан к ответу; у PDF `id` равен 0), `sources` (`items`: `[{title, url}]`, перед `done`),
 `error` (`text`), `done` (`state`: `complete`, `stopped`, `error`; `seq`, `revision` сохранённого ответа, `text`; `truncated: true`, если модель остановилась
-по лимиту токенов и ответ обрезан: его можно дописать через `continue`). Итоговый `text` в `done` — то, что
+по лимиту токенов и ответ обрезан: его можно дописать через `continue`; `stats`: `{first_ms, total_ms, tool_ms, tokens}` — время до первого текста
+(−1, если текста не было), общее время, время инструментов и картинок и число токенов ответа по usage модели за все круги, 0 если usage не пришёл; скорость
+генерации клиент считает как `tokens / (total_ms − tool_ms)`). Итоговый `text` в `done` — то, что
 сохранено в чате: к потоку `delta` в нём добавлены блок «Источники:» (как в приложении) и текст оркестратора (код и его вывод); клиент показывает именно его.
 
 ## Что умеет

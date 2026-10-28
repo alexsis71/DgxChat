@@ -241,7 +241,10 @@ def main():
         middle = events[2]["i"]
         again = job.poll(middle, 0)
         assert [e["i"] for e in again["events"]] == [e["i"] for e in events if e["i"] > middle] and again["done"]
-        assert job.poll(len(events), 0) == {"events": [], "next": len(events), "done": True, "state": "complete"}
+        empty = job.poll(len(events), 0)
+        assert empty.pop("elapsed_ms") >= 0 and empty == {"events": [], "next": len(events), "done": True, "state": "complete"}
+        stats = events[-1]["stats"]
+        assert stats["tokens"] == 3 and stats["first_ms"] >= 0 and stats["total_ms"] >= stats["first_ms"] and stats["tool_ms"] == 0, stats
 
         # --- повтор ответа: прежний ответ заменяется, вопрос не дублируется
         job, events = ask("", retry=True)

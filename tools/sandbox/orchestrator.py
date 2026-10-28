@@ -246,6 +246,9 @@ class Job:
         self.finished = 0.0
         self.last_poll = time.time()
         self.reply = ""                 # накопленный текст ответа (в том числе частичный)
+        self.first_text_at = 0.0        # когда пошёл первый текст ответа (для «до текста N с»)
+        self.tool_s = 0.0               # сколько секунд ушло на инструменты и картинки: в скорость генерации не входит
+        self.tokens = 0                 # токены ответа по usage модели (0, если модель usage не прислала)
         self.image_size = ""            # размер картинки по умолчанию (настройка клиента): когда нет размера в команде и образца
         self.base_seq = 0               # при продолжении — номер сохранённого сообщения, которое будет заменено
         self.truncated = False          # модель остановилась по лимиту токенов (finish_reason = length): ответ обрезан
@@ -290,6 +293,8 @@ class Job:
                 self._flush_locked(True)
             self._pend_kind = kind
             self._pend_text += value
+            if kind == "delta" and not self.first_text_at:
+                self.first_text_at = time.time()
             self._flush_locked(False)
 
     def preview(self, b64, step, total):
@@ -323,7 +328,8 @@ class Job:
                 self.cond.wait(min(remaining, FLUSH_INTERVAL))
             events = self.events[after:]
             nxt = len(self.events)
-            return {"events": events, "next": nxt, "done": self.done and nxt == after + len(events), "state": self.state}
+            return {"events": events, "next": nxt, "done": self.done and nxt == after + len(events), "state": self.state,
+                    "elapsed_ms": int(((self.finished or time.time()) - self.created) * 1000)}
 
     # ---- остановка
     def set_conn(self, conn):
@@ -491,7 +497,10 @@ class Orchestrator:
                     self._drop_files(job)
             else:
                 self._drop_files(job)
-            job.emit("done", state=state, seq=seq, revision=revision, text=job.reply, truncated=job.truncated)
+            now = time.time()
+            stats = {"total_ms": int((now - job.created) * 1000), "tool_ms": int(job.tool_s * 1000), "tokens": job.tokens,
+                     "first_ms": int((job.first_text_at - job.created) * 1000) if job.first_text_at else -1}
+            job.emit("done", state=state, seq=seq, revision=revision, text=job.reply, truncated=job.truncated, stats=stats)
         finally:
             job.finish(state)
         # название чата по смыслу: после ответа и вне задачи, чтобы клиент не ждал лишнюю модель; новое название видно в списке чатов
@@ -789,6 +798,7 @@ class Orchestrator:
             for call in result["calls"]:
                 if job.cancelled:
                     raise Cancelled()
+                tool_started = time.monotonic()
                 if box is not None and box.handles(call["name"]):
                     tool_text = box.execute(self, job, call, state)
                 elif call["name"] == "generate_image" and self.sd is not None:
@@ -807,6 +817,7 @@ class Orchestrator:
                         tool_text, skill_saved = self._tool_skill(call)
                 else:
                     tool_text = "Неизвестный инструмент: " + call["name"]
+                job.tool_s += time.monotonic() - tool_started
                 messages.append({"role": "tool", "tool_call_id": call["id"], "content": tool_text})
             if job.cancelled:
                 raise Cancelled()
@@ -923,6 +934,9 @@ class Orchestrator:
             return
         if isinstance(data.get("error"), dict) and data["error"].get("message"):
             raise LlmError("Модель прервала ответ: %s" % data["error"]["message"])
+        usage = data.get("usage")
+        if isinstance(usage, dict) and isinstance(usage.get("completion_tokens"), int) and not isinstance(usage["completion_tokens"], bool):
+            job.tokens += usage["completion_tokens"]
         choices = data.get("choices") or []
         if not choices:
             return
