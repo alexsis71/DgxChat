@@ -26,10 +26,7 @@
 <main id="messages" aria-live="polite"></main>
 
 <footer id="composer">
-  <div id="attach" hidden>
-    <img id="attachThumb" alt="Прикреплённое изображение">
-    <button id="attachClear" class="icon small" aria-label="Убрать изображение">✕</button>
-  </div>
+  <div id="attach" hidden></div>
   <div class="row chips">
     <label class="chip">Думать:
       <select id="thinking">
@@ -42,8 +39,8 @@
     <span id="status" class="muted"></span>
   </div>
   <div class="row">
-    <button id="btnAttach" class="icon" aria-label="Прикрепить изображение">＋</button>
-    <input id="file" type="file" accept="image/*" hidden>
+    <button id="btnAttach" class="icon" aria-label="Прикрепить изображения">＋</button>
+    <input id="file" type="file" accept="image/*" multiple hidden>
     <textarea id="input" rows="1" placeholder="Сообщение · /image описание — создать картинку"></textarea>
     <button id="btnSend" class="primary">Отправить</button>
   </div>

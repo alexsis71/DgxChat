@@ -6,6 +6,7 @@
   const $ = (id) => document.getElementById(id);
   const MAX_IMAGE_SIDE = 1280;
   const TITLE_MAX = 40;
+  const MAX_IMAGES = 6;
 
   // ----------------------------------------------------------------------------------------------- settings
   const DEFAULTS = { base: '/llm', imageBase: '', key: '', model: '', system: '', thinking: 'medium' };
@@ -420,7 +421,7 @@
   let messages = [];        // сообщения диалога {id, role, content, image}
   let busy = false;
   let controller = null;
-  let pendingImage = '';
+  let pendingImages = [];   // прикреплённые, но ещё не отправленные изображения (dataURL)
   let viewerImage = '';
 
   const elMessages = $('messages'), elInput = $('input'), elSend = $('btnSend');
@@ -449,7 +450,11 @@
   }
   function renderMessage(msg) {
     const b = makeBubble(msg.role);
-    if (msg.image) setPicture(b, msg.image, false);
+    const imgs = imagesOf(msg);
+    if (imgs.length) {
+      if (msg.role === 'user') addUserPics(b, imgs);
+      else setPicture(b, imgs[0], false);
+    }
     if (msg.role === 'assistant') renderMarkdown(b.body, msg.content);
     else b.body.textContent = msg.content;
     return b;
@@ -480,31 +485,76 @@
   }
   function autoGrow() { elInput.style.height = 'auto'; elInput.style.height = Math.min(elInput.scrollHeight, window.innerHeight * 0.4) + 'px'; }
 
-  function showAttach(url) {
-    pendingImage = url || '';
-    $('attach').hidden = !url;
-    if (url) $('attachThumb').src = url;
+  // Сообщение хранит список изображений (images); старые записи с одним полем image читаются как список из одного
+  const imagesOf = (m) => (m.images && m.images.length ? m.images : (m.image ? [m.image] : []));
+  function makePic(url) {
+    const img = document.createElement('img');
+    img.className = 'pic';
+    img.src = url;
+    img.addEventListener('click', () => openViewer(url));
+    return img;
   }
-  async function attachFile(file) {
-    if (!file || !file.type.startsWith('image/')) return;
-    try { showAttach(await prepareImage(file)); } catch (e) { setStatus('Не удалось прочитать изображение'); }
+  function addUserPics(b, urls) {
+    const box = document.createElement('div');
+    box.className = 'pics';
+    urls.forEach((u) => box.appendChild(makePic(u)));
+    b.el.insertBefore(box, b.body);
+  }
+  function renderAttach() {
+    const box = $('attach');
+    box.textContent = '';
+    box.hidden = pendingImages.length === 0;
+    pendingImages.forEach((url, i) => {
+      const t = document.createElement('div');
+      t.className = 'thumb';
+      const img = document.createElement('img');
+      img.src = url; img.alt = 'Изображение ' + (i + 1);
+      img.addEventListener('click', () => openViewer(url));
+      const x = document.createElement('button');
+      x.textContent = '✕'; x.setAttribute('aria-label', 'Убрать изображение ' + (i + 1));
+      x.addEventListener('click', () => { pendingImages.splice(i, 1); renderAttach(); });
+      t.appendChild(img); t.appendChild(x);
+      box.appendChild(t);
+    });
+    if (pendingImages.length > 1) {
+      const c = document.createElement('span');
+      c.className = 'count';
+      c.textContent = pendingImages.length + ' из ' + MAX_IMAGES;
+      box.appendChild(c);
+    }
+  }
+  function setPending(urls) { pendingImages = urls.slice(0, MAX_IMAGES); renderAttach(); }
+  function addPending(url) {
+    if (pendingImages.length >= MAX_IMAGES) { setStatus('Не больше ' + MAX_IMAGES + ' изображений в сообщении'); return false; }
+    pendingImages.push(url); renderAttach();
+    return true;
+  }
+  // Несколько файлов подряд (вставка, выбор, перетаскивание): по порядку, до предела
+  async function attachFiles(files) {
+    const list = Array.from(files || []).filter((f) => f && f.type.startsWith('image/'));
+    for (const f of list) {
+      if (pendingImages.length >= MAX_IMAGES) { setStatus('Не больше ' + MAX_IMAGES + ' изображений в сообщении'); break; }
+      try { addPending(await prepareImage(f)); } catch (e) { setStatus('Не удалось прочитать изображение'); }
+    }
   }
 
   // Кэш размышлений и запросов к серверу строит история: старые фото не повторяем, каждый кадр — сотни КБ в каждом запросе
   function buildApiMessages(upTo) {
     const out = [];
     if (settings.system.trim()) out.push({ role: 'system', content: settings.system.trim() });
+    // Изображения идут только из последнего сообщения с изображениями (все его картинки): остальные не повторяем
     let lastImg = -1;
-    messages.forEach((m, i) => { if (i < upTo && m.role === 'user' && m.image) lastImg = i; });
+    messages.forEach((m, i) => { if (i < upTo && m.role === 'user' && imagesOf(m).length) lastImg = i; });
     messages.slice(0, upTo).forEach((m, i) => {
+      const imgs = imagesOf(m);
       if (m.role === 'user') {
-        if (m.image && i === lastImg) {
-          out.push({ role: 'user', content: [{ type: 'text', text: m.content }, { type: 'image_url', image_url: { url: m.image } }] });
+        if (imgs.length && i === lastImg) {
+          out.push({ role: 'user', content: [{ type: 'text', text: m.content }].concat(imgs.map((u) => ({ type: 'image_url', image_url: { url: u } }))) });
         } else {
-          out.push({ role: 'user', content: m.image ? '[Предыдущее фото не включено в запрос: передаётся только последнее.] ' + m.content : m.content });
+          out.push({ role: 'user', content: imgs.length ? '[Прежние изображения не включены в запрос: передаются только изображения последнего сообщения с ними.] ' + m.content : m.content });
         }
       } else {
-        out.push({ role: 'assistant', content: m.content || (m.image ? 'Изображение создано.' : '') });
+        out.push({ role: 'assistant', content: m.content || (imgs.length ? 'Изображение создано.' : '') });
       }
     });
     return out;
@@ -520,13 +570,13 @@
   async function send() {
     if (busy) { if (controller) controller.abort(); return; }
     let text = elInput.value.trim();
-    if (!text && !pendingImage) return;
-    if (!text) text = 'Что на фото?';
+    if (!text && !pendingImages.length) return;
+    if (!text) text = pendingImages.length > 1 ? 'Что на этих изображениях?' : 'Что на фото?';
     let cmd = null;
     if (/^\/image(\s|$)/i.test(text)) {
       try { cmd = parseImageCommand(text); } catch (e) { setStatus(e.message); return; }
     }
-    const userMsg = { role: 'user', content: text, image: pendingImage || '', convId: 0, created: Date.now() };
+    const userMsg = { role: 'user', content: text, images: pendingImages.slice(), convId: 0, created: Date.now() };
     try {
       await ensureConv(text);
       userMsg.convId = conv.id;
@@ -535,7 +585,7 @@
     messages.push(userMsg);
     elInput.value = '';
     autoGrow();
-    showAttach('');
+    setPending([]);
     renderMessage(userMsg);
     await answer(cmd);
   }
@@ -583,7 +633,8 @@
     };
     try {
       if (cmd) {
-        const img = await generateImage(cmd, userMsg.image, onProgress, signal);
+        // образцом для правки служит первое изображение сообщения (sd-server принимает один образец)
+        const img = await generateImage(cmd, imagesOf(userMsg)[0] || '', onProgress, signal);
         result.image = img;
         result.content = 'Изображение создано.';
       } else {
@@ -626,7 +677,7 @@
                 const o = { png: !!a.transparent, size: a.size || '', prompt: a.prompt };
                 if (a.transparent) o.prompt = 'This is an RGBA image with transparency. ' + o.prompt + ' The background is transparent.';
                 imageDone = true;
-                result.image = await generateImage(o, userMsg.image, onProgress, signal);
+                result.image = await generateImage(o, imagesOf(userMsg)[0] || '', onProgress, signal);
                 setPicture(b, result.image, false);
                 toolText = 'Изображение создано и показано пользователю в чате. Кратко подтверди результат; не придумывай URL.';
               } catch (e) {
@@ -708,7 +759,7 @@
   }
   function newChat() {
     if (busy) return;
-    conv = null; messages = []; renderAll(); showAttach('');
+    conv = null; messages = []; renderAll(); setPending([]);
     elInput.focus();
   }
 
@@ -719,9 +770,9 @@
     $('viewer').showModal();
   }
   $('viewerClose').addEventListener('click', () => $('viewer').close());
-  $('viewerUse').addEventListener('click', () => { showAttach(viewerImage); $('viewer').close(); elInput.focus(); });
+  $('viewerUse').addEventListener('click', () => { addPending(viewerImage); $('viewer').close(); elInput.focus(); });
   $('viewerEdit').addEventListener('click', () => {
-    showAttach(viewerImage);
+    setPending([viewerImage]);
     if (!/^\/image\s/i.test(elInput.value)) elInput.value = '/image ' + elInput.value;
     autoGrow();
     $('viewer').close(); elInput.focus();
@@ -754,13 +805,22 @@
   elInput.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && window.matchMedia('(pointer: fine)').matches) { e.preventDefault(); send(); }
   });
-  elInput.addEventListener('paste', (e) => {
-    const f = Array.from(e.clipboardData ? e.clipboardData.files : []).find((x) => x.type.startsWith('image/'));
-    if (f) { e.preventDefault(); attachFile(f); }
+  // Вставка из буфера работает на всей странице и принимает несколько изображений подряд (каждая вставка добавляет)
+  document.addEventListener('paste', (e) => {
+    const files = [];
+    const cd = e.clipboardData;
+    if (cd) {
+      Array.from(cd.files || []).forEach((f) => files.push(f));
+      if (!files.length) Array.from(cd.items || []).forEach((it) => { if (it.kind === 'file') { const f = it.getAsFile(); if (f) files.push(f); } });
+    }
+    if (files.some((f) => f.type.startsWith('image/'))) { e.preventDefault(); attachFiles(files); }
+  });
+  document.addEventListener('dragover', (e) => { if (e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files')) e.preventDefault(); });
+  document.addEventListener('drop', (e) => {
+    if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) { e.preventDefault(); attachFiles(e.dataTransfer.files); }
   });
   $('btnAttach').addEventListener('click', () => $('file').click());
-  $('file').addEventListener('change', () => { attachFile($('file').files[0]); $('file').value = ''; });
-  $('attachClear').addEventListener('click', () => showAttach(''));
+  $('file').addEventListener('change', () => { attachFiles($('file').files); $('file').value = ''; });
   $('btnMenu').addEventListener('click', () => toggleDrawer(true));
   $('btnCloseDrawer').addEventListener('click', () => toggleDrawer(false));
   $('scrim').addEventListener('click', () => toggleDrawer(false));
