@@ -1716,6 +1716,7 @@ var
   LSkillCache: ISkillCache;
   LOpenClient: TOpenAiChatClient;
   LContinuePrefix: string;
+  LImagePart: string;
   LIndex: Integer;
   LImageCount: Integer;
   LDocCount: Integer;
@@ -1754,7 +1755,8 @@ begin
       LUserMessage.RefBase64 := FPendingReference;
   end;
   try
-    ValidateChatImage(AImage);
+    for LImagePart in SplitImages(AImage) do
+      ValidateChatImage(LImagePart);
     LSettings := FSettingsStore.Load;
     // Уровень размышлений только для этого запроса; сохранённая настройка не меняется
     if AThinkingOverride <> '' then
@@ -1845,7 +1847,8 @@ begin
   // Образец для правки: исходная картинка, если она сохранена, иначе вложенное фото
   LReference := FHistory.Last.RefBase64;
   if LReference = '' then
-    LReference := FHistory.Last.ImageBase64;
+    // у сообщения несколько изображений: образцом служит первое
+    LReference := FirstImage(FHistory.Last.ImageBase64);
   LMessages := FHistory.ToArray;
   // Дописываемый ответ уже последнее сообщение истории (ассистента): сервер продолжит его, а не начнёт новый
   // Оставляем картинки только у последних сообщений

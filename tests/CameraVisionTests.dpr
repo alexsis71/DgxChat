@@ -61,6 +61,18 @@ begin
   finally
     LContent.Free;
   end;
+  // Несколько изображений сообщения хранятся в одном поле через перевод строки и уходят отдельными частями image_url
+  LMessage.ImageBase64 := AImage + #10 + AImage;
+  Check(ImageCount(LMessage.ImageBase64) = 2, 'Two images in one field');
+  Check(FirstImage(LMessage.ImageBase64) = AImage, 'First image of two');
+  LContent := BuildMessageContent(LMessage);
+  try
+    Check(TJSONArray(LContent).Count = 3, 'Text and two image parts');
+    Check(LContent.GetValue<string>('[2].image_url.url') = 'data:image/jpeg;base64,' + AImage, 'Second image part');
+  finally
+    LContent.Free;
+  end;
+  LMessage.ImageBase64 := AImage;
   // Optional live probe consumes this actual production serializer output.
   LBody := TJSONObject.Create;
   try

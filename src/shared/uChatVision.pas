@@ -10,8 +10,15 @@ const
   MAX_PHOTO_BYTES = 2 * 1024 * 1024;
   MAX_PHOTO_BASE64 = ((MAX_PHOTO_BYTES + 2) div 3) * 4;
   PHOTO_JPEG_QUALITY = 85;
+  /// <summary>Сколько изображений можно приложить к одному сообщению.</summary>
+  MAX_MESSAGE_IMAGES = 6;
 
 procedure ValidateChatImage(const ABase64: string);
+/// <summary>Несколько изображений одного сообщения хранятся в ImageBase64 через перевод строки (в base64 его нет): схема базы,
+/// общие чаты и копирование остаются прежними. Эти функции разбирают такое значение; одно изображение — обычный base64.</summary>
+function SplitImages(const AValue: string): TArray<string>;
+function FirstImage(const AValue: string): string;
+function ImageCount(const AValue: string): Integer;
 function BuildMessageContent(const AMessage: TChatMessage): TJSONValue;
 /// <summary>Текст пользовательского сообщения для модели: вложенный PDF (если есть) и вопрос.</summary>
 function MessageTextForModel(const AMessage: TChatMessage): string;
@@ -41,6 +48,32 @@ begin
     raise EChatConfigException.Create('Ожидалось фото в формате JPEG. Прикрепите его заново.');
 end;
 
+function SplitImages(const AValue: string): TArray<string>;
+var
+  LItem: string;
+begin
+  Result := nil;
+  for LItem in AValue.Split([#10]) do
+    if Trim(LItem) <> '' then
+      Result := Result + [Trim(LItem)];
+end;
+
+function FirstImage(const AValue: string): string;
+var
+  LItems: TArray<string>;
+begin
+  LItems := SplitImages(AValue);
+  if Length(LItems) > 0 then
+    Result := LItems[0]
+  else
+    Result := '';
+end;
+
+function ImageCount(const AValue: string): Integer;
+begin
+  Result := Length(SplitImages(AValue));
+end;
+
 function MessageTextForModel(const AMessage: TChatMessage): string;
 begin
   Result := AMessage.Content;
@@ -53,22 +86,27 @@ function BuildMessageContent(const AMessage: TChatMessage): TJSONValue;
 var
   LParts: TJSONArray;
   LText, LImage, LUrl: TJSONObject;
+  LPicture: string;
 begin
   if (AMessage.Role <> crUser) or (AMessage.ImageBase64 = '') then
     Exit(TJSONString.Create(MessageTextForModel(AMessage)));
-  ValidateChatImage(AMessage.ImageBase64);
   LParts := TJSONArray.Create;
   try
     LText := TJSONObject.Create;
     LParts.AddElement(LText);
     LText.AddPair('type', 'text');
     LText.AddPair('text', MessageTextForModel(AMessage));
-    LImage := TJSONObject.Create;
-    LParts.AddElement(LImage);
-    LImage.AddPair('type', 'image_url');
-    LUrl := TJSONObject.Create;
-    LImage.AddPair('image_url', LUrl);
-    LUrl.AddPair('url', 'data:image/jpeg;base64,' + AMessage.ImageBase64);
+    // Все изображения сообщения идут в запрос частями image_url
+    for LPicture in SplitImages(AMessage.ImageBase64) do
+    begin
+      ValidateChatImage(LPicture);
+      LImage := TJSONObject.Create;
+      LParts.AddElement(LImage);
+      LImage.AddPair('type', 'image_url');
+      LUrl := TJSONObject.Create;
+      LImage.AddPair('image_url', LUrl);
+      LUrl.AddPair('url', 'data:image/jpeg;base64,' + LPicture);
+    end;
     Result := LParts;
   except
     LParts.Free;
