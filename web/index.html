@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="theme-color" content="#0a1210">
+<title>DgxChat</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header id="bar">
+  <button id="btnMenu" class="icon" aria-label="История">☰</button>
+  <div id="title">DgxChat</div>
+  <button id="btnNew" class="icon" aria-label="Новый чат">＋</button>
+  <button id="btnSettings" class="icon" aria-label="Настройки">⚙</button>
+</header>
+
+<div id="scrim" hidden></div>
+<aside id="drawer" hidden>
+  <div class="drawer-head"><b>История</b><button id="btnCloseDrawer" class="icon" aria-label="Закрыть">✕</button></div>
+  <ul id="convList"></ul>
+  <p id="convEmpty" class="muted" hidden>Пока пусто</p>
+</aside>
+
+<main id="messages" aria-live="polite"></main>
+
+<footer id="composer">
+  <div id="attach" hidden>
+    <img id="attachThumb" alt="Прикреплённое изображение">
+    <button id="attachClear" class="icon small" aria-label="Убрать изображение">✕</button>
+  </div>
+  <div class="row chips">
+    <label class="chip">Думать:
+      <select id="thinking">
+        <option value="off">Выкл</option>
+        <option value="low">Низкий</option>
+        <option value="medium">Средний</option>
+        <option value="xhigh">Высокий</option>
+      </select>
+    </label>
+    <span id="status" class="muted"></span>
+  </div>
+  <div class="row">
+    <button id="btnAttach" class="icon" aria-label="Прикрепить изображение">＋</button>
+    <input id="file" type="file" accept="image/*" hidden>
+    <textarea id="input" rows="1" placeholder="Сообщение · /image описание — создать картинку"></textarea>
+    <button id="btnSend" class="primary">Отправить</button>
+  </div>
+</footer>
+
+<dialog id="settings">
+  <form method="dialog">
+    <h3>Настройки</h3>
+    <label>Адрес сервера<input id="setBase" autocomplete="off" placeholder="/llm"></label>
+    <label>Сервер картинок (пусто — адрес + /images)<input id="setImageBase" autocomplete="off"></label>
+    <label>Ключ API (Bearer)<input id="setKey" type="password" autocomplete="off"></label>
+    <label>Модель (пусто — первая с сервера)<input id="setModel" autocomplete="off"></label>
+    <label>Системный промпт<textarea id="setSystem" rows="4"></textarea></label>
+    <div class="row end">
+      <button id="setCancel" value="cancel">Отмена</button>
+      <button id="setSave" class="primary" value="ok">Сохранить</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="viewer">
+  <img id="viewerImg" alt="">
+  <div class="row end">
+    <button id="viewerUse">В сообщение</button>
+    <button id="viewerEdit">Изменить</button>
+    <button id="viewerSave">Сохранить</button>
+    <button id="viewerClose" class="primary">Закрыть</button>
+  </div>
+</dialog>
+
+<script src="app.js"></script>
+</body>
+</html>
