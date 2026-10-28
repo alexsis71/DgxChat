@@ -48,6 +48,13 @@ class ScriptedLlm(BaseHTTPRequestHandler):
     def do_POST(self):
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         STATE["requests"].append(request)
+        if not request.get("stream"):
+            body = json.dumps({"choices": [{"message": {"content": STATE.get("title", "Название чата")}}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
@@ -117,6 +124,12 @@ class FakeBackend:
     def screenshot(self, url, part):
         return {"url": url, "name": "shot%d.png" % part, "mime": "image/png", "width": 1280, "height": 1600, "b64": JPEG_B64,
                 "vision_b64": "", "part": part, "parts": 3, "page_height": 4000}
+
+    def pdf_extract(self, data):
+        self.extracts = getattr(self, "extracts", 0) + 1
+        if b"EMPTY" in data:
+            return {"pages": 1, "chars": 3, "text": "abc", "truncated": False}
+        return {"pages": 2, "chars": 40, "text": "Текст документа из PDF, достаточно длинный", "truncated": b"LONG" in data}
 
     def pdf(self, title, content):
         return {"pdf_base64": base64.b64encode(b"%PDF-1.4 fake").decode(), "pages": 1}
@@ -224,17 +237,16 @@ def main():
         assert [f["name"] for f in backend.runs[-1]["files"]] == ["out.csv"]
         assert "out.csv (4 Б)" in requests[0]["messages"][0]["content"], "модель знает файлы рабочего каталога"
 
-        # --- интернет коду: только если клиент разрешил
+        # --- интернет коду: по умолчанию разрешён (сервер сам решает, есть ли сеть); клиент может запретить network=False
         runs_before = len(backend.runs)
-        events, requests = ask("сеть", [("calls", [("run_python", {"code": "print(1)", "network": True})]), ("text", "ok")])
-        assert "не разрешил коду доступ в интернет" in tool_texts(requests[-1])[0] and len(backend.runs) == runs_before
-        events, requests = ask("сеть", [("calls", [("run_python", {"code": "print(1)", "network": True, "timeout": 500})]), ("text", "ok")],
-                               network=True)
+        events, requests = ask("сеть", [("calls", [("run_python", {"code": "print(1)", "network": True, "timeout": 500})]), ("text", "ok")])
         assert len(backend.runs) == runs_before + 1 and backend.runs[-1]["network"] is True and backend.runs[-1]["timeout"] == 60.0
         assert "Код выполнялся с доступом в интернет" in tool_texts(requests[-1])[0]
+        events, requests = ask("сеть", [("calls", [("run_python", {"code": "print(1)", "network": True})]), ("text", "ok")], network=False)
+        assert "не разрешил коду доступ в интернет" in tool_texts(requests[-1])[0] and len(backend.runs) == runs_before + 1
         backend.network_ok = False
         runs_before = len(backend.runs)
-        events, requests = ask("сеть", [("calls", [("run_python", {"code": "x", "network": True})]), ("text", "ok")], network=True)
+        events, requests = ask("сеть", [("calls", [("run_python", {"code": "x", "network": True})]), ("text", "ok")])
         assert len(backend.runs) == runs_before, "сервер не даёт сеть — код не запускается"
         backend.network_ok = True
         # занятая песочница и пустой код
@@ -278,6 +290,95 @@ def main():
         assert [f["name"] for f in user_row["files"]] == ["data.txt"] and user_row["content"] == "прочитай файл"
         events, requests = ask("", [("text", "вижу")], files=[store.put_file(chat, "b.txt", b"b")["id"]])
         assert [r for r in rows() if r["role"] == 1][-1]["content"] == "Посмотри приложенные файлы."
+
+        # --- документы в вопросе: PDF читается сервером, текстовый файл берётся как есть; документ идёт в запрос у самого нового
+        pdf_file = store.put_file(chat, "report.pdf", b"%PDF-1.4 body")
+        events, requests = ask("о чём документ", [("text", "про отчёт")], files=[pdf_file["id"]], tools=[])
+        user_row = [r for r in rows() if r["role"] == 1][-1]
+        assert user_row["doc_name"] == "report.pdf" and user_row["doc_text"].startswith("Текст документа"), user_row
+        assert [e["text"] for e in events if e["t"] == "status"] == ["Читаю документ: report.pdf"], events
+        prompt = [m for m in requests[0]["messages"] if m["role"] == "user"][-1]["content"]
+        assert prompt.startswith("[Вложенный документ: report.pdf]\nТекст документа") and prompt.endswith("\n\nо чём документ"), prompt
+        note = store.put_file(chat, "notes.md", "# Заметки\nпривет".encode("utf-8"))
+        events, requests = ask("а это", [("text", "ok")], files=[note["id"]], tools=[])
+        users = [m["content"] for m in requests[0]["messages"] if m["role"] == "user"]
+        assert users[-1].startswith("[Вложенный документ: notes.md]\n# Заметки\nпривет\n[Конец документа"), users[-1]
+        assert any(u.startswith("[Ранее прикреплённый документ «report.pdf» не включён в запрос") for u in users), users
+        before = backend.extracts
+        scan = store.put_file(chat, "scan.pdf", b"%PDF-1.4 EMPTY")
+        events, requests = ask("скан", [("text", "ok")], files=[scan["id"]], tools=[])
+        assert backend.extracts == before + 1 and any("не нашлось текста" in e.get("text", "") for e in events if e["t"] == "status")
+        assert [r for r in rows() if r["role"] == 1][-1]["doc_text"] == "", "без текста документа нет, файл остаётся в чате"
+        binary = store.put_file(chat, "data.bin", b"\x00\x01\x02")
+        events, requests = ask("бинарный", [("text", "ok")], files=[binary["id"]], tools=[])
+        assert [r for r in rows() if r["role"] == 1][-1]["doc_name"] == ""
+
+        # --- продолжение оборванного ответа: дописывается к сохранённому началу, вопрос не добавляется
+        events, requests = ask("partial question", [("text", "начало ответа и ")])
+        count = len(rows())
+        events, requests = ask("", [("text", "конец")], **{"continue": True})
+        body = requests[0]
+        assert body["continue_final_message"] is True and body["add_generation_prompt"] is False and "tools" not in body, body.keys()
+        assert body["chat_template_kwargs"] == {"enable_thinking": False}
+        assert body["messages"][-1] == {"role": "assistant", "content": "начало ответа и "}, body["messages"][-1]
+        assert "".join(e["text"] for e in events if e["t"] == "delta") == "конец", "в событиях только дописанное"
+        assert events[-1]["state"] == "complete" and events[-1]["text"] == "начало ответа и конец"
+        assert len(rows()) == count and rows()[-1]["content"] == "начало ответа и конец" and rows()[-1]["role"] == 2
+        # нечего продолжать: последним идёт вопрос или ответ с файлами
+        store.add_message(chat, {"role": 1, "content": "новый вопрос"})
+        events, requests = ask("", [("text", "x")], **{"continue": True})
+        assert events[-1]["state"] == "error" and any(e["t"] == "error" and e["text"] == "nothing to continue" for e in events), events
+        store.delete_last(chat, 1)
+        store.delete_last(chat, 1)
+        store.add_message(chat, {"role": 1, "content": "q"})
+        store.add_message(chat, {"role": 2, "content": "ответ с файлом", "files": [store.put_file(chat, "x.txt", b"x")["id"]]})
+        events, requests = ask("", [("text", "x")], **{"continue": True})
+        assert events[-1]["state"] == "error" and any(e["text"] == "nothing to continue" for e in events if e["t"] == "error"), events
+        for bad in ({"continue": True, "text": "x"}, {"continue": True, "retry": True}):
+            try:
+                orch.start(dict({"chat_id": chat}, **bad))
+                raise AssertionError("ожидалась ошибка для %r" % bad)
+            except shared_chats.ApiError as error:
+                assert error.status == 400
+
+        # --- название чата: после ответа, по просьбе клиента; вручную переименованный чат не трогаем
+        def title_requests():
+            return [r for r in STATE["requests"] if not r.get("stream")]
+
+        def wait_title(chat_id, old):
+            for _ in range(100):
+                if store.chat_info(chat_id)["title"] != old:
+                    break
+                time.sleep(0.05)
+            return store.chat_info(chat_id)["title"]
+
+        first = "Что такое квантовая запутанность и как её измеряют?"
+        initial = first[:40] + "…"        # так клиент называет новый чат
+        chat2 = store.create_chat(initial)["id"]
+        STATE["title"] = "«Квантовая запутанность». "
+        STATE["script"] = [("text", "Это корреляция состояний.")]
+        collect(orch.get(orch.start({"chat_id": chat2, "text": first, "auto_title": True})["job_id"]))
+        assert wait_title(chat2, initial) == "Квантовая запутанность"
+        assert title_requests()[-1]["chat_template_kwargs"] == {"enable_thinking": False}
+        assert "Начало разговора: Что такое квантовая" in title_requests()[-1]["messages"][0]["content"]
+        assert "Текущее название" not in title_requests()[-1]["messages"][0]["content"]
+        STATE["title"] = "Квантовая запутанность. Измерение"
+        STATE["script"] = [("text", "Через тест Белла.")]
+        collect(orch.get(orch.start({"chat_id": chat2, "text": "а как проверить?", "auto_title": True})["job_id"]))
+        assert wait_title(chat2, "Квантовая запутанность") == "Квантовая запутанность. Измерение"
+        assert "Текущее название: «Квантовая запутанность»" in title_requests()[-1]["messages"][0]["content"]
+        store.rename(chat2, "Моё название")
+        STATE["title"] = "Другое"
+        STATE["script"] = [("text", "ещё")]
+        before = len(title_requests())
+        collect(orch.get(orch.start({"chat_id": chat2, "text": "и ещё", "auto_title": True})["job_id"]))
+        time.sleep(0.4)
+        assert store.chat_info(chat2)["title"] == "Моё название" and len(title_requests()) == before, "ручное название не трогаем"
+        chat3 = store.create_chat("Привет, как дела")["id"]
+        STATE["script"] = [("text", "норм")]
+        collect(orch.get(orch.start({"chat_id": chat3, "text": "Привет, как дела"})["job_id"]))
+        time.sleep(0.3)
+        assert store.chat_info(chat3)["title"] == "Привет, как дела" and len(title_requests()) == before, "без auto_title названия не меняются"
 
         # --- группы инструментов: выключенные не объявляются и не выполняются
         events, requests = ask("без инструментов", [("calls", [("run_python", {"code": "print(1)"})]), ("text", "ok")], tools=["pdf"])

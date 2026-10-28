@@ -846,6 +846,11 @@ class RunnerBackend:
         return self._page_worker("screenshot_url.py", url, MAX_IMAGE_RESULT_BYTES, timeout=SHOT_TIMEOUT,
                                  pids=SHOT_PIDS, memory=SHOT_MEMORY, payload={"part": part})
 
+    def pdf_extract(self, data):
+        if not data.startswith(b"%PDF-") or len(data) > MAX_PDF_BYTES:
+            return {"error": "не PDF или файл больше 8 МБ"}
+        return self.runner.worker("extract_pdf.py", data, MAX_PDF_TEXT_BYTES, timeout=PDF_EXTRACT_TIMEOUT)
+
     def pdf(self, title, content):
         if len(content.encode("utf-8")) > MAX_CONTENT_BYTES:
             return {"error": "документ слишком длинный"}
