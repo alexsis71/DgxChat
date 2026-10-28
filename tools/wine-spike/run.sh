@@ -28,6 +28,12 @@ if [ -n "${D3D_RENDERER:-}" ]; then
   echo "d3d renderer: $D3D_RENDERER" >>"$OUT/info.txt"
 fi
 
+# Раскладки X (KBD_LAYOUT=us,ru): после создания префикса, иначе wineboot не стартует (нет kbdru)
+if [ -n "${KBD_LAYOUT:-}" ]; then
+  setxkbmap -display "$DISPLAY" -layout "$KBD_LAYOUT" -option "${KBD_OPTION:-grp:alt_shift_toggle}" >"$OUT/xkb.log" 2>&1
+  echo "xkb: $KBD_LAYOUT" >>"$OUT/info.txt"
+fi
+
 # Шрифт с символами (☰ ▾ ⚙ в интерфейсе) вместо отсутствующего Segoe UI
 wine reg add "HKCU\\Software\\Wine\\Fonts\\Replacements" /v "Segoe UI" /d "DejaVu Sans" /f >/dev/null 2>&1
 wine reg add "HKCU\\Software\\Wine\\Fonts\\Replacements" /v "Segoe UI Symbol" /d "DejaVu Sans" /f >/dev/null 2>&1
