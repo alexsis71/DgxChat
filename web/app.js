@@ -1,5 +1,7 @@
-/* DgxChat web pilot: chat with streaming, local history (IndexedDB), image attachment and image generation.
-   No dependencies and no innerHTML: model output is rendered through DOM nodes only. */
+/* DgxChat web pilot: a thin client of the server orchestrator on the DGX (tools/sandbox/orchestrator.py).
+   History lives in shared chats on the server; an answer is a job whose events are read with resumable long polling,
+   so a dropped connection, a locked phone or a closed tab does not interrupt it. No dependencies and no innerHTML:
+   model output is rendered through DOM nodes only. */
 (function () {
   'use strict';
 
@@ -7,9 +9,12 @@
   const MAX_IMAGE_SIDE = 1280;
   const TITLE_MAX = 40;
   const MAX_IMAGES = 6;
+  const MAX_FILES = 5;
+  const MAX_FILE_BYTES = 16 * 1024 * 1024;
+  const SOURCES_MARK = '\n\nИсточники:\n';
 
   // ----------------------------------------------------------------------------------------------- settings
-  const DEFAULTS = { base: '/llm', imageBase: '', key: '', model: '', system: '', thinking: 'medium' };
+  const DEFAULTS = { base: '/llm', key: '', model: '', system: '', thinking: 'medium' };
   let settings = Object.assign({}, DEFAULTS);
   try {
     Object.assign(settings, JSON.parse(localStorage.getItem('dgxchat.settings') || '{}'));
@@ -17,8 +22,7 @@
   function saveSettings() {
     try { localStorage.setItem('dgxchat.settings', JSON.stringify(settings)); } catch (e) { /* не страшно */ }
   }
-  const apiBase = () => (settings.base || '/llm').replace(/\/+$/, '');
-  const imageBase = () => (settings.imageBase || apiBase() + '/images').replace(/\/+$/, '');
+  const sandboxBase = () => (settings.base || '/llm').replace(/\/+$/, '') + '/sandbox';
   function authHeaders(json) {
     const h = {};
     if (json) h['Content-Type'] = 'application/json';
@@ -26,84 +30,52 @@
     return h;
   }
 
-  // ----------------------------------------------------------------------------------------------- storage
-  let db = null;
-  function openDb() {
-    return new Promise((resolve, reject) => {
-      const req = indexedDB.open('dgxchat-pilot', 1);
-      req.onupgradeneeded = () => {
-        const d = req.result;
-        d.createObjectStore('convs', { keyPath: 'id', autoIncrement: true });
-        d.createObjectStore('msgs', { keyPath: 'id', autoIncrement: true }).createIndex('conv', 'convId');
-      };
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => reject(req.error);
-    });
+  // ----------------------------------------------------------------------------------------------- server API
+  class ApiError extends Error {
+    constructor(status, message) { super(message); this.status = status; }
   }
-  function run(stores, mode, fn) {
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction(stores, mode);
-      let result;
-      tx.oncomplete = () => resolve(result);
-      tx.onerror = tx.onabort = () => reject(tx.error);
-      result = fn(tx);
-    });
+  async function request(method, path, body, signal, raw) {
+    const opts = { method, headers: authHeaders(body !== undefined && !raw), signal };
+    if (body !== undefined) opts.body = raw ? body : JSON.stringify(body);
+    let res;
+    try { res = await fetch(sandboxBase() + path, opts); } catch (e) {
+      if (e.name === 'AbortError') throw e;
+      throw new ApiError(0, 'Нет связи с сервером: ' + e.message);
+    }
+    if (res.status === 401) throw new ApiError(401, 'Сервер отклонил ключ (401). Укажите ключ в настройках.');
+    if (!res.ok) {
+      let msg = '';
+      try { msg = (await res.json()).error || ''; } catch (e) { /* не JSON */ }
+      throw new ApiError(res.status, msg || ('Ошибка сервера ' + res.status));
+    }
+    return res;
   }
-  const wrap = (req) => new Promise((res, rej) => { req.onsuccess = () => res(req.result); req.onerror = () => rej(req.error); });
-  const store = {
-    async listConvs() {
-      const all = await run(['convs'], 'readonly', (tx) => wrap(tx.objectStore('convs').getAll()));
-      const items = await all;
-      return items.sort((a, b) => b.updated - a.updated);
-    },
-    async createConv(title) {
-      const item = { title, updated: Date.now() };
-      item.id = await new Promise((res, rej) => {
-        const tx = db.transaction(['convs'], 'readwrite');
-        const r = tx.objectStore('convs').add(item);
-        r.onsuccess = () => res(r.result);
-        tx.onerror = () => rej(tx.error);
-      });
-      return item;
-    },
-    touchConv(conv) {
-      conv.updated = Date.now();
-      return run(['convs'], 'readwrite', (tx) => tx.objectStore('convs').put(conv));
-    },
-    async loadMsgs(convId) {
-      const items = await new Promise((res, rej) => {
-        const tx = db.transaction(['msgs'], 'readonly');
-        const r = tx.objectStore('msgs').index('conv').getAll(convId);
-        r.onsuccess = () => res(r.result);
-        tx.onerror = () => rej(tx.error);
-      });
-      return items.sort((a, b) => a.id - b.id);
-    },
-    addMsg(msg) {
-      return new Promise((res, rej) => {
-        const tx = db.transaction(['msgs'], 'readwrite');
-        const r = tx.objectStore('msgs').add(msg);
-        r.onsuccess = () => { msg.id = r.result; res(msg); };
-        tx.onerror = () => rej(tx.error);
-      });
-    },
-    deleteMsg(id) {
-      return run(['msgs'], 'readwrite', (tx) => tx.objectStore('msgs').delete(id));
-    },
-    deleteConv(id) {
-      return new Promise((res, rej) => {
-        const tx = db.transaction(['convs', 'msgs'], 'readwrite');
-        tx.objectStore('convs').delete(id);
-        const cur = tx.objectStore('msgs').index('conv').openKeyCursor(IDBKeyRange.only(id));
-        cur.onsuccess = () => {
-          const c = cur.result;
-          if (c) { tx.objectStore('msgs').delete(c.primaryKey); c.continue(); }
-        };
-        tx.oncomplete = () => res();
-        tx.onerror = () => rej(tx.error);
-      });
-    },
-  };
+  const api = async (method, path, body, signal) => (await request(method, path, body, signal)).json();
+  const sleep = (ms, signal) => new Promise((res, rej) => {
+    const t = setTimeout(res, ms);
+    if (signal) signal.addEventListener('abort', () => { clearTimeout(t); rej(new DOMException('aborted', 'AbortError')); }, { once: true });
+  });
+
+  // Файлы чата (результаты кода, снимки страниц) качаются с заголовком ключа, поэтому <img src> не годится: берём blob
+  const blobUrls = new Map();
+  async function fileUrl(id) {
+    if (blobUrls.has(id)) return blobUrls.get(id);
+    const res = await request('GET', '/shared/files/' + id);
+    const url = URL.createObjectURL(await res.blob());
+    blobUrls.set(id, url);
+    return url;
+  }
+  function b64Blob(b64, type) {
+    const bin = atob(b64);
+    const arr = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+    return new Blob([arr], { type });
+  }
+  function saveUrl(url, name) {
+    const a = document.createElement('a');
+    a.href = url; a.download = name;
+    document.body.appendChild(a); a.click(); a.remove();
+  }
 
   // ----------------------------------------------------------------------------------------------- markdown (DOM only)
   function inline(parent, text) {
@@ -195,11 +167,37 @@
     }
   }
 
-  // ----------------------------------------------------------------------------------------------- images
-  function mimeOf(b64) {
-    return b64.startsWith('iVBOR') ? 'image/png' : 'image/jpeg';
+  // Сохранённый ответ может оканчиваться блоком «Источники:» (его добавляет сервер): тело и список ссылок показываются отдельно
+  function splitSources(text) {
+    const at = text.lastIndexOf(SOURCES_MARK);
+    if (at < 0) return { body: text, sources: [] };
+    const sources = [];
+    text.slice(at + SOURCES_MARK.length).split('\n').forEach((line) => {
+      const m = line.match(/^\[\d+\]\s+(.*)\s+—\s+(https?:\/\/\S+)\s*$/);
+      if (m) sources.push({ title: m[1], url: m[2] });
+    });
+    return sources.length ? { body: text.slice(0, at), sources } : { body: text, sources: [] };
   }
+  function renderSources(parent, sources) {
+    const d = document.createElement('details');
+    d.className = 'sources';
+    const s = document.createElement('summary');
+    s.textContent = 'Источники (' + sources.length + ')';
+    d.appendChild(s);
+    const ol = document.createElement('ol');
+    sources.forEach((src) => {
+      const li = document.createElement('li'), a = document.createElement('a');
+      a.href = src.url; a.target = '_blank'; a.rel = 'noopener noreferrer nofollow'; a.textContent = src.title || src.url;
+      li.appendChild(a); ol.appendChild(li);
+    });
+    d.appendChild(ol);
+    parent.appendChild(d);
+  }
+
+  // ----------------------------------------------------------------------------------------------- images
+  const mimeOf = (b64) => (b64.startsWith('iVBOR') ? 'image/png' : 'image/jpeg');
   const dataUrl = (b64) => 'data:' + mimeOf(b64) + ';base64,' + b64;
+  const IMAGE_NAME = /\.(png|jpe?g|gif|webp|bmp)$/i;
 
   async function prepareImage(file) {
     const bmp = await createImageBitmap(file);
@@ -213,215 +211,19 @@
     ctx.drawImage(bmp, 0, 0, canvas.width, canvas.height);
     return canvas.toDataURL('image/jpeg', 0.85);
   }
-  function imageSize(url) {
-    return new Promise((res, rej) => {
-      const img = new Image();
-      img.onload = () => res({ w: img.naturalWidth, h: img.naturalHeight });
-      img.onerror = () => rej(new Error('Не удалось прочитать изображение'));
-      img.src = url;
-    });
-  }
-  const rawB64 = (url) => url.slice(url.indexOf(',') + 1);
+  const formatSize = (n) => (n < 1024 ? n + ' Б' : n < 1048576 ? Math.round(n / 1024) + ' КБ' : (n / 1048576).toFixed(1).replace('.', ',') + ' МБ');
 
-  async function jfetch(url, opts) {
-    let res;
-    try { res = await fetch(url, opts); } catch (e) { if (e.name === 'AbortError') throw e; throw new Error('Нет связи с сервером: ' + e.message); }
-    if (res.status === 401) throw new Error('Сервер отклонил ключ (401). Укажите ключ в настройках.');
-    if (!res.ok) throw new Error('Ошибка сервера ' + res.status + ': ' + (await res.text()).slice(0, 300));
-    return res.json();
-  }
-
-  // Параметры команды: /image [--png] [WxH] описание
-  function parseImageCommand(text) {
-    let rest = text.trim().replace(/^\/image\s*/i, '');
-    const opts = { png: false, size: '', prompt: '' };
-    if (rest.startsWith('--png ')) { opts.png = true; rest = rest.slice(6).trim(); }
-    const first = rest.split(/\s+/)[0] || '';
-    if (/^\d+\s*[x×х*]\s*\d+$/i.test(first)) { opts.size = first.toLowerCase().replace(/[×х*]/g, 'x'); rest = rest.slice(first.length).trim(); }
-    opts.prompt = rest;
-    if (!opts.prompt) throw new Error('После /image укажите описание изображения.');
-    return opts;
-  }
-
-  // Задача на sd-server: capabilities → img_gen → опрос jobs/<id> с превью; отмена и ошибки как в приложении
-  async function generateImage(opts, ref, onProgress, signal) {
-    const base = imageBase();
-    onProgress('Изображение: подключаюсь к серверу…', 0, 0);
-    const caps = await jfetch(base + '/sdcpp/v1/capabilities', { headers: authHeaders(false), signal });
-    const format = opts.png ? 'png' : 'jpeg';
-    const formats = (caps.output_formats_by_mode && caps.output_formats_by_mode.img_gen) || caps.output_formats;
-    if (Array.isArray(formats) && !formats.includes(format)) throw new Error('sd-server не поддерживает формат ' + format + '.');
-    const lim = caps.limits || {};
-    if (!('min_width' in lim && 'max_width' in lim && 'min_height' in lim && 'max_height' in lim)) throw new Error('sd-server не сообщил допустимые размеры.');
-    let w = 1024, h = 1024;
-    if (opts.size) {
-      const p = opts.size.toLowerCase().split('x');
-      w = parseInt(p[0], 10); h = parseInt(p[1], 10);
-    } else if (ref) {
-      const s = await imageSize(ref);
-      w = Math.round(s.w / 32) * 32; h = Math.round(s.h / 32) * 32;
-    }
-    if (!(w >= lim.min_width && w <= lim.max_width && h >= lim.min_height && h <= lim.max_height && w % 32 === 0 && h % 32 === 0)) {
-      throw new Error('Размер должен быть кратен 32: ширина ' + lim.min_width + '–' + lim.max_width + ', высота ' + lim.min_height + '–' + lim.max_height + '.');
-    }
-    const body = {
-      prompt: opts.prompt, width: w, height: h, batch_count: 1, output_format: format, output_compression: 85,
-      preview: Array.isArray(caps.preview_modes) && caps.preview_modes.includes('proj') ? 'proj' : 'none', preview_interval: 1,
-    };
-    if (ref) body.ref_images = [rawB64(ref)];
-    // отправку не повторяем: таймаут мог значить, что сервер уже принял задачу
-    const job = await jfetch(base + '/sdcpp/v1/img_gen', { method: 'POST', headers: authHeaders(true), body: JSON.stringify(body), signal });
-    const id = job.id;
-    if (!id || !/^[A-Za-z0-9_-]+$/.test(id)) throw new Error('sd-server не вернул корректный id задачи.');
-    let finished = false, failures = 0;
-    const started = Date.now();
-    try {
-      while (true) {
-        if (signal.aborted) throw new DOMException('aborted', 'AbortError');
-        if (Date.now() - started > 15 * 60 * 1000) throw new Error('Истекло время ожидания изображения (15 минут).');
-        let j;
-        try {
-          j = await jfetch(base + '/sdcpp/v1/jobs/' + id, { headers: authHeaders(false), signal });
-          failures = 0;
-        } catch (e) {
-          if (e.name === 'AbortError') throw e;
-          if (++failures >= 6) throw e;
-          onProgress('Связь потеряна, восстанавливаю задачу…', 0, 0);
-          await sleep(1000, signal);
-          continue;
-        }
-        if (j.status === 'completed') {
-          const img = j.result && j.result.images && j.result.images[0];
-          if (!img || !img.b64_json) throw new Error('В завершённой задаче нет изображения.');
-          finished = true;
-          return dataUrl(img.b64_json);
-        }
-        if (j.status === 'failed' || j.status === 'cancelled') {
-          finished = true;
-          throw new Error('Генерация: ' + ((j.error && j.error.message) || j.status));
-        }
-        const pv = j.preview || {};
-        if (pv.total_steps > 0) onProgress('Рисую: шаг ' + (pv.step || 0) + ' из ' + pv.total_steps, pv.step || 0, pv.total_steps, pv.b64_json ? dataUrl(pv.b64_json) : '');
-        else onProgress(j.status === 'generating' ? 'Изображение: генерация…' : 'Изображение в очереди…', 0, 0);
-        await sleep(1000, signal);
-      }
-    } finally {
-      if (!finished) {
-        // «Стоп» или ошибка связи: просим сервер отменить задачу, сбой отмены не важен
-        fetch(base + '/sdcpp/v1/jobs/' + id + '/cancel', { method: 'POST', headers: authHeaders(true), body: '{}' }).catch(() => {});
-      }
-    }
-  }
-  function sleep(ms, signal) {
-    return new Promise((res, rej) => {
-      const t = setTimeout(res, ms);
-      signal.addEventListener('abort', () => { clearTimeout(t); rej(new DOMException('aborted', 'AbortError')); }, { once: true });
-    });
-  }
-
-  // ----------------------------------------------------------------------------------------------- chat API
-  const IMAGE_TOOL = {
-    type: 'function',
-    function: {
-      name: 'generate_image',
-      description: 'Create an image or edit the photo attached to the current user message. Use only when the user asks to create or edit an image. ' +
-        'Write a detailed prompt in English or Chinese; put exact text to appear in the picture in quotation marks. One image per user request.',
-      parameters: {
-        type: 'object',
-        properties: {
-          prompt: { type: 'string' },
-          size: { type: 'string', description: 'Optional WIDTHxHEIGHT, multiples of 32; default 1024x1024, or reference dimensions for editing' },
-          transparent: { type: 'boolean', description: 'True for transparent PNG background' },
-        },
-        required: ['prompt'],
-      },
-    },
-  };
-
-  let modelCache = '';
-  async function resolveModel() {
-    if (settings.model) return settings.model;
-    if (modelCache) return modelCache;
-    const data = await jfetch(apiBase() + '/v1/models', { headers: authHeaders(false) });
-    if (!data.data || !data.data.length) throw new Error('Сервер не вернул ни одной модели. Укажите модель в настройках.');
-    modelCache = data.data[0].id;
-    return modelCache;
-  }
-
-  // Поток SSE: куски ответа и размышлений уходят в обработчики, вызовы инструментов собираются по индексу
-  async function streamChat(messages, useTools, handlers, signal) {
-    const body = { model: await resolveModel(), messages, stream: true, stream_options: { include_usage: true } };
-    if (settings.thinking === 'off') body.chat_template_kwargs = { enable_thinking: false };
-    else if (settings.thinking) body.reasoning_effort = settings.thinking;
-    if (useTools) body.tools = [IMAGE_TOOL];
-    let res;
-    try {
-      res = await fetch(apiBase() + '/v1/chat/completions', { method: 'POST', headers: authHeaders(true), body: JSON.stringify(body), signal });
-    } catch (e) {
-      if (e.name === 'AbortError') throw e;
-      throw new Error('Нет связи с сервером: ' + e.message);
-    }
-    if (res.status === 401) throw new Error('Сервер отклонил ключ (401). Укажите ключ в настройках.');
-    if (!res.ok) {
-      const t = (await res.text()).slice(0, 300);
-      if ([400, 415, 422].includes(res.status) && messages.some((m) => Array.isArray(m.content))) {
-        throw new Error('Сервер не принял запрос с фото. Проверьте поддержку изображений моделью. ' + t);
-      }
-      throw new Error('Ошибка сервера ' + res.status + ': ' + t);
-    }
-    const out = { calls: [], finish: '', done: false, text: '' };
-    const dec = new TextDecoder();
-    const reader = res.body.getReader();
-    let buf = '';
-    const handle = (line) => {
-      if (!line.startsWith('data:')) return;
-      const payload = line.slice(5).trim();
-      if (payload === '[DONE]') { out.done = true; return; }
-      if (!payload) return;
-      let j;
-      try { j = JSON.parse(payload); } catch (e) { return; }
-      if (j.error && j.error.message) throw new Error('Сервер прервал ответ: ' + j.error.message);
-      const ch = j.choices && j.choices[0];
-      if (!ch) return;
-      const d = ch.delta || {};
-      const think = d.reasoning || d.reasoning_content;
-      if (think) handlers.onThink(think);
-      if (d.content) { out.text += d.content; handlers.onText(d.content); }
-      (d.tool_calls || []).forEach((c) => {
-        const k = c.index || 0;
-        out.calls[k] = out.calls[k] || { id: '', name: '', args: '' };
-        if (c.id) out.calls[k].id = c.id;
-        if (c.function && c.function.name) out.calls[k].name = c.function.name;
-        if (c.function && c.function.arguments) out.calls[k].args += c.function.arguments;
-      });
-      if (ch.finish_reason) out.finish = ch.finish_reason;
-    };
-    try {
-      while (true) {
-        const r = await reader.read();
-        if (r.done) break;
-        buf += dec.decode(r.value, { stream: true });
-        let nl;
-        while ((nl = buf.indexOf('\n')) >= 0) { handle(buf.slice(0, nl).replace(/\r$/, '')); buf = buf.slice(nl + 1); }
-      }
-      if (buf) handle(buf);
-    } catch (e) {
-      if (e.name === 'AbortError') throw e;
-      const err = new Error(e.message.startsWith('Сервер') ? e.message : 'Соединение оборвалось: ' + e.message);
-      err.partial = out.text;
-      throw err;
-    }
-    if (!out.done && !out.finish) { const err = new Error('Соединение оборвалось до конца ответа'); err.partial = out.text; throw err; }
-    out.calls = out.calls.filter((c) => c && c.name);
-    return out;
-  }
-
-  // ----------------------------------------------------------------------------------------------- state and UI
-  let conv = null;          // текущий диалог {id, title, updated}
-  let messages = [];        // сообщения диалога {id, role, content, image}
+  // ----------------------------------------------------------------------------------------------- state
+  let conv = null;            // текущий чат {id, title}
+  let messages = [];          // сообщения чата с сервера {seq, role, content, images, files, docName, pdfName, pdfB64}
   let busy = false;
-  let controller = null;
-  let pendingImages = [];   // прикреплённые, но ещё не отправленные изображения (dataURL)
+  let controller = null;      // отмена чтения событий (не отмена задачи на сервере)
+  let jobId = '';
+  let viewToken = 0;          // растёт при смене чата: старое чтение событий больше не трогает страницу
+  let interrupted = 0;        // чат, ответ которого оборван: для него предлагается «Дописать»
+  let notice = '';            // последняя ошибка задачи (показывается под сообщениями до следующей отправки)
+  let pendingImages = [];     // прикреплённые, но ещё не отправленные изображения (dataURL)
+  let pendingFiles = [];      // и файлы (File)
   let viewerImage = '';
 
   const elMessages = $('messages'), elInput = $('input'), elSend = $('btnSend');
@@ -430,13 +232,26 @@
   function nearBottom() { return elMessages.scrollHeight - elMessages.scrollTop - elMessages.clientHeight < 80; }
   function scrollDown(force) { if (force || nearBottom()) elMessages.scrollTop = elMessages.scrollHeight; }
 
+  function fromRow(r) {
+    return {
+      seq: r.seq, role: r.role === 1 ? 'user' : 'assistant', content: r.content || '',
+      images: (r.image_base64 || '').split('\n').filter(Boolean).map(dataUrl),
+      files: r.files || [], docName: r.doc_name || '', pdfName: r.file_name || '', pdfB64: r.file_base64 || '',
+    };
+  }
+  async function loadMessages(chatId) {
+    const data = await api('GET', '/shared/chats/' + chatId + '/messages');
+    return data.messages.filter((m) => m.role === 1 || m.role === 2).map(fromRow);
+  }
+
+  // ----------------------------------------------------------------------------------------------- rendering
   function makeBubble(role) {
     const el = document.createElement('div');
     el.className = 'msg ' + role;
     const body = document.createElement('div');
     el.appendChild(body);
     elMessages.appendChild(el);
-    return { el, body, pic: null, think: null, thinkBody: null, prog: null, err: null, meta: null };
+    return { el, body, pic: null, think: null, thinkBody: null, prog: null, err: null };
   }
   function setPicture(b, url, preview) {
     if (!b.pic) {
@@ -448,45 +263,6 @@
     b.pic.src = url;
     b.pic.classList.toggle('preview', !!preview);
   }
-  function renderMessage(msg) {
-    const b = makeBubble(msg.role);
-    const imgs = imagesOf(msg);
-    if (imgs.length) {
-      if (msg.role === 'user') addUserPics(b, imgs);
-      else setPicture(b, imgs[0], false);
-    }
-    if (msg.role === 'assistant') renderMarkdown(b.body, msg.content);
-    else b.body.textContent = msg.content;
-    return b;
-  }
-  function renderAll() {
-    elMessages.textContent = '';
-    messages.forEach(renderMessage);
-    showRetry();
-    $('title').textContent = conv ? conv.title : 'DgxChat';
-    scrollDown(true);
-  }
-  function showRetry() {
-    document.querySelectorAll('.retry').forEach((n) => n.remove());
-    if (busy || !messages.length) return;
-    const last = messages[messages.length - 1];
-    const btn = document.createElement('button');
-    btn.className = 'retry';
-    btn.textContent = '↻ Повторить';
-    btn.addEventListener('click', () => retryLast());
-    if (last.role === 'user') elMessages.appendChild(btn);
-    else if (last.role === 'assistant') elMessages.appendChild(btn);
-  }
-  function setBusy(v) {
-    busy = v;
-    elSend.textContent = v ? 'Стоп' : 'Отправить';
-    $('btnAttach').disabled = v;
-    if (!v) { setStatus(''); showRetry(); } else document.querySelectorAll('.retry').forEach((n) => n.remove());
-  }
-  function autoGrow() { elInput.style.height = 'auto'; elInput.style.height = Math.min(elInput.scrollHeight, window.innerHeight * 0.4) + 'px'; }
-
-  // Сообщение хранит список изображений (images); старые записи с одним полем image читаются как список из одного
-  const imagesOf = (m) => (m.images && m.images.length ? m.images : (m.image ? [m.image] : []));
   function makePic(url) {
     const img = document.createElement('img');
     img.className = 'pic';
@@ -500,10 +276,99 @@
     urls.forEach((u) => box.appendChild(makePic(u)));
     b.el.insertBefore(box, b.body);
   }
+  function fileChip(name, size, onClick) {
+    const btn = document.createElement('button');
+    btn.className = 'fchip';
+    btn.textContent = '📎 ' + name + (size ? ' · ' + formatSize(size) : '');
+    btn.addEventListener('click', onClick);
+    return btn;
+  }
+  // Файлы сообщения: картинки показываются превью, остальное — кнопки «скачать»
+  function addFiles(b, msg) {
+    const box = document.createElement('div');
+    box.className = 'files';
+    msg.files.forEach((f) => {
+      if (IMAGE_NAME.test(f.name)) {
+        const img = makePic('');
+        img.removeAttribute('src');
+        img.alt = f.name;
+        box.appendChild(img);
+        fileUrl(f.id).then((url) => { img.src = url; img.onclick = () => openViewer(url); }).catch(() => {
+          img.replaceWith(fileChip(f.name, f.size, async () => saveUrl(await fileUrl(f.id), f.name)));
+        });
+      } else {
+        box.appendChild(fileChip(f.name, f.size, async () => { try { saveUrl(await fileUrl(f.id), f.name); } catch (e) { setStatus(e.message); } }));
+      }
+    });
+    if (msg.pdfName && msg.pdfB64) {
+      box.appendChild(fileChip(msg.pdfName, 0, () => saveUrl(URL.createObjectURL(b64Blob(msg.pdfB64, 'application/pdf')), msg.pdfName)));
+    }
+    if (box.childNodes.length) b.el.appendChild(box);
+  }
+  function renderMessage(msg) {
+    const b = makeBubble(msg.role);
+    if (msg.images.length) {
+      if (msg.role === 'user') addUserPics(b, msg.images);
+      else setPicture(b, msg.images[0], false);
+    }
+    if (msg.role === 'user' && msg.docName) {
+      const d = document.createElement('div');
+      d.className = 'doc'; d.textContent = '📄 ' + msg.docName;
+      b.el.insertBefore(d, b.body);
+    }
+    if (msg.role === 'assistant') {
+      const parts = splitSources(msg.content);
+      renderMarkdown(b.body, parts.body);
+      if (parts.sources.length) renderSources(b.el, parts.sources);
+    } else {
+      b.body.textContent = msg.content;
+    }
+    if (msg.files.length || msg.pdfName) addFiles(b, msg);
+    return b;
+  }
+  function renderAll() {
+    elMessages.textContent = '';
+    messages.forEach(renderMessage);
+    if (notice) {
+      const n = document.createElement('div');
+      n.className = 'notice';
+      n.textContent = notice;
+      elMessages.appendChild(n);
+    }
+    showActions();
+    $('title').textContent = conv ? conv.title : 'DgxChat';
+    scrollDown(true);
+  }
+  // Кнопки под последним сообщением: «Повторить» и, если ответ оборван, «Дописать»
+  function showActions() {
+    document.querySelectorAll('.retry').forEach((n) => n.remove());
+    if (busy || !conv || !messages.length) return;
+    const last = messages[messages.length - 1];
+    const add = (text, fn) => {
+      const btn = document.createElement('button');
+      btn.className = 'retry';
+      btn.textContent = text;
+      btn.addEventListener('click', fn);
+      elMessages.appendChild(btn);
+    };
+    add('↻ Повторить', retryLast);
+    if (last.role === 'assistant' && interrupted === conv.id && !last.files.length && !last.images.length && !last.pdfName) {
+      add('↪ Дописать', continueLast);
+    }
+  }
+  function setBusy(v) {
+    busy = v;
+    elSend.textContent = v ? 'Стоп' : 'Отправить';
+    $('btnAttach').disabled = v;
+    if (!v) { setStatus(''); showActions(); } else document.querySelectorAll('.retry').forEach((n) => n.remove());
+  }
+  function autoGrow() { elInput.style.height = 'auto'; elInput.style.height = Math.min(elInput.scrollHeight, window.innerHeight * 0.4) + 'px'; }
+
+  // ----------------------------------------------------------------------------------------------- attachments
   function renderAttach() {
     const box = $('attach');
     box.textContent = '';
-    box.hidden = pendingImages.length === 0;
+    box.hidden = pendingImages.length === 0 && pendingFiles.length === 0;
     pendingImages.forEach((url, i) => {
       const t = document.createElement('div');
       t.className = 'thumb';
@@ -516,12 +381,17 @@
       t.appendChild(img); t.appendChild(x);
       box.appendChild(t);
     });
-    if (pendingImages.length > 1) {
-      const c = document.createElement('span');
-      c.className = 'count';
-      c.textContent = pendingImages.length + ' из ' + MAX_IMAGES;
-      box.appendChild(c);
-    }
+    pendingFiles.forEach((f, i) => {
+      const t = document.createElement('div');
+      t.className = 'thumb file';
+      const label = document.createElement('span');
+      label.textContent = '📎 ' + f.name + ' · ' + formatSize(f.size);
+      const x = document.createElement('button');
+      x.textContent = '✕'; x.setAttribute('aria-label', 'Убрать файл ' + f.name);
+      x.addEventListener('click', () => { pendingFiles.splice(i, 1); renderAttach(); });
+      t.appendChild(label); t.appendChild(x);
+      box.appendChild(t);
+    });
   }
   function setPending(urls) { pendingImages = urls.slice(0, MAX_IMAGES); renderAttach(); }
   function addPending(url) {
@@ -529,99 +399,104 @@
     pendingImages.push(url); renderAttach();
     return true;
   }
-  // Несколько файлов подряд (вставка, выбор, перетаскивание): по порядку, до предела
+  // Несколько файлов подряд (вставка, выбор, перетаскивание): изображения уменьшаются и идут в модель, остальное — файлы чата
   async function attachFiles(files) {
-    const list = Array.from(files || []).filter((f) => f && f.type.startsWith('image/'));
-    for (const f of list) {
-      if (pendingImages.length >= MAX_IMAGES) { setStatus('Не больше ' + MAX_IMAGES + ' изображений в сообщении'); break; }
-      try { addPending(await prepareImage(f)); } catch (e) { setStatus('Не удалось прочитать изображение'); }
+    for (const f of Array.from(files || [])) {
+      if (!f) continue;
+      if (f.type.startsWith('image/')) {
+        if (pendingImages.length >= MAX_IMAGES) { setStatus('Не больше ' + MAX_IMAGES + ' изображений в сообщении'); continue; }
+        try { addPending(await prepareImage(f)); } catch (e) { setStatus('Не удалось прочитать изображение'); }
+      } else if (pendingFiles.length >= MAX_FILES) {
+        setStatus('Не больше ' + MAX_FILES + ' файлов в сообщении');
+      } else if (f.size > MAX_FILE_BYTES) {
+        setStatus('Файл ' + f.name + ' больше 16 МБ');
+      } else if (f.size === 0) {
+        setStatus('Файл ' + f.name + ' пустой');
+      } else {
+        pendingFiles.push(f); renderAttach();
+      }
     }
   }
 
-  // Кэш размышлений и запросов к серверу строит история: старые фото не повторяем, каждый кадр — сотни КБ в каждом запросе
-  function buildApiMessages(upTo) {
-    const out = [];
-    if (settings.system.trim()) out.push({ role: 'system', content: settings.system.trim() });
-    // Изображения идут только из последнего сообщения с изображениями (все его картинки): остальные не повторяем
-    let lastImg = -1;
-    messages.forEach((m, i) => { if (i < upTo && m.role === 'user' && imagesOf(m).length) lastImg = i; });
-    messages.slice(0, upTo).forEach((m, i) => {
-      const imgs = imagesOf(m);
-      if (m.role === 'user') {
-        if (imgs.length && i === lastImg) {
-          out.push({ role: 'user', content: [{ type: 'text', text: m.content }].concat(imgs.map((u) => ({ type: 'image_url', image_url: { url: u } }))) });
-        } else {
-          out.push({ role: 'user', content: imgs.length ? '[Прежние изображения не включены в запрос: передаются только изображения последнего сообщения с ними.] ' + m.content : m.content });
-        }
-      } else {
-        out.push({ role: 'assistant', content: m.content || (imgs.length ? 'Изображение создано.' : '') });
-      }
-    });
-    return out;
-  }
-
+  // ----------------------------------------------------------------------------------------------- jobs
   async function ensureConv(firstText) {
     if (conv) return;
-    const title = firstText.replace(/\s+/g, ' ').trim().slice(0, TITLE_MAX) || 'Новый чат';
-    conv = await store.createConv(title);
+    // как сервер называет новый чат: начало первого вопроса; по такому названию он потом даёт чату название по смыслу
+    const text = firstText.replace(/\s+/g, ' ').trim();
+    const title = (text.slice(0, TITLE_MAX) + (text.length > TITLE_MAX ? '…' : '')) || 'Новый чат';
+    conv = await api('POST', '/shared/chats', { title });
     $('title').textContent = conv.title;
   }
 
   async function send() {
-    if (busy) { if (controller) controller.abort(); return; }
+    if (busy) { stopJob(); return; }
     let text = elInput.value.trim();
-    if (!text && !pendingImages.length) return;
-    if (!text) text = pendingImages.length > 1 ? 'Что на этих изображениях?' : 'Что на фото?';
-    let cmd = null;
-    if (/^\/image(\s|$)/i.test(text)) {
-      try { cmd = parseImageCommand(text); } catch (e) { setStatus(e.message); return; }
-    }
-    const userMsg = { role: 'user', content: text, images: pendingImages.slice(), convId: 0, created: Date.now() };
+    if (!text && !pendingImages.length && !pendingFiles.length) return;
+    if (!text) text = pendingImages.length > 1 ? 'Что на этих изображениях?' : pendingImages.length ? 'Что на фото?' : 'Посмотри приложенные файлы.';
+    let ids = [];
     try {
       await ensureConv(text);
-      userMsg.convId = conv.id;
-      await store.addMsg(userMsg);
-    } catch (e) { setStatus('Не удалось сохранить: ' + e.message); return; }
+      if (pendingFiles.length) setStatus('Загружаю файлы…');
+      for (const f of pendingFiles) {
+        const saved = await (await request('PUT', '/shared/chats/' + conv.id + '/files?name=' + encodeURIComponent(f.name), f, undefined, true)).json();
+        ids.push(saved.id);
+      }
+    } catch (e) { setStatus(e.message); return; }
+    const userMsg = {
+      seq: 0, role: 'user', content: text, images: pendingImages.slice(), docName: '', pdfName: '', pdfB64: '',
+      files: pendingFiles.map((f) => ({ id: 0, name: f.name, size: f.size })),
+    };
+    const body = { text, images: userMsg.images, files: ids };
     messages.push(userMsg);
     elInput.value = '';
     autoGrow();
     setPending([]);
-    renderMessage(userMsg);
-    await answer(cmd);
+    pendingFiles = []; renderAttach();
+    notice = '';
+    renderAll();
+    await runJob(body, '');
   }
 
   async function retryLast() {
-    if (busy || !messages.length) return;
-    if (messages[messages.length - 1].role === 'assistant') {
-      const last = messages.pop();
-      try { await store.deleteMsg(last.id); } catch (e) { /* не страшно */ }
-      renderAll();
-    }
-    const lastUser = messages[messages.length - 1];
-    const cmd = /^\/image(\s|$)/i.test(lastUser.content) ? (() => { try { return parseImageCommand(lastUser.content); } catch (e) { return null; } })() : null;
-    await answer(cmd);
+    if (busy || !conv || !messages.length) return;
+    if (messages[messages.length - 1].role === 'assistant') messages.pop();
+    notice = '';
+    renderAll();
+    await runJob({ retry: true }, '');
   }
 
-  // Ответ на последний вопрос: команда /image — напрямую в sd-server, иначе чат с потоком и инструментом generate_image
-  async function answer(cmd) {
-    const userMsg = messages[messages.length - 1];
-    controller = new AbortController();
-    const signal = controller.signal;
-    setBusy(true);
+  async function continueLast() {
+    if (busy || !conv || !messages.length) return;
+    const last = messages[messages.length - 1];
+    if (last.role !== 'assistant') return;
+    messages.pop();
+    notice = '';
+    renderAll();
+    await runJob({ continue: true }, splitSources(last.content).body);
+  }
+
+  async function stopJob() {
+    if (!jobId) return;
+    setStatus('Останавливаю…');
+    try { await api('POST', '/shared/jobs/' + jobId + '/cancel', {}); } catch (e) { if (controller) controller.abort(); }
+  }
+
+  // Пузырь идущего ответа: куски текста и размышлений рисуются с задержкой, чтобы не перерисовывать на каждый токен
+  function liveBubble(base) {
     const b = makeBubble('assistant');
+    const live = { b, content: base || '', thought: '', timer: 0, image: '', done: null, errors: [] };
     b.body.textContent = 'Думаю…';
-    scrollDown(true);
-    const result = { content: '', image: '' };
-    let renderTimer = 0, thought = '';
     const paint = () => {
-      renderTimer = 0;
-      if (result.content) renderMarkdown(b.body, result.content);
-      else if (thought) b.body.textContent = '';
-      if (b.thinkBody) b.thinkBody.textContent = thought;
+      live.timer = 0;
+      if (live.content) renderMarkdown(b.body, live.content);
+      else if (live.thought) b.body.textContent = '';
+      if (b.thinkBody) b.thinkBody.textContent = live.thought;
       scrollDown(false);
     };
-    const schedule = () => { if (!renderTimer) renderTimer = setTimeout(paint, 60); };
-    const onProgress = (status, step, total, preview) => {
+    live.paint = paint;
+    live.schedule = () => { if (!live.timer) live.timer = setTimeout(paint, 60); };
+    if (live.content) paint();
+    live.progress = (status, step, total, preview) => {
       setStatus(status);
       if (!b.prog) {
         b.prog = document.createElement('div'); b.prog.className = 'prog'; b.prog.appendChild(document.createElement('i'));
@@ -629,97 +504,160 @@
       }
       b.prog.firstChild.style.width = total ? Math.round((step / total) * 100) + '%' : '0';
       if (preview) setPicture(b, preview, true);
-      if (!result.content) b.body.textContent = status;
+      if (!live.content && !live.thought) b.body.textContent = status;
     };
-    try {
-      if (cmd) {
-        // образцом для правки служит первое изображение сообщения (sd-server принимает один образец)
-        const img = await generateImage(cmd, imagesOf(userMsg)[0] || '', onProgress, signal);
-        result.image = img;
-        result.content = 'Изображение создано.';
-      } else {
-        const apiMessages = buildApiMessages(messages.length);
-        let imageDone = false;
-        for (let round = 0; round < 3; round++) {
-          const base = result.content;
-          const handlers = {
-            onText: (t) => { result.content += t; setStatus(''); schedule(); },
-            onThink: (t) => {
-              thought += t;
-              if (!b.think) {
-                b.think = document.createElement('details'); b.think.className = 'think';
-                const s = document.createElement('summary'); s.textContent = 'Размышления';
-                b.thinkBody = document.createElement('div');
-                b.think.appendChild(s); b.think.appendChild(b.thinkBody);
-                b.el.insertBefore(b.think, b.body);
-              }
-              schedule();
-            },
-          };
-          const r = await streamChat(apiMessages, !imageDone && round < 2, handlers, signal).catch((e) => {
-            if (e.partial) result.content = base + e.partial;
-            throw e;
-          });
-          if (!r.calls.length) break;
-          // вызов инструмента: generate_image, одна картинка на вопрос
-          apiMessages.push({
-            role: 'assistant', content: r.text || null,
-            tool_calls: r.calls.map((c) => ({ id: c.id, type: 'function', function: { name: c.name, arguments: c.args } })),
-          });
-          for (const c of r.calls) {
-            let toolText;
-            if (c.name !== 'generate_image') toolText = 'Неизвестный инструмент: ' + c.name;
-            else if (imageDone) toolText = 'Изображение уже создано в этом запросе. Не вызывай инструмент повторно.';
-            else {
-              try {
-                const a = JSON.parse(c.args || '{}');
-                if (!String(a.prompt || '').trim()) throw new Error('Нужно описание изображения.');
-                const o = { png: !!a.transparent, size: a.size || '', prompt: a.prompt };
-                if (a.transparent) o.prompt = 'This is an RGBA image with transparency. ' + o.prompt + ' The background is transparent.';
-                imageDone = true;
-                result.image = await generateImage(o, imagesOf(userMsg)[0] || '', onProgress, signal);
-                setPicture(b, result.image, false);
-                toolText = 'Изображение создано и показано пользователю в чате. Кратко подтверди результат; не придумывай URL.';
-              } catch (e) {
-                if (e.name === 'AbortError') throw e;
-                toolText = 'Ошибка генерации изображения: ' + e.message;
-              }
-            }
-            apiMessages.push({ role: 'tool', tool_call_id: c.id, content: toolText });
-          }
-        }
+    live.think = (text) => {
+      live.thought += text;
+      if (!b.think) {
+        b.think = document.createElement('details'); b.think.className = 'think';
+        const s = document.createElement('summary'); s.textContent = 'Размышления';
+        b.thinkBody = document.createElement('div');
+        b.think.appendChild(s); b.think.appendChild(b.thinkBody);
+        b.el.insertBefore(b.think, b.body);
       }
-    } catch (e) {
-      if (e.name !== 'AbortError') {
-        b.err = document.createElement('div'); b.err.className = 'err';
-        b.err.textContent = 'Ошибка: ' + e.message;
-        b.el.appendChild(b.err);
-      } else if (!result.content && !result.image) {
-        b.body.textContent = 'Остановлено.';
-      }
-    } finally {
-      if (renderTimer) clearTimeout(renderTimer);
-      paint();
-      if (result.image) setPicture(b, result.image, false);
-      if (b.prog) b.prog.remove();
-      if (result.content || result.image) {
-        const msg = { role: 'assistant', content: result.content, image: result.image, convId: conv.id, created: Date.now() };
-        try { await store.addMsg(msg); await store.touchConv(conv); } catch (e) { /* ответ уже на экране */ }
-        messages.push(msg);
-      } else if (!b.err) {
-        b.el.remove();
-      } else if (!result.content) {
-        b.body.textContent = '';
-      }
-      controller = null;
-      setBusy(false);
-      refreshList();
+      live.schedule();
+    };
+    return live;
+  }
+
+  function handleEvent(ev, live) {
+    switch (ev.t) {
+      case 'status': live.progress(ev.text, 0, 0); break;
+      case 'think': live.think(ev.text); break;
+      case 'delta': live.content += ev.text; setStatus(''); live.schedule(); break;
+      case 'preview': if (ev.b64) live.progress('Рисую: шаг ' + ev.step + ' из ' + ev.total, ev.step, ev.total, dataUrl(ev.b64)); break;
+      case 'image': live.image = dataUrl(ev.b64); setPicture(live.b, live.image, false); break;
+      case 'file': setStatus('Файл: ' + ev.name); break;
+      case 'error': live.errors.push(ev.text); break;
+      case 'done': live.done = ev; break;
+      default: break;
     }
   }
 
+  // Читает события задачи, пока она не закончится. Обрыв связи не страшен: задача идёт на сервере, чтение возобновляется с того же места
+  async function follow(id, live, view) {
+    let after = 0, fails = 0;
+    const signal = controller.signal;
+    while (true) {
+      if (view !== viewToken) return false;
+      let r;
+      try {
+        r = await api('GET', '/shared/jobs/' + id + '/events?after=' + after + '&wait=20', undefined, signal);
+        fails = 0;
+      } catch (e) {
+        if (e.name === 'AbortError' || view !== viewToken) return false;
+        if (e.status === 404) { live.errors.push('Задача потеряна: сервер перезапускался. Ответ мог не сохраниться.'); return true; }
+        if (e.status === 401) { live.errors.push(e.message); return true; }
+        fails++;
+        setStatus('Связь потеряна, восстанавливаю…');
+        try { await sleep(Math.min(1000 * fails, 5000), signal); } catch (x) { return false; }
+        continue;
+      }
+      r.events.forEach((ev) => handleEvent(ev, live));
+      after = r.next;
+      if (r.done) return true;
+    }
+  }
+
+  async function runJob(extra, base) {
+    const view = ++viewToken;
+    if (controller) controller.abort();
+    controller = new AbortController();
+    jobId = '';
+    setBusy(true);
+    const live = liveBubble(base);
+    scrollDown(true);
+    try {
+      const body = Object.assign({ chat_id: conv.id, thinking: settings.thinking, auto_title: true }, extra);
+      if (settings.model) body.model = settings.model;
+      if (settings.system.trim()) body.system = settings.system.trim();
+      let created;
+      try {
+        created = await api('POST', '/shared/jobs', body, controller.signal);
+      } catch (e) {
+        if (e.name === 'AbortError') return;
+        live.errors.push(e.status === 409 ? 'В этом чате уже идёт ответ (возможно, с другого устройства). Откройте чат заново.' : e.message);
+        created = null;
+      }
+      if (created) {
+        jobId = created.job_id;
+        await follow(jobId, live, view);
+      }
+    } finally {
+      if (view === viewToken) await finishJob(live, view);
+    }
+  }
+
+  // Подключение к ответу, который уже идёт на сервере (страницу перезагрузили, открыли чат с другого устройства)
+  async function resume(id) {
+    const view = ++viewToken;
+    if (controller) controller.abort();
+    controller = new AbortController();
+    jobId = id;
+    setBusy(true);
+    const live = liveBubble('');
+    scrollDown(true);
+    try {
+      await follow(id, live, view);
+    } finally {
+      if (view === viewToken) await finishJob(live, view);
+    }
+  }
+
+  // Конец задачи: канонический вид берём с сервера (код и вывод, источники, файлы, название), а не собираем из событий
+  async function finishJob(live, view) {
+    if (live.timer) clearTimeout(live.timer);
+    live.paint();
+    const done = live.done;
+    const chatId = conv && conv.id;
+    jobId = '';
+    controller = null;
+    notice = live.errors.join('\n');
+    if (done && (done.truncated || (done.state === 'error' && done.text))) interrupted = chatId; else if (interrupted === chatId) interrupted = 0;
+    try {
+      if (chatId) messages = await loadMessages(chatId);
+    } catch (e) { notice = notice || e.message; }
+    if (view !== viewToken) return;
+    busy = false;
+    elSend.textContent = 'Отправить';
+    $('btnAttach').disabled = false;
+    setStatus('');
+    renderAll();
+    refreshList();
+    // автоназвание сервер даёт отдельно после ответа
+    [4000, 10000].forEach((ms) => setTimeout(() => refreshTitle(chatId), ms));
+  }
+
+  async function refreshTitle(chatId) {
+    if (!conv || conv.id !== chatId) return;
+    try {
+      const info = await api('GET', '/shared/chats/' + chatId);
+      if (conv && conv.id === chatId && info.title !== conv.title) {
+        conv.title = info.title;
+        $('title').textContent = info.title;
+        refreshList();
+      }
+    } catch (e) { /* название необязательно */ }
+  }
+
   // ----------------------------------------------------------------------------------------------- history drawer
+  async function openChat(chat) {
+    viewToken++;
+    if (controller) controller.abort();
+    controller = null; jobId = '';
+    busy = false; elSend.textContent = 'Отправить'; $('btnAttach').disabled = false; setStatus('');
+    conv = { id: chat.id, title: chat.title };
+    notice = '';
+    try { messages = await loadMessages(chat.id); } catch (e) { messages = []; notice = e.message; }
+    renderAll();
+    try {
+      const j = await api('GET', '/shared/chats/' + chat.id + '/job');
+      if (j.job_id && conv && conv.id === chat.id) resume(j.job_id);
+    } catch (e) { /* без активной задачи */ }
+  }
   async function refreshList() {
-    const items = await store.listConvs();
+    let items = [];
+    try { items = (await api('GET', '/shared/chats')).chats; } catch (e) { setStatus(e.message); }
     const ul = $('convList');
     ul.textContent = '';
     $('convEmpty').hidden = items.length > 0;
@@ -729,24 +667,21 @@
       const name = document.createElement('div');
       name.className = 'name';
       const b = document.createElement('b'); b.textContent = c.title;
-      const s = document.createElement('span'); s.textContent = new Date(c.updated).toLocaleString('ru-RU', { dateStyle: 'short', timeStyle: 'short' });
+      const s = document.createElement('span'); s.textContent = new Date(c.updated_at * 1000).toLocaleString('ru-RU', { dateStyle: 'short', timeStyle: 'short' });
       name.appendChild(b); name.appendChild(s);
       const del = document.createElement('button');
       del.className = 'del'; del.textContent = '✕'; del.setAttribute('aria-label', 'Удалить');
       del.addEventListener('click', async (ev) => {
         ev.stopPropagation();
         if (del.dataset.armed !== '1') { del.dataset.armed = '1'; del.textContent = 'Удалить?'; return; }
-        await store.deleteConv(c.id);
-        if (conv && conv.id === c.id) { conv = null; messages = []; renderAll(); }
+        try { await api('POST', '/shared/chats/' + c.id + '/delete', {}); } catch (e) { setStatus(e.message); return; }
+        if (conv && conv.id === c.id) newChat(true);
         refreshList();
       });
       li.appendChild(name); li.appendChild(del);
       li.addEventListener('click', async () => {
-        if (busy) return;
-        conv = c;
-        messages = await store.loadMsgs(c.id);
-        renderAll();
         toggleDrawer(false);
+        await openChat(c);
         refreshList();
       });
       ul.appendChild(li);
@@ -757,9 +692,15 @@
     $('scrim').hidden = !open;
     if (open) refreshList();
   }
-  function newChat() {
-    if (busy) return;
-    conv = null; messages = []; renderAll(); setPending([]);
+  function newChat(force) {
+    if (busy && force !== true) {
+      // ответ идёт на сервере и не пропадёт: чат можно оставить и вернуться к нему из истории
+      viewToken++;
+      if (controller) controller.abort();
+      controller = null; jobId = '';
+      busy = false; elSend.textContent = 'Отправить'; $('btnAttach').disabled = false;
+    }
+    conv = null; messages = []; notice = ''; setStatus(''); renderAll(); setPending([]); pendingFiles = []; renderAttach();
     elInput.focus();
   }
 
@@ -770,33 +711,40 @@
     $('viewer').showModal();
   }
   $('viewerClose').addEventListener('click', () => $('viewer').close());
-  $('viewerUse').addEventListener('click', () => { addPending(viewerImage); $('viewer').close(); elInput.focus(); });
+  $('viewerUse').addEventListener('click', () => {
+    // blob-адрес (файл чата) в запрос не годится: изображение сначала превращается в маленький JPEG
+    if (viewerImage.startsWith('blob:')) {
+      fetch(viewerImage).then((r) => r.blob()).then((blob) => prepareImage(blob)).then((u) => addPending(u)).catch(() => setStatus('Не удалось прочитать изображение'));
+    } else addPending(viewerImage);
+    $('viewer').close(); elInput.focus();
+  });
   $('viewerEdit').addEventListener('click', () => {
-    setPending([viewerImage]);
-    if (!/^\/image\s/i.test(elInput.value)) elInput.value = '/image ' + elInput.value;
-    autoGrow();
+    const put = (u) => {
+      setPending([u]);
+      if (!/^\/image\s/i.test(elInput.value)) elInput.value = '/image ' + elInput.value;
+      autoGrow();
+    };
+    if (viewerImage.startsWith('blob:')) {
+      fetch(viewerImage).then((r) => r.blob()).then((blob) => prepareImage(blob)).then(put).catch(() => setStatus('Не удалось прочитать изображение'));
+    } else put(viewerImage);
     $('viewer').close(); elInput.focus();
   });
   $('viewerSave').addEventListener('click', () => {
-    const a = document.createElement('a');
-    a.href = viewerImage;
-    a.download = 'image' + (viewerImage.startsWith('data:image/png') ? '.png' : '.jpg');
-    document.body.appendChild(a); a.click(); a.remove();
+    saveUrl(viewerImage, 'image' + (viewerImage.startsWith('data:image/png') ? '.png' : '.jpg'));
   });
   function openSettings() {
-    $('setBase').value = settings.base; $('setImageBase').value = settings.imageBase; $('setKey').value = settings.key;
+    $('setBase').value = settings.base; $('setKey').value = settings.key;
     $('setModel').value = settings.model; $('setSystem').value = settings.system;
     $('settings').showModal();
   }
   $('settings').addEventListener('close', () => {
     if ($('settings').returnValue !== 'ok') return;
     settings.base = $('setBase').value.trim() || '/llm';
-    settings.imageBase = $('setImageBase').value.trim();
     settings.key = $('setKey').value.trim();
     settings.model = $('setModel').value.trim();
     settings.system = $('setSystem').value;
-    modelCache = '';
     saveSettings();
+    if (conv) refreshList(); else init();
   });
 
   // ----------------------------------------------------------------------------------------------- wiring
@@ -805,7 +753,7 @@
   elInput.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && window.matchMedia('(pointer: fine)').matches) { e.preventDefault(); send(); }
   });
-  // Вставка из буфера работает на всей странице и принимает несколько изображений подряд (каждая вставка добавляет)
+  // Вставка из буфера работает на всей странице и принимает несколько файлов подряд (каждая вставка добавляет)
   document.addEventListener('paste', (e) => {
     const files = [];
     const cd = e.clipboardData;
@@ -813,7 +761,7 @@
       Array.from(cd.files || []).forEach((f) => files.push(f));
       if (!files.length) Array.from(cd.items || []).forEach((it) => { if (it.kind === 'file') { const f = it.getAsFile(); if (f) files.push(f); } });
     }
-    if (files.some((f) => f.type.startsWith('image/'))) { e.preventDefault(); attachFiles(files); }
+    if (files.length) { e.preventDefault(); attachFiles(files); }
   });
   document.addEventListener('dragover', (e) => { if (e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files')) e.preventDefault(); });
   document.addEventListener('drop', (e) => {
@@ -824,21 +772,22 @@
   $('btnMenu').addEventListener('click', () => toggleDrawer(true));
   $('btnCloseDrawer').addEventListener('click', () => toggleDrawer(false));
   $('scrim').addEventListener('click', () => toggleDrawer(false));
-  $('btnNew').addEventListener('click', newChat);
+  $('btnNew').addEventListener('click', () => newChat());
   $('btnSettings').addEventListener('click', openSettings);
   $('thinking').value = settings.thinking;
   $('thinking').addEventListener('change', () => { settings.thinking = $('thinking').value; saveSettings(); });
 
-  (async function init() {
+  async function init() {
+    let chats = [];
     try {
-      db = await openDb();
+      chats = (await api('GET', '/shared/chats')).chats;
     } catch (e) {
-      setStatus('История недоступна: ' + e.message);
+      setStatus(e.message);
+      renderAll();
       return;
     }
-    const items = await store.listConvs();
-    if (items.length) { conv = items[0]; messages = await store.loadMsgs(conv.id); }
-    renderAll();
+    if (chats.length) await openChat(chats[0]); else newChat(true);
     refreshList();
-  })();
+  }
+  init();
 })();

@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""Сервер для разработки веб-пилота: отдаёт статику из этой папки и проксирует /llm/* на сервер модели и /llm/images/* на sd-server.
+"""Сервер для разработки веб-пилота: отдаёт статику из этой папки и проксирует /llm/* на сервер (публичный адрес за Caddy на NAS).
 
-Зачем прокси: страница и API должны быть одного origin (без CORS), как будет за Caddy на NAS. Заголовок Authorization
-клиент присылает сам (ключ вводится в настройках страницы), здесь он только пересылается дальше.
+Страница говорит только с оркестратором на DGX: /llm/sandbox/shared/* (общие чаты и задачи ответов). Зачем прокси: страница и API должны
+быть одного origin (без CORS), как за Caddy. Заголовок Authorization клиент присылает сам (ключ вводится в настройках страницы),
+здесь он только пересылается дальше.
 
-Для LAN без ключа:
-  python web/serve.py --llm-upstream http://10.8.0.10:8002 --images-upstream http://10.8.0.10:8010
-Для публичного адреса (ключ вводится в настройках страницы):
+Публичный адрес (ключ API вводится в настройках страницы):
   python web/serve.py
+Прямо к серверу песочницы (например на самом DGX; ключ в странице не нужен, токен песочницы подставляет прокси):
+  python web/serve.py --sandbox-upstream http://127.0.0.1:8020 --sandbox-token-file ~/.config/dgx-sandbox/token
 """
 import argparse
 import http.client
@@ -24,7 +25,7 @@ HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", 
 MAX_BODY = 32 * 1024 * 1024
 
 
-def make_handler(llm, images):
+def make_handler(llm, sandbox, token):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
         server_version = "dgxchat-web"
@@ -34,8 +35,8 @@ def make_handler(llm, images):
 
         def _target(self):
             path = urlsplit(self.path)
-            if path.path.startswith("/llm/images/"):
-                return images, path.path[len("/llm/images"):], path.query
+            if sandbox and path.path.startswith("/llm/sandbox/"):
+                return sandbox, path.path[len("/llm/sandbox"):], path.query
             if path.path.startswith("/llm/"):
                 return llm, path.path[len("/llm"):], path.query
             return None, path.path, path.query
@@ -48,6 +49,9 @@ def make_handler(llm, images):
                 return self._text(413, "body too large")
             body = self.rfile.read(length) if length else None
             headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP and k.lower() != "accept-encoding"}
+            if sandbox and base == sandbox and token:
+                headers = {k: v for k, v in headers.items() if k.lower() != "authorization"}
+                headers["Authorization"] = "Bearer " + token
             conn_class = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
             kwargs = {"context": ssl.create_default_context()} if parts.scheme == "https" else {}
             conn = conn_class(parts.hostname, parts.port, timeout=300, **kwargs)
@@ -123,10 +127,12 @@ def main():
     parser.add_argument("--port", type=int, default=8800)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--llm-upstream", default="https://ds888.dscloud.me:8002/llm")
-    parser.add_argument("--images-upstream", default="https://ds888.dscloud.me:8002/llm/images")
+    parser.add_argument("--sandbox-upstream", default="", help="сервер песочницы напрямую (например http://127.0.0.1:8020); пусто — через --llm-upstream")
+    parser.add_argument("--sandbox-token-file", default="", help="файл с токеном песочницы: подставляется вместо ключа клиента")
     args = parser.parse_args()
-    server = ThreadingHTTPServer((args.host, args.port), make_handler(args.llm_upstream, args.images_upstream))
-    print("http://%s:%d  llm=%s  images=%s" % (args.host, args.port, args.llm_upstream, args.images_upstream))
+    token = open(os.path.expanduser(args.sandbox_token_file), encoding="utf-8").read().strip() if args.sandbox_token_file else ""
+    server = ThreadingHTTPServer((args.host, args.port), make_handler(args.llm_upstream, args.sandbox_upstream, token))
+    print("http://%s:%d  llm=%s  sandbox=%s" % (args.host, args.port, args.llm_upstream, args.sandbox_upstream or "(через llm)"))
     server.serve_forever()
 
 

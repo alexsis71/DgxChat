@@ -39,9 +39,9 @@
     <span id="status" class="muted"></span>
   </div>
   <div class="row">
-    <button id="btnAttach" class="icon" aria-label="Прикрепить изображения">＋</button>
-    <input id="file" type="file" accept="image/*" multiple hidden>
-    <textarea id="input" rows="1" placeholder="Сообщение · /image описание — создать картинку"></textarea>
+    <button id="btnAttach" class="icon" aria-label="Прикрепить изображения и файлы">＋</button>
+    <input id="file" type="file" multiple hidden>
+    <textarea id="input" rows="1" placeholder="Сообщение · /image описание — картинка · /имя — скилл"></textarea>
     <button id="btnSend" class="primary">Отправить</button>
   </div>
 </footer>
@@ -50,7 +50,6 @@
   <form method="dialog">
     <h3>Настройки</h3>
     <label>Адрес сервера<input id="setBase" autocomplete="off" placeholder="/llm"></label>
-    <label>Сервер картинок (пусто — адрес + /images)<input id="setImageBase" autocomplete="off"></label>
     <label>Ключ API (Bearer)<input id="setKey" type="password" autocomplete="off"></label>
     <label>Модель (пусто — первая с сервера)<input id="setModel" autocomplete="off"></label>
     <label>Системный промпт<textarea id="setSystem" rows="4"></textarea></label>
