@@ -225,7 +225,10 @@
   let conv = null;            // текущий чат {id, title}
   let messages = [];          // сообщения чата с сервера {seq, role, content, images, files, docName, pdfName, pdfB64}
   let busy = false;
-  let controller = null;      // отмена чтения событий (не отмена задачи на сервере)
+  let preparing = false;      // создание чата и загрузка вложений до запуска задачи
+  let loading = false;        // открываем историю: отправка ждёт её загрузки
+  let activeLive = null;
+  let controller = null;      // отмена подготовки/чтения на странице (не отмена задачи на сервере)
   let jobId = '';
   let viewToken = 0;          // растёт при смене чата: старое чтение событий больше не трогает страницу
   let interrupted = 0;        // чат, ответ которого оборван: для него предлагается «Дописать»
@@ -248,8 +251,8 @@
       files: r.files || [], docName: r.doc_name || '', pdfName: r.file_name || '', pdfB64: r.file_base64 || '',
     };
   }
-  async function loadMessages(chatId) {
-    const data = await api('GET', '/shared/chats/' + chatId + '/messages');
+  async function loadMessages(chatId, signal) {
+    const data = await api('GET', '/shared/chats/' + chatId + '/messages', undefined, signal);
     return data.messages.filter((m) => m.role === 1 || m.role === 2).map(fromRow);
   }
 
@@ -369,7 +372,7 @@
   // Кнопки под последним сообщением: «Повторить» и, если ответ оборван, «Дописать»
   function showActions() {
     document.querySelectorAll('.retry').forEach((n) => n.remove());
-    if (busy || !conv || !messages.length) return;
+    if (busy || loading || !conv || !messages.length) return;
     const last = messages[messages.length - 1];
     const add = (text, fn) => {
       const btn = document.createElement('button');
@@ -388,6 +391,23 @@
     elSend.textContent = v ? 'Стоп' : 'Отправить';
     $('btnAttach').disabled = v;
     if (!v) { setStatus(''); showActions(); } else document.querySelectorAll('.retry').forEach((n) => n.remove());
+  }
+  function stopLive(live) {
+    if (!live) return;
+    clearTimeout(live.timer);
+    clearInterval(live.tick);
+    if (activeLive === live) activeLive = null;
+  }
+  // Любой переход инвалидирует старые загрузки, даже если задача ещё не успела начаться.
+  function leaveView() {
+    const view = ++viewToken;
+    if (controller) controller.abort();
+    controller = null; jobId = '';
+    stopLive(activeLive);
+    preparing = false; loading = false;
+    elSend.disabled = false;
+    setBusy(false);
+    return view;
   }
   function autoGrow() { elInput.style.height = 'auto'; elInput.style.height = Math.min(elInput.scrollHeight, window.innerHeight * 0.4) + 'px'; }
 
@@ -446,32 +466,51 @@
   }
 
   // ----------------------------------------------------------------------------------------------- jobs
-  async function ensureConv(firstText) {
-    if (conv) return;
+  async function ensureConv(firstText, chat, signal) {
+    if (chat) return chat;
     // как сервер называет новый чат: начало первого вопроса; по такому названию он потом даёт чату название по смыслу
     const text = firstText.replace(/\s+/g, ' ').trim();
     const title = (text.slice(0, TITLE_MAX) + (text.length > TITLE_MAX ? '…' : '')) || 'Новый чат';
-    conv = await api('POST', '/shared/chats', { title });
-    $('title').textContent = conv.title;
+    return api('POST', '/shared/chats', { title }, signal);
   }
 
   async function send() {
     if (busy) { stopJob(); return; }
+    if (loading) return;
     let text = elInput.value.trim();
     if (!text && !pendingImages.length && !pendingFiles.length) return;
     if (!text) text = pendingImages.length > 1 ? 'Что на этих изображениях?' : pendingImages.length ? 'Что на фото?' : 'Посмотри приложенные файлы.';
-    let ids = [];
+    const images = pendingImages.slice(), files = pendingFiles.slice();
+    const chat = conv;
+    const view = leaveView(), ctl = new AbortController();
+    controller = ctl;
+    const current = () => view === viewToken && !ctl.signal.aborted;
+    preparing = true;
+    setBusy(true);
+    const ids = [];
     try {
-      await ensureConv(text);
-      if (pendingFiles.length) setStatus('Загружаю файлы…');
-      for (const f of pendingFiles) {
-        const saved = await (await request('PUT', '/shared/chats/' + conv.id + '/files?name=' + encodeURIComponent(f.name), f, undefined, true)).json();
+      const target = await ensureConv(text, chat, ctl.signal);
+      if (!current()) return;
+      conv = target;
+      $('title').textContent = target.title;
+      if (files.length) setStatus('Загружаю файлы…');
+      for (const f of files) {
+        const saved = await (await request('PUT', '/shared/chats/' + target.id + '/files?name=' + encodeURIComponent(f.name), f, ctl.signal, true)).json();
+        if (!current()) return;
         ids.push(saved.id);
       }
-    } catch (e) { setStatus(e.message); return; }
+    } catch (e) {
+      if (current()) {
+        preparing = false; controller = null;
+        setBusy(false);
+        if (e.name !== 'AbortError') setStatus(e.message);
+      }
+      return;
+    }
+    if (!current()) return;
     const userMsg = {
-      seq: 0, role: 'user', content: text, images: pendingImages.slice(), docName: '', pdfName: '', pdfB64: '',
-      files: pendingFiles.map((f) => ({ id: 0, name: f.name, size: f.size })),
+      seq: 0, role: 'user', content: text, images, docName: '', pdfName: '', pdfB64: '',
+      files: files.map((f, i) => ({ id: ids[i], name: f.name, size: f.size })),
     };
     const body = { text, images: userMsg.images, files: ids };
     messages.push(userMsg);
@@ -481,11 +520,12 @@
     pendingFiles = []; renderAttach();
     notice = '';
     renderAll();
+    preparing = false;
     await runJob(body, '');
   }
 
   async function retryLast() {
-    if (busy || !conv || !messages.length) return;
+    if (busy || loading || !conv || !messages.length) return;
     if (messages[messages.length - 1].role === 'assistant') messages.pop();
     notice = '';
     renderAll();
@@ -493,7 +533,7 @@
   }
 
   async function continueLast() {
-    if (busy || !conv || !messages.length) return;
+    if (busy || loading || !conv || !messages.length) return;
     const last = messages[messages.length - 1];
     if (last.role !== 'assistant') return;
     messages.pop();
@@ -503,6 +543,7 @@
   }
 
   async function stopJob() {
+    if (preparing) { leaveView(); setStatus('Отправка отменена.'); return; }
     if (!jobId) return;
     setStatus('Останавливаю…');
     try { await api('POST', '/shared/jobs/' + jobId + '/cancel', {}); } catch (e) { if (controller) controller.abort(); }
@@ -587,9 +628,8 @@
   }
 
   // Читает события задачи, пока она не закончится. Обрыв связи не страшен: задача идёт на сервере, чтение возобновляется с того же места
-  async function follow(id, live, view) {
+  async function follow(id, live, view, signal) {
     let after = 0, fails = 0;
-    const signal = controller.signal;
     while (true) {
       if (view !== viewToken) return false;
       let r;
@@ -605,6 +645,7 @@
         try { await sleep(Math.min(1000 * fails, 5000), signal); } catch (x) { return false; }
         continue;
       }
+      if (view !== viewToken || signal.aborted) return false;
       if (!live.synced && typeof r.elapsed_ms === 'number') { live.startedAt = Date.now() - r.elapsed_ms; live.synced = true; }
       r.events.forEach((ev) => handleEvent(ev, live));
       after = r.next;
@@ -613,72 +654,72 @@
   }
 
   async function runJob(extra, base) {
-    const view = ++viewToken;
-    if (controller) controller.abort();
-    controller = new AbortController();
-    jobId = '';
+    const chatId = conv.id;
+    const view = leaveView(), ctl = new AbortController();
+    controller = ctl;
     lastStats = null;
     setBusy(true);
     const live = liveBubble(base);
+    activeLive = live;
     scrollDown(true);
     try {
-      const body = Object.assign({ chat_id: conv.id, thinking: settings.thinking, auto_title: true }, extra);
+      const body = Object.assign({ chat_id: chatId, thinking: settings.thinking, auto_title: true }, extra);
       if (settings.model) body.model = settings.model;
       if (settings.imageSize) body.image_size = settings.imageSize;
       if (settings.system.trim()) body.system = settings.system.trim();
       let created;
       try {
-        created = await api('POST', '/shared/jobs', body, controller.signal);
+        created = await api('POST', '/shared/jobs', body, ctl.signal);
       } catch (e) {
         if (e.name === 'AbortError') return;
         live.errors.push(e.status === 409 ? 'В этом чате уже идёт ответ (возможно, с другого устройства). Откройте чат заново.' : e.message);
         created = null;
       }
+      if (view !== viewToken || ctl.signal.aborted) return;
       if (created) {
         jobId = created.job_id;
-        await follow(jobId, live, view);
+        await follow(jobId, live, view, ctl.signal);
       }
     } finally {
-      if (view === viewToken) await finishJob(live, view);
+      await finishJob(live, view);
     }
   }
 
   // Подключение к ответу, который уже идёт на сервере (страницу перезагрузили, открыли чат с другого устройства)
   async function resume(id) {
-    const view = ++viewToken;
-    if (controller) controller.abort();
-    controller = new AbortController();
+    const view = leaveView(), ctl = new AbortController();
+    controller = ctl;
     jobId = id;
     setBusy(true);
     const live = liveBubble('');
+    activeLive = live;
     scrollDown(true);
     try {
-      await follow(id, live, view);
+      await follow(id, live, view, ctl.signal);
     } finally {
-      if (view === viewToken) await finishJob(live, view);
+      await finishJob(live, view);
     }
   }
 
   // Конец задачи: канонический вид берём с сервера (код и вывод, источники, файлы, название), а не собираем из событий
   async function finishJob(live, view) {
-    if (live.timer) clearTimeout(live.timer);
-    clearInterval(live.tick);
+    stopLive(live);
+    if (view !== viewToken) return;
     live.paint();
     const done = live.done;
     const chatId = conv && conv.id;
-    jobId = '';
-    controller = null;
-    notice = live.errors.join('\n');
-    if (done && done.truncated && !notice) notice = 'Ответ обрезан: достигнут лимит токенов. Нажмите «Дописать».';
+    let loaded = messages, error = live.errors.join('\n');
+    if (done && done.truncated && !error) error = 'Ответ обрезан: достигнут лимит токенов. Нажмите «Дописать».';
+    try {
+      if (chatId) loaded = await loadMessages(chatId, controller && controller.signal);
+    } catch (e) { error = error || e.message; }
+    if (view !== viewToken || !conv || conv.id !== chatId) return;
+    messages = loaded;
+    notice = error;
     lastStats = done && done.stats ? { chatId, stats: done.stats } : null;
     if (done && (done.truncated || (done.state === 'error' && done.text))) interrupted = chatId; else if (interrupted === chatId) interrupted = 0;
-    try {
-      if (chatId) messages = await loadMessages(chatId);
-    } catch (e) { notice = notice || e.message; }
-    if (view !== viewToken) return;
-    busy = false;
-    elSend.textContent = 'Отправить';
-    $('btnAttach').disabled = false;
+    jobId = ''; controller = null;
+    setBusy(false);
     setStatus('');
     renderAll();
     refreshList();
@@ -700,18 +741,36 @@
 
   // ----------------------------------------------------------------------------------------------- history drawer
   async function openChat(chat) {
-    viewToken++;
-    if (controller) controller.abort();
-    controller = null; jobId = '';
-    busy = false; elSend.textContent = 'Отправить'; $('btnAttach').disabled = false; setStatus('');
+    const view = leaveView(), ctl = new AbortController();
+    controller = ctl;
+    const current = () => view === viewToken && !ctl.signal.aborted;
+    loading = true;
+    elSend.disabled = true; $('btnAttach').disabled = true;
+    setStatus('Загружаю чат…');
     conv = { id: chat.id, title: chat.title };
-    notice = '';
-    try { messages = await loadMessages(chat.id); } catch (e) { messages = []; notice = e.message; }
+    messages = []; notice = '';
     renderAll();
+    let activeJob = '';
     try {
-      const j = await api('GET', '/shared/chats/' + chat.id + '/job');
-      if (j.job_id && conv && conv.id === chat.id) resume(j.job_id);
-    } catch (e) { /* без активной задачи */ }
+      const loaded = await loadMessages(chat.id, ctl.signal);
+      if (!current()) return;
+      messages = loaded;
+      renderAll();
+      try {
+        const j = await api('GET', '/shared/chats/' + chat.id + '/job', undefined, ctl.signal);
+        if (!current()) return;
+        activeJob = j.job_id;
+      } catch (e) { /* без активной задачи */ }
+    } catch (e) {
+      if (current()) { notice = e.message; renderAll(); }
+    } finally {
+      if (current()) {
+        loading = false; controller = null;
+        elSend.disabled = false; $('btnAttach').disabled = false;
+        setStatus(''); showActions();
+      }
+    }
+    if (current() && activeJob) await resume(activeJob);
   }
   async function refreshList() {
     let items = [];
@@ -733,7 +792,7 @@
         ev.stopPropagation();
         if (del.dataset.armed !== '1') { del.dataset.armed = '1'; del.textContent = 'Удалить?'; return; }
         try { await api('POST', '/shared/chats/' + c.id + '/delete', {}); } catch (e) { setStatus(e.message); return; }
-        if (conv && conv.id === c.id) newChat(true);
+        if (conv && conv.id === c.id) newChat();
         refreshList();
       });
       li.appendChild(name); li.appendChild(del);
@@ -750,14 +809,9 @@
     $('scrim').hidden = !open;
     if (open) refreshList();
   }
-  function newChat(force) {
-    if (busy && force !== true) {
-      // ответ идёт на сервере и не пропадёт: чат можно оставить и вернуться к нему из истории
-      viewToken++;
-      if (controller) controller.abort();
-      controller = null; jobId = '';
-      busy = false; elSend.textContent = 'Отправить'; $('btnAttach').disabled = false;
-    }
+  function newChat() {
+    // Ответ идёт на сервере и не пропадёт; прекращаем только подготовку и чтение событий на этом экране.
+    leaveView();
     conv = null; messages = []; notice = ''; setStatus(''); renderAll(); setPending([]); pendingFiles = []; renderAttach();
     elInput.focus();
   }
@@ -806,7 +860,7 @@
     else settings.imageSize = size;
     settings.system = $('setSystem').value;
     saveSettings();
-    if (conv) refreshList(); else init();
+    refreshList();
   });
 
   // ----------------------------------------------------------------------------------------------- wiring
@@ -840,16 +894,8 @@
   $('thinking').addEventListener('change', () => { settings.thinking = $('thinking').value; saveSettings(); });
 
   async function init() {
-    let chats = [];
-    try {
-      chats = (await api('GET', '/shared/chats')).chats;
-    } catch (e) {
-      setStatus(e.message);
-      renderAll();
-      return;
-    }
-    if (chats.length) await openChat(chats[0]); else newChat(true);
-    refreshList();
+    newChat();
+    await refreshList();
   }
   init();
 })();
