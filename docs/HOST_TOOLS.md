@@ -26,8 +26,14 @@
 Для установки из проверенного checkout на Ubuntu 24.04 выполните
 
 ```bash
+cd /home/alex/dgx-sandbox
 sudo bash tools/sandbox/systemd/install-host-bash.sh alex
 ```
+
+Все относительные пути в этой инструкции отсчитываются от корня проекта.
+В рабочей копии DGX файл настройки имеет абсолютный путь
+`/home/alex/dgx-sandbox/tools/sandbox/systemd/dgx-sandbox-host-tools.conf`.
+Перед установкой серверная часть новой ветки должна быть перенесена в эту рабочую копию.
 
 Скрипт копирует Python-модули в `/usr/local/lib/dgx-sandbox` с владельцем root и создаёт
 sudoers-правило только для `host_bash.py`. После изменения BOOT или помощника повторите установку.
