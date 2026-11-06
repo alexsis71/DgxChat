@@ -2404,6 +2404,24 @@ begin
                   end;
                 end;
               end
+              else if SameText(LCall.Name, 'dgx_status') then
+              begin
+                var LStatusClient := TSandboxClient.Create(LSettings);
+                try
+                  try
+                    var LStatusReply := LStatusClient.DgxStatus;
+                    if LStatusReply.StatusCode = 200 then
+                      LToolText := LStatusReply.Text
+                    else
+                      LToolText := Format('Ошибка проверки DGX (HTTP %d): %s',
+                        [LStatusReply.StatusCode, LStatusReply.Text]);
+                  except
+                    on E: Exception do LToolText := 'Ошибка проверки DGX: ' + E.Message;
+                  end;
+                finally
+                  LStatusClient.Free;
+                end;
+              end
               else if SameText(LCall.Name, 'start_image_server') or
                 SameText(LCall.Name, 'stop_image_server') or SameText(LCall.Name, 'image_server_status') then
               begin

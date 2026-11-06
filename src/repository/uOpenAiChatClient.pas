@@ -131,6 +131,13 @@ const
     'genuinely heavy work (large files, long computations)"}},' +
     '"required":["code"]}}}';
 
+  DGX_STATUS_TOOL_JSON =
+    '{"type":"function","function":{"name":"dgx_status",' +
+    '"description":"Read current DGX host GPU, RAM, swap, CPU load and Docker container states. ' +
+    'Use for server health questions instead of run_bash. Byte counters are in bytes, utilization in percent. ' +
+    'Null counters are unavailable, not zero. Read-only, no arguments.",' +
+    '"parameters":{"type":"object","properties":{},"additionalProperties":false}}}';
+
   IMAGE_SERVICE_TOOLS_JSON =
     '[{"type":"function","function":{"name":"start_image_server","description":"Start the DGX image server. Returns starting or ready. Poll image_server_status for readiness.","parameters":{"type":"object","properties":{}}}},' +
     '{"type":"function","function":{"name":"stop_image_server","description":"Stop the image server to release memory, only when the user asks. Returns busy during generation.","parameters":{"type":"object","properties":{}}}},' +
@@ -421,6 +428,7 @@ begin
         LTools := TJSONArray.Create;
       LBody.AddPair('tools', LTools);
       LTools.AddElement(TJSONObject.ParseJSONValue(IMAGE_TOOL_JSON));
+      LTools.AddElement(TJSONObject.ParseJSONValue(DGX_STATUS_TOOL_JSON));
       var LServiceTools := TJSONObject.ParseJSONValue(IMAGE_SERVICE_TOOLS_JSON) as TJSONArray;
       try
         for var LServiceTool in LServiceTools do

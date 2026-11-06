@@ -188,6 +188,15 @@ def main():
         def rows():
             return store.messages(chat)["messages"]
 
+        # Host status goes through the fixed provider, independently of code/network permissions.
+        snapshot = {"scope": "dgx_host", "memory": {"ok": True, "total_bytes": 123}}
+        orch.status_provider = lambda: snapshot
+        events, requests = ask("DGX status", [("calls", [("dgx_status", {})]), ("text", "status checked")], tools=[], network=False)
+        assert any(t["function"]["name"] == "dgx_status" for t in requests[0]["tools"])
+        assert json.loads(tool_texts(requests[-1])[-1]) == snapshot
+        assert events[-1]["state"] == "complete"
+        orch.status_provider = None
+
         # --- состав инструментов и подсказки в системном сообщении
         events, requests = ask("hi", [("text", "привет")])
         names = [t["function"]["name"] for t in requests[0]["tools"]]

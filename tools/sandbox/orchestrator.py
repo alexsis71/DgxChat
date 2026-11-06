@@ -12,6 +12,7 @@ generate_image), скиллы (/имя и save_skill), повтор ответа
 """
 import base64
 import image_service as image_lifecycle
+import dgx_status
 import datetime
 import http.client
 import json
@@ -352,12 +353,13 @@ class Job:
 
 class Orchestrator:
     def __init__(self, store, llm_url, sd_url="", llm_key="", system_prompt="", model="", toolbox=None,
-                 image_service=None):
+                 image_service=None, status_provider=None):
         self.store = store
         self.toolbox = toolbox
         self.llm = Upstream(llm_url, llm_key)
         self.sd = Upstream(sd_url) if sd_url else None
         self.image_service = image_service
+        self.status_provider = status_provider
         self.system_prompt = system_prompt
         self.model = model
         self._model_cache = ""
@@ -792,6 +794,8 @@ class Orchestrator:
                     tools.append(IMAGE_TOOL)
                 if self.image_service is not None:
                     tools.extend(image_lifecycle.TOOLS)
+                if self.status_provider is not None:
+                    tools.append(dgx_status.TOOL)
                 if not skill_saved:
                     tools.append(SKILL_TOOL)
             result = self._stream(job, messages, tools, request)
@@ -808,6 +812,9 @@ class Orchestrator:
                 tool_started = time.monotonic()
                 if box is not None and box.handles(call["name"]):
                     tool_text = box.execute(self, job, call, state)
+                elif call["name"] == "dgx_status" and self.status_provider is not None:
+                    job.emit("status", text="Проверяю состояние DGX…")
+                    tool_text = json.dumps(self.status_provider(), ensure_ascii=False)
                 elif self.image_service is not None and call["name"] in image_lifecycle.ACTIONS:
                     try:
                         tool_text = json.dumps(self.image_service.action(image_lifecycle.ACTIONS[call["name"]]), ensure_ascii=False)

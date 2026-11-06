@@ -56,6 +56,7 @@ import orch_tools  # noqa: E402
 import orchestrator  # noqa: E402
 import shared_chats  # noqa: E402
 import image_service  # noqa: E402
+import dgx_status  # noqa: E402
 
 MAX_CODE_BYTES = 64 * 1024
 MAX_OUTPUT_BYTES = 16 * 1024
@@ -532,7 +533,7 @@ class Runner:
             searx = orch_tools.Searx(orchestrator.Upstream(searx_url)) if searx_url else None
             toolbox = orch_tools.ToolBox(self.shared, RunnerBackend(self), searx)
             self.orch = orchestrator.Orchestrator(self.shared, llm_url, sd_url, key, prompt, toolbox=toolbox,
-                                                  image_service=self.image_service)
+                                                  image_service=self.image_service, status_provider=dgx_status.collect)
             self.orch_api = orchestrator.OrchApi(self.orch)
         self.cache.fallback = self.shared.blob_bytes  # /run со ссылкой на файл общего чата берёт его прямо из хранилища
         self._session_locks = {}
@@ -1012,7 +1013,9 @@ def make_handler(runner: Runner, token: str = ""):
                                  "orchestrator": runner.orch is not None,
                                  "fetch": runner.network_for(True) != "none",
                                  "host_bash": bool(getattr(runner.args, "host_bash", False)),
-                                 "image_service": runner.image_service is not None})
+                                 "image_service": runner.image_service is not None, "dgx_status": True})
+            elif self.path == "/dgx/status":
+                self._send(200, dgx_status.collect())
             elif self.path == "/services/images":
                 self._image_service("status")
             elif self.path.startswith("/services/images/api/"):
@@ -1090,6 +1093,13 @@ def make_handler(runner: Runner, token: str = ""):
         def do_POST(self):
             if not self._authorized():
                 return
+            if self.path == "/dgx/status":
+                data = self._read_json(1024)
+                if data is None:
+                    return
+                if data:
+                    return self._send(400, {"error": "dgx_status takes no arguments"})
+                return self._send(200, dgx_status.collect())
             if self.path.startswith("/shared/"):
                 return self._shared_post()
             if self.path.startswith("/services/images/api/"):

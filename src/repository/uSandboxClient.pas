@@ -57,6 +57,7 @@ type
     procedure SetTimeout(ASeconds: Integer);
     procedure Cancel;
     function ImageService(const AAction: string): TPostReply;
+    function DgxStatus: TPostReply;
   end;
 
 /// <summary>Достаёт код из аргументов вызова run_python ({"code": "..."}).</summary>
@@ -286,6 +287,11 @@ begin
     LRequestBody.Free;
     LHttp.Free;
   end;
+end;
+
+function TSandboxClient.DgxStatus: TPostReply;
+begin
+  Result := PostRun('{}', '/dgx/status');
 end;
 
 function TSandboxClient.ImageService(const AAction: string): TPostReply;
