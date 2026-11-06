@@ -134,8 +134,9 @@ TOOL_DECLARATIONS = {
             "required": ["code"]}}},
     "run_bash": {"type": "function", "function": {
         "name": "run_bash",
-        "description": "Run a bash command in the same isolated sandbox as run_python (~20 s limit, no internet by default, a "
-                       "fresh container for every call, the working directory is the same). Use it for quick operations on the "
+        "description": "Run bash on DGX in the configured sandbox (Docker, or restricted host systemd if enabled). Host mode "
+                       "has no network or /repos access. Uses the conversation files. ~20 s limit by default. A "
+                       "fresh environment for every call. Use it for quick operations on the "
                        "files of this conversation: grep, rg (ripgrep), sed, awk, sort, head, wc, find, tar, zip/unzip, jq, "
                        "sqlite3, file, bc, patch, pdftoppm, tesseract, qpdf, ffmpeg (audio/video), pandoc (document conversion), "
                        "curl (needs network=true), python3 one-liners, pipes and redirects. Prefer run_python for data analysis "
@@ -343,6 +344,10 @@ class ToolBox:
         if "search" in state.enabled:
             parts.append(SEARCH_GUIDE % today_russian())
         if "code" in state.enabled:
+            if getattr(self.backend, "host_bash", False):
+                parts.append("run_bash исполняется утилитами хоста DGX в ограниченном systemd-окружении. "
+                             "Сеть, /repos, домашние каталоги и пользовательские Python-окружения недоступны. "
+                             "Для Python и интернета используй run_python. Файлы диалога доступны обоим инструментам.")
             if state.workspace:
                 parts.append(WORKSPACE_NOTE % ", ".join("%s (%s)" % (f["name"], format_size(f["size"])) for f in state.workspace))
             parts.append(CODE_GUIDE)

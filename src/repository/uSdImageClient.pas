@@ -11,7 +11,9 @@ type
   private
     FSettings: TChatSettings;
     FCancelFlag: Integer;
+    FManaged: Boolean;
     function Request(const AMethod, APath, ABody: string): TJSONValue;
+    function PrepareServer(const AProgress: TImageProgressProc): Boolean;
     function Pause(AMilliseconds: Integer): Boolean;
   public
     constructor Create(const ASettings: TChatSettings);
@@ -23,7 +25,7 @@ type
 
 implementation
 
-uses System.Diagnostics, uChatAuth;
+uses System.Diagnostics, uChatAuth, uSandboxClient;
 
 constructor TSdImageClient.Create(const ASettings: TChatSettings);
 begin
@@ -59,8 +61,13 @@ var
   Headers: TNetHeaders;
   Url, Auth: string;
 begin
-  Url := Trim(FSettings.ImageBaseUrl).TrimRight(['/']);
-  if Url = '' then Url := Trim(FSettings.BaseUrl).TrimRight(['/']) + '/images';
+  if FManaged then
+    Url := Trim(FSettings.BaseUrl).TrimRight(['/']) + '/sandbox/services/images/api'
+  else
+  begin
+    Url := Trim(FSettings.ImageBaseUrl).TrimRight(['/']);
+    if Url = '' then Url := Trim(FSettings.BaseUrl).TrimRight(['/']) + '/images';
+  end;
   Url := Url + APath;
   Headers := [TNetHeader.Create('Content-Type', 'application/json')];
   Auth := BuildAuthHeader(FSettings);
@@ -87,6 +94,57 @@ begin
   end;
 end;
 
+function TSdImageClient.PrepareServer(const AProgress: TImageProgressProc): Boolean;
+var
+  Control: TSandboxClient;
+  Reply: TPostReply;
+  Json: TJSONValue;
+  State: string;
+  Watch: TStopwatch;
+begin
+  Result := False;
+  FManaged := False;
+  // An explicit external image endpoint has its own lifecycle.
+  if Trim(FSettings.ImageBaseUrl) <> '' then Exit(True);
+  Control := TSandboxClient.Create(FSettings);
+  try
+    Reply := Control.ImageService('status');
+    if (Reply.StatusCode = 404) or
+      ((Reply.StatusCode = 503) and (Pos('Image lifecycle is not configured', Reply.Text) > 0)) then
+      Exit(True);
+    Watch := TStopwatch.StartNew;
+    while not IsCancelled do
+    begin
+      if Reply.StatusCode <> 200 then
+        raise EInvalidOperation.Create('Сервер изображений: ' + Reply.Text);
+      Json := TJSONObject.ParseJSONValue(Reply.Text);
+      try
+        State := '';
+        if Json <> nil then Json.TryGetValue<string>('status', State);
+      finally
+        Json.Free;
+      end;
+      if State = 'ready' then
+      begin
+        FManaged := True;
+        Exit(True);
+      end;
+      if Watch.ElapsedMilliseconds >= 240000 then
+        raise EInvalidOperation.Create('Истекло время загрузки модели изображений.');
+      if State = 'stopped' then
+        Reply := Control.ImageService('start')
+      else
+      begin
+        if Assigned(AProgress) then AProgress('Загрузка модели изображений…', 0, 0);
+        if not Pause(1000) then Exit;
+        Reply := Control.ImageService('status');
+      end;
+    end;
+  finally
+    Control.Free;
+  end;
+end;
+
 function TSdImageClient.Generate(const AOptions: TImageGenerationOptions;
   const AProgress: TImageProgressProc; const AImage: TGeneratedImageProc): string;
 var
@@ -98,6 +156,7 @@ var
 begin
   Result := '';
   if IsCancelled then Exit;
+  if not PrepareServer(AProgress) then Exit;
   if Assigned(AProgress) then AProgress('Изображение: подключаюсь к серверу…', 0, 0);
   Capabilities := Request('GET', '/sdcpp/v1/capabilities', '');
   try Body := BuildImageJob(AOptions, Capabilities);

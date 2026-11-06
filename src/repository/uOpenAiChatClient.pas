@@ -131,10 +131,15 @@ const
     'genuinely heavy work (large files, long computations)"}},' +
     '"required":["code"]}}}';
 
+  IMAGE_SERVICE_TOOLS_JSON =
+    '[{"type":"function","function":{"name":"start_image_server","description":"Start the DGX image server. Returns starting or ready. Poll image_server_status for readiness.","parameters":{"type":"object","properties":{}}}},' +
+    '{"type":"function","function":{"name":"stop_image_server","description":"Stop the image server to release memory, only when the user asks. Returns busy during generation.","parameters":{"type":"object","properties":{}}}},' +
+    '{"type":"function","function":{"name":"image_server_status","description":"Check the DGX image server state.","parameters":{"type":"object","properties":{}}}}]';
+
   BASH_TOOL_JSON =
     '{"type":"function","function":{"name":"run_bash",' +
-    '"description":"Run a bash command in the same isolated sandbox as run_python (~20 s limit, no internet by default, ' +
-    'a fresh container for every call, the working directory is the same). Use it for quick operations on the files of ' +
+    '"description":"Run bash on DGX in the configured sandbox (Docker, or restricted host systemd if enabled). Host mode has no network or /repos access. Uses the conversation files. ~20 s limit by default, ' +
+    'a fresh environment for every call. Use it for quick operations on the files of ' +
     'this conversation: grep, rg (ripgrep), sed, awk, sort, head, wc, find, tar, zip/unzip, jq, sqlite3, file, bc, patch, ' +
     'pdftoppm, tesseract, qpdf, ffmpeg (audio/video), pandoc (document conversion), curl (needs network=true), ' +
     'python3 one-liners, pipes and redirects. Prefer run_python for data analysis and anything with logic. ' +
@@ -415,6 +420,13 @@ begin
         LTools := TJSONArray.Create;
       LBody.AddPair('tools', LTools);
       LTools.AddElement(TJSONObject.ParseJSONValue(IMAGE_TOOL_JSON));
+      var LServiceTools := TJSONObject.ParseJSONValue(IMAGE_SERVICE_TOOLS_JSON) as TJSONArray;
+      try
+        for var LServiceTool in LServiceTools do
+          LTools.AddElement(LServiceTool.Clone as TJSONValue);
+      finally
+        LServiceTools.Free;
+      end;
       // Выполнение кода — только если пользователь включил его в приложении
       if FSettings.CodeEnabled then
       begin

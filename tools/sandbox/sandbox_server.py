@@ -55,6 +55,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))  # shared_chats.py ле
 import orch_tools  # noqa: E402
 import orchestrator  # noqa: E402
 import shared_chats  # noqa: E402
+import image_service  # noqa: E402
 
 MAX_CODE_BYTES = 64 * 1024
 MAX_OUTPUT_BYTES = 16 * 1024
@@ -76,6 +77,7 @@ IMAGE_WORKER_DIR = "/opt/sandbox"
 MAX_INPUT_FILES = 16
 # Модель может попросить больше времени на запуск (поле timeout запроса /run), но не больше этого предела
 MAX_RUN_TIMEOUT = 60.0
+HOST_BASH_HELPER = "/usr/local/lib/dgx-sandbox/host_bash.py"
 # Репозитории пользователя (--repos-dir) монтируются в /repos только на чтение. Окружение git для каталога, владелец которого не
 # совпадает с пользователем контейнера: без глобального конфига, без блокировок индекса (каталог только для чтения), без пейджера и
 # вопросов в терминале. Настройки safe.directory=* и core.hooksPath=/dev/null лежат в /etc/gitconfig образа (не в переменных
@@ -508,6 +510,11 @@ class Runner:
         shared_dir = getattr(args, "shared_dir", "") or (os.path.expanduser(args.cache_dir).rstrip("/\\") + "-shared")
         self.shared = shared_chats.SharedStore(os.path.expanduser(shared_dir))
         self.shared_api = shared_chats.SharedApi(self.shared)
+        sd_url = getattr(args, "sd_url", "")
+        image_container = getattr(args, "image_container", "")
+        self.image_service = (image_service.ImageService(image_container, orchestrator.Upstream(sd_url),
+                                                        state_file=Path(os.path.expanduser(shared_dir)) / "image-service.json")
+                              if image_container and sd_url else None)
         # оркестратор ответов (цикл «вопрос → модель → инструменты» на сервере): нужен адрес сервера модели
         self.orch = None
         self.orch_api = None
@@ -526,7 +533,8 @@ class Runner:
             searx_url = getattr(args, "searx_url", "")
             searx = orch_tools.Searx(orchestrator.Upstream(searx_url)) if searx_url else None
             toolbox = orch_tools.ToolBox(self.shared, RunnerBackend(self), searx)
-            self.orch = orchestrator.Orchestrator(self.shared, llm_url, getattr(args, "sd_url", ""), key, prompt, toolbox=toolbox)
+            self.orch = orchestrator.Orchestrator(self.shared, llm_url, sd_url, key, prompt, toolbox=toolbox,
+                                                  image_service=self.image_service)
             self.orch_api = orchestrator.OrchApi(self.orch)
         self.cache.fallback = self.shared.blob_bytes  # /run со ссылкой на файл общего чата берёт его прямо из хранилища
         self._session_locks = {}
@@ -720,7 +728,10 @@ class Runner:
         if not self._acquire():
             return {"error": "busy"}
         try:
-            network = self.network_for(network)
+            host_bash = shell and bool(getattr(self.args, "host_bash", False))
+            if host_bash and network:
+                return {"error": "Host bash has no network access; use the Docker sandbox for network requests"}
+            network = "none" if host_bash else self.network_for(network)
             nonce = uuid.uuid4().hex
             marker = ("\n@@DGX-FILES:" + nonce + "@@\n").encode()
             files = list(files or [])
@@ -734,9 +745,20 @@ class Runner:
             limit_s = self.args.timeout
             if timeout is not None:
                 limit_s = max(limit_s, min(float(timeout), MAX_RUN_TIMEOUT))
-            res = self._run_isolated(
-                ["python", "-I", "-c", BOOT], ["-c", BOOT], request, limit_s, network,
-                repos=True, tail_keep=FILES_TAIL_BYTES, marker=marker)
+            if host_bash:
+                unit = "dgx-bash-" + uuid.uuid4().hex
+                helper = HOST_BASH_HELPER
+                def stop_unit():
+                    try:
+                        subprocess.run(["sudo", "-n", helper, "stop", unit], capture_output=True, timeout=20)
+                    except (OSError, subprocess.TimeoutExpired):
+                        pass  # RuntimeMaxSec also bounds the unit if its stop request fails.
+                res = self._exec(["sudo", "-n", helper, "run", unit], request, limit_s, stop_unit,
+                                 tail_keep=FILES_TAIL_BYTES, marker=marker)
+            else:
+                res = self._run_isolated(
+                    ["python", "-I", "-c", BOOT], ["-c", BOOT], request, limit_s, network,
+                    repos=True, tail_keep=FILES_TAIL_BYTES, marker=marker)
             exit_code = -1 if res.timed_out else res.returncode
             out_len, out_files, skipped, present = res.seen_out, [], [], None
             at = res.tail.rfind(marker) if res.tail else -1
@@ -763,6 +785,7 @@ class Runner:
                 "stdout": clip(res.out[:out_len], out_len, over_out),
                 "stderr": clip(res.err, res.seen_err, res.overflow and res.seen_err > MAX_STREAM_BYTES),
                 "exit_code": exit_code, "timed_out": res.timed_out,
+                "execution": "host" if host_bash else "sandbox",
                 # была ли у контейнера сеть: клиент и модель должны знать, дали ли им интернет
                 "network": network != "none",
                 "truncated": out_len > MAX_OUTPUT_BYTES or res.seen_err > MAX_OUTPUT_BYTES,
@@ -811,6 +834,7 @@ class RunnerBackend:
 
     def __init__(self, runner):
         self.runner = runner
+        self.host_bash = bool(getattr(runner.args, "host_bash", False))
 
     def can_fetch(self):
         return self.runner.network_for(True) != "none"
@@ -988,7 +1012,13 @@ def make_handler(runner: Runner, token: str = ""):
                                  "pdf": True, "files": True, "file_cache": True, "timeout_s": runner.args.timeout,
                                  "repos": bool(getattr(runner.args, "repos_dir", "")), "shared_chats": True,
                                  "orchestrator": runner.orch is not None,
-                                 "fetch": runner.network_for(True) != "none"})
+                                 "fetch": runner.network_for(True) != "none",
+                                 "host_bash": bool(getattr(runner.args, "host_bash", False)),
+                                 "image_service": runner.image_service is not None})
+            elif self.path == "/services/images":
+                self._image_service("status")
+            elif self.path.startswith("/services/images/api/"):
+                self._image_service_api("GET")
             else:
                 self._send(404, {"error": "not found"})
 
@@ -1036,11 +1066,40 @@ def make_handler(runner: Runner, token: str = ""):
             runner.cache.store(sha, body)
             self._send(200, {"stored": True, "size": len(body)})
 
+        def _image_service(self, action):
+            if runner.image_service is None:
+                return self._send(503, {"error": "Image lifecycle is not configured"})
+            try:
+                result = runner.image_service.action(action)
+                self._send(409 if result["status"] == "busy" else 200, result)
+            except shared_chats.ApiError as error:
+                self._send(error.status, {"error": error.message})
+
+        def _image_service_api(self, method):
+            if runner.image_service is None:
+                return self._send(503, {"error": "Image lifecycle is not configured"})
+            body = self._read_json(MAX_RUN_BODY) if method == "POST" else None
+            if method == "POST" and body is None:
+                return
+            try:
+                result = runner.image_service.api(method, self.path[len("/services/images/api"):], body)
+                self._send(200, result)
+            except shared_chats.ApiError as error:
+                self._send(error.status, {"error": error.message})
+            except orchestrator.LlmError as error:
+                self._send(502, {"error": error.message})
+
         def do_POST(self):
             if not self._authorized():
                 return
             if self.path.startswith("/shared/"):
                 return self._shared_post()
+            if self.path.startswith("/services/images/api/"):
+                return self._image_service_api("POST")
+            if self.path in ("/services/images/start", "/services/images/stop", "/services/images/status"):
+                if self._read_json(1024) is None:
+                    return
+                return self._image_service(self.path.rsplit("/", 1)[1])
             if self.path == "/run":
                 data = self._read_json(MAX_RUN_BODY)
                 if data is None:
@@ -1125,6 +1184,11 @@ def main():
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8020)
     p.add_argument("--image", default="dgx-sandbox:latest")
+    p.add_argument("--host-bash", action="store_true",
+                   default=os.environ.get("DGX_SANDBOX_HOST_BASH") == "1",
+                   help="run_bash runs in a systemd host unit via the installed root-owned helper; no network")
+    p.add_argument("--image-container", default=os.environ.get("DGX_SANDBOX_IMAGE_CONTAINER", ""),
+                   help="enable on-demand lifecycle for this existing fixed Docker container (requires --sd-url)")
     p.add_argument("--timeout", type=float, default=20.0)
     p.add_argument("--memory", default="1g")
     p.add_argument("--cache-dir", default="~/.cache/dgx-sandbox/files",
@@ -1164,6 +1228,14 @@ def main():
     p.add_argument("--unsafe-local", action="store_true",
                    help="выполнять без Docker (только для отладки, НЕТ изоляции)")
     args = p.parse_args()
+    if args.host_bash:
+        if sys.platform != "linux" or not os.path.isfile(HOST_BASH_HELPER):
+            sys.exit("--host-bash requires Linux and the installed root-owned host_bash.py helper")
+        helper_info = os.stat(HOST_BASH_HELPER)
+        if helper_info.st_uid != 0 or helper_info.st_mode & 0o022:
+            sys.exit("host_bash.py must be owned by root and not writable by group/others")
+    if args.image_container and (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", args.image_container) or not args.sd_url):
+        sys.exit("--image-container requires a valid fixed container name and --sd-url")
     if args.repos_dir:
         repos = os.path.realpath(os.path.expanduser(args.repos_dir))
         if not os.path.isdir(repos) or repos in ("/", os.path.realpath(os.path.expanduser("~"))):
