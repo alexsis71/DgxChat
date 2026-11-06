@@ -590,6 +590,7 @@ class Runner:
             while True:
                 data = stream.read1(READ_CHUNK)
                 if not data:
+                    stream.close()
                     break
                 sink["seen"] += len(data)
                 if sink["kept"] < keep:
@@ -716,14 +717,14 @@ class Runner:
                     self._session_locks.pop(key, None)
 
     def run(self, code: str, network: bool = False, files=None, session=None, shell: bool = False,
-            timeout=None) -> dict:
+            timeout=None, skills=None) -> dict:
         with self._session_lock(session, getattr(self.args, "session_wait", SESSION_WAIT_S)) as got:
             if not got:
                 return {"error": "busy"}
-            return self._run(code, network, files, session, shell, timeout)
+            return self._run(code, network, files, session, shell, timeout, skills)
 
     def _run(self, code: str, network: bool = False, files=None, session=None, shell: bool = False,
-             timeout=None) -> dict:
+             timeout=None, skills=None) -> dict:
         if not self._acquire():
             return {"error": "busy"}
         try:
@@ -734,12 +735,21 @@ class Runner:
             nonce = uuid.uuid4().hex
             marker = ("\n@@DGX-FILES:" + nonce + "@@\n").encode()
             files = list(files or [])
+            if any(f["name"].split("/", 1)[0] == ".skills" for f in files):
+                return {"error": ".skills is reserved for installed skill packages"}
             if session:
                 # служебные файлы прошлых запусков диалога; одноимённый файл из запроса главнее
                 taken = {f["name"] for f in files}
                 files += [f for f in self.sessions.load(session) if f["name"] not in taken]
+            try:
+                skill_files = self.shared.skill_files(skills if skills is not None else [])
+                files += skill_files
+            except (shared_chats.ApiError, OSError) as error:
+                return {"error": "Cannot load skill resources: " + str(error)}
             request = json.dumps({"code": code, "files": files, "nonce": nonce, "shell": bool(shell),
                                   "session": bool(session)}).encode("utf-8")
+            if skill_files and len(request) > MAX_RUN_BODY:
+                return {"error": "Conversation files and skill resources exceed the execution payload limit"}
             # Таймаут по умолчанию — из аргументов сервера; просьба модели может его только увеличить, до MAX_RUN_TIMEOUT
             limit_s = self.args.timeout
             if timeout is not None:
@@ -840,13 +850,13 @@ class RunnerBackend:
 
     can_network = can_fetch
 
-    def run(self, code, network, files, session, shell, timeout):
+    def run(self, code, network, files, session, shell, timeout, skills=None):
         if len(code.encode("utf-8")) > MAX_CODE_BYTES:
             return {"error": "код слишком длинный"}
         parsed, problem = parse_input_files(files, self.runner.cache)
         if problem:
             return {"error": "файлы диалога недоступны коду: %s" % problem[1]}
-        return self.runner.run(code, network is True, parsed, session, shell is True, timeout)
+        return self.runner.run(code, network is True, parsed, session, shell is True, timeout, skills)
 
     def _page_worker(self, script, url, limit, **extra):
         if not valid_url(url):
@@ -1013,7 +1023,8 @@ def make_handler(runner: Runner, token: str = ""):
                                  "orchestrator": runner.orch is not None,
                                  "fetch": runner.network_for(True) != "none",
                                  "host_bash": bool(getattr(runner.args, "host_bash", False)),
-                                 "image_service": runner.image_service is not None, "dgx_status": True})
+                                 "image_service": runner.image_service is not None, "dgx_status": True,
+                                 "skill_packages": True})
             elif self.path == "/dgx/status":
                 self._send(200, dgx_status.collect())
             elif self.path == "/services/images":
@@ -1128,7 +1139,8 @@ def make_handler(runner: Runner, token: str = ""):
                 if problem:
                     extra = problem[2] if len(problem) > 2 else {}
                     return self._send(problem[0], dict({"error": problem[1]}, **extra))
-                result = runner.run(code, data.get("network") is True, files, session, data.get("shell") is True, timeout)
+                result = runner.run(code, data.get("network") is True, files, session, data.get("shell") is True,
+                                    timeout, data.get("skills"))
                 return self._send(429 if result.get("error") == "busy" else 200, result)
 
             if self.path in ("/fetch", "/image", "/screenshot"):

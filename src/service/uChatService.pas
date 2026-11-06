@@ -1906,6 +1906,7 @@ begin
     LSkillNames := CollectSkillNames(LSkillCurrent);
     LSystemPrompt := Trim(LSystemPrompt + sLineBreak + sLineBreak + SSkillSaveGuide);
   end;
+  LSandbox.SetSkills(LSkillNames);
   if LSystemPrompt <> '' then
     LMessages := [TChatMessage.Create(crSystem, LSystemPrompt)] + LMessages;
 
@@ -2073,6 +2074,8 @@ begin
           end);
         if (LSkillStore <> nil) and (Length(LSkillNames) > 0) then
         begin
+          // SKILL.md и его ресурсы могут быть обновлены копированием каталога между сообщениями.
+          LSkillCache.Clear;
           LSkillNote := BuildSkillNote(LSkillStore, LSkillCache, LSkillNames, LSkillCurrent);
           if LSkillNote <> '' then
             if (Length(LMessages) > 0) and (LMessages[0].Role = crSystem) then

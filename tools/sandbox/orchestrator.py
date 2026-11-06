@@ -694,13 +694,17 @@ class Orchestrator:
         return current == cut or current == " ".join(first_question.split())[:200]
 
     # ------------------------------------------------------------------------------------------------ чат с моделью
-    def _skills_note(self, rows):
+    def _skill_names(self, rows):
         names = []
         for row in reversed(rows):
             if row["role"] == ROLE_USER:
                 name = skill_command(row["content"])
                 if name and name not in names and SKILL_NAME_RE.match(name) and len(names) < MAX_SKILLS:
                     names.append(name)
+        return names
+
+    def _skills_note(self, rows):
+        names = self._skill_names(rows)
         current = skill_command(rows[-1]["content"]) if rows and rows[-1]["role"] == ROLE_USER else ""
         note = ""
         for name in names:
@@ -776,6 +780,7 @@ class Orchestrator:
         state = None
         if box is not None:
             state = box.new_state(job.chat_id, request["tools"], request["network"])
+            state.skills = self._skill_names(rows)
             job.tools = state
             note = box.notes(state)
             if note:

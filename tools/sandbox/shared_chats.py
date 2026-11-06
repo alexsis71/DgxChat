@@ -8,10 +8,13 @@
 Файлы общих чатов видны песочнице напрямую: /run со ссылкой {name, sha256, size} берёт их из этого хранилища (FileCache.fallback),
 поэтому рабочий каталог кода в общем чате не нужно гонять с устройства на сервер при каждом запуске.
 """
+import base64
 import hashlib
 import json
 import os
 import re
+import shutil
+import stat
 import sqlite3
 import threading
 import time
@@ -29,6 +32,10 @@ SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 SKILL_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 MAX_SKILL_BODY = 20000
 MAX_SKILL_DESCRIPTION = 200
+MAX_PACKAGE_BODY = 64 * 1024
+MAX_PACKAGE_FILES = 256
+MAX_PACKAGE_BYTES = 16 * 1024 * 1024
+MAX_ACTIVE_SKILLS = 3
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS chats (
@@ -400,12 +407,98 @@ class SharedStore:
     # ---------------------------------------------------------------------------------------------------- скиллы
     # Скилл — короткие инструкции, которые пользователь вызывает словом /имя; файл skills/<имя>.md с описанием в первой строке.
     def _skill_path(self, name):
-        if not isinstance(name, str) or not SKILL_NAME_RE.match(name):
+        if not isinstance(name, str) or not SKILL_NAME_RE.fullmatch(name):
             raise ApiError(400, "bad skill name (a-z, 0-9, _ and -, up to 32 characters)")
         return self.directory / "skills" / (name + ".md")
 
+    def _skill_package(self, name):
+        self._skill_path(name)  # The same name contract for both formats.
+        path = self.directory / "skills" / name
+        if path.is_symlink():
+            raise ApiError(400, "skill directory must not be a symlink")
+        return path
+
+    def _package_files(self, name):
+        root = self._skill_package(name)
+        files, total = [], 0
+        for folder, dirs, names in os.walk(root, followlinks=False):
+            for child in dirs:
+                if (Path(folder) / child).is_symlink():
+                    raise ApiError(400, "symlinks are not supported in skill packages")
+            dirs[:] = sorted(d for d in dirs if d not in (".git", "__pycache__"))
+            for filename in sorted(names):
+                if filename.endswith((".pyc", ".part")):
+                    continue
+                path = Path(folder) / filename
+                info = path.lstat()
+                if not stat.S_ISREG(info.st_mode):
+                    raise ApiError(400, "skill resources must be regular files")
+                relative = path.relative_to(root).as_posix()
+                if "\\" in relative or len(".skills/" + name + "/" + relative) > 200:
+                    raise ApiError(400, "skill resource path is too long or contains a backslash")
+                total += info.st_size
+                if len(files) >= MAX_PACKAGE_FILES or total > MAX_PACKAGE_BYTES:
+                    raise ApiError(413, "skill package exceeds 256 files or 16 MiB")
+                files.append({"path": relative, "size": info.st_size})
+        return files
+
+    @staticmethod
+    def _package_description(text, name):
+        lines = text.splitlines()
+        if lines and lines[0].strip() == "---":
+            end = next((i for i in range(1, len(lines)) if lines[i].strip() == "---"), len(lines))
+            for index in range(1, end):
+                if not lines[index].startswith("description:"):
+                    continue
+                value = lines[index].split(":", 1)[1].strip()
+                if value.startswith((">", "|")) or not value:
+                    continuation = []
+                    for line in lines[index + 1:end]:
+                        if line and not line.startswith((" ", "\t")):
+                            break
+                        continuation.append(line.strip())
+                    value = " ".join(continuation)
+                elif value.startswith('"'):
+                    try:
+                        value = json.loads(value)
+                    except ValueError:
+                        value = value.strip('"')
+                elif value.startswith("'") and value.endswith("'"):
+                    value = value[1:-1].replace("''", "'")
+                return " ".join(str(value).split())[:MAX_SKILL_DESCRIPTION] or name
+            lines = lines[end + 1:]
+        return next((line.strip().lstrip("# ")[:MAX_SKILL_DESCRIPTION] for line in lines if line.strip()), name)
+
+    def skill_files(self, names):
+        """Fresh package copies for a code run. The server supplies these, never the client."""
+        if (not isinstance(names, list) or len(names) > MAX_ACTIVE_SKILLS
+                or any(not isinstance(n, str) or not SKILL_NAME_RE.fullmatch(n) for n in names)):
+            raise ApiError(400, "skills must contain up to three valid skill names")
+        result, total = [], 0
+        with self.lock:
+            for name in dict.fromkeys(names):
+                root = self._skill_package(name)
+                if not (root / "SKILL.md").exists():
+                    continue  # Legacy .md and a missing skill require no execution resources.
+                skill = self.get_skill(name)
+                for item in skill["files"]:
+                    path = root / item["path"]
+                    if path.is_symlink():
+                        raise ApiError(400, "symlinks are not supported in skill packages")
+                    data = path.read_bytes()
+                    total += len(data)
+                    if len(data) != item["size"]:
+                        raise ApiError(409, "skill package changed during loading; retry")
+                    if total > MAX_PACKAGE_BYTES:
+                        raise ApiError(413, "active skill packages exceed 16 MiB")
+                    result.append({"name": ".skills/" + name + "/" + item["path"],
+                                   "b64": base64.b64encode(data).decode("ascii")})
+        return result
+
     @staticmethod
     def _read_skill(path):
+        if path.is_symlink():
+            raise ApiError(400, "skill file must not be a symlink")
         text = path.read_text(encoding="utf-8")
         description, _, body = text.partition("\n")
         return description.strip(), body.strip()
@@ -414,14 +507,40 @@ class SharedStore:
         folder = self.directory / "skills"
         items = []
         with self.lock:
-            for path in sorted(folder.glob("*.md")) if folder.is_dir() else []:
-                if SKILL_NAME_RE.match(path.stem):
-                    items.append({"name": path.stem, "description": self._read_skill(path)[0]})
+            names = {p.stem for p in folder.glob("*.md") if SKILL_NAME_RE.fullmatch(p.stem)}
+            if folder.is_dir():
+                names.update(p.name for p in folder.iterdir()
+                             if SKILL_NAME_RE.fullmatch(p.name) and (p / "SKILL.md").exists())
+            for name in sorted(names):
+                try:
+                    skill = self.get_skill(name)
+                    items.append({"name": name, "description": skill["description"]})
+                except (ApiError, OSError, UnicodeError):
+                    continue  # One broken copied package must not hide the remaining skills.
         return {"skills": items}
 
     def get_skill(self, name):
         path = self._skill_path(name)
         with self.lock:
+            package = self._skill_package(name)
+            instructions = package / "SKILL.md"
+            if instructions.exists():
+                files = self._package_files(name)
+                try:
+                    text = instructions.read_text(encoding="utf-8-sig")
+                except UnicodeError as error:
+                    raise ApiError(400, "SKILL.md must be UTF-8") from error
+                if not text.strip() or len(text) > MAX_PACKAGE_BODY:
+                    raise ApiError(413, "SKILL.md must contain 1 to 65536 characters")
+                guide = ("Каталог скилла во время run_python/run_bash: /work/.skills/%s. "
+                         "Относительные пути из SKILL.md отсчитываются от этого каталога. "
+                         "Скрипты запускай явно через python3/bash, шаблоны и справочники читай по мере необходимости. "
+                         "Зависимости должны быть уже установлены в среде выполнения. "
+                         "Готовые файлы для пользователя сохраняй в /work, вне .skills. "
+                         "Это свежая рабочая копия: исходный каталог скилла на сервере не изменяется.\nФайлы:\n%s\n\n"
+                         % (name, "\n".join("- %s (%d bytes)" % (f["path"], f["size"]) for f in files)))
+                return {"name": name, "description": self._package_description(text, name),
+                        "body": guide + text.strip(), "format": "directory", "files": files}
             if not path.is_file():
                 raise ApiError(404, "skill not found")
             description, body = self._read_skill(path)
@@ -438,21 +557,32 @@ class SharedStore:
         if len(body) > MAX_SKILL_BODY:
             raise ApiError(413, "skill too long (up to %d characters)" % MAX_SKILL_BODY)
         with self.lock:
-            existed = path.is_file()
+            package = self._skill_package(name)
+            packaged = (package / "SKILL.md").exists()
+            existed = path.is_file() or packaged
             if existed and not overwrite:
                 raise ApiError(409, "skill already exists")
+            if packaged:
+                path = package / "SKILL.md"
+                text = "---\nname: %s\ndescription: %s\n---\n\n%s\n" % (name, json.dumps(description.strip(), ensure_ascii=False), body.strip())
+            else:
+                text = description.strip() + "\n" + body.strip() + "\n"
             path.parent.mkdir(parents=True, exist_ok=True)
             tmp = path.with_name(path.name + "." + uuid.uuid4().hex[:8] + ".part")
-            tmp.write_text(description.strip() + "\n" + body.strip() + "\n", encoding="utf-8")
+            tmp.write_text(text, encoding="utf-8")
             os.replace(tmp, path)
         return {"name": name, "replaced": existed}
 
     def delete_skill(self, name):
         path = self._skill_path(name)
         with self.lock:
-            if not path.is_file():
+            package = self._skill_package(name)
+            packaged = (package / "SKILL.md").exists()
+            if not path.is_file() and not packaged:
                 raise ApiError(404, "skill not found")
-            path.unlink()
+            if packaged:
+                shutil.rmtree(package)
+            path.unlink(missing_ok=True)
         return {"deleted": 1}
 
     # --------------------------------------------------- доступ песочницы к файлам общих чатов (по sha256 и размеру)

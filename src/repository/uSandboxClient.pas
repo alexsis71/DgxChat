@@ -34,6 +34,7 @@ type
     FCancelFlag: Integer;
     FStatusHandler: TProc<string>;
     FSession: string;
+    FSkills: TArray<string>;
     FShell: Boolean;
     FTimeoutSeconds: Integer;
     /// <summary>Имена-хеши, которые стоит сжимать при загрузке (заполняется перед загрузкой, читается из потоков).</summary>
@@ -53,6 +54,7 @@ type
     function Run(const ACode: string; ANetwork: Boolean; const AFiles: TArray<TSandboxFile>): TSandboxResult;
     procedure SetStatusHandler(const AHandler: TProc<string>);
     procedure SetSession(const AKey: string);
+    procedure SetSkills(const ANames: TArray<string>);
     procedure SetShell(AEnabled: Boolean);
     procedure SetTimeout(ASeconds: Integer);
     procedure Cancel;
@@ -322,6 +324,11 @@ begin
   FShell := AEnabled;
 end;
 
+procedure TSandboxClient.SetSkills(const ANames: TArray<string>);
+begin
+  FSkills := Copy(ANames);
+end;
+
 procedure TSandboxClient.SetTimeout(ASeconds: Integer);
 begin
   FTimeoutSeconds := ASeconds;
@@ -516,6 +523,13 @@ begin
       LBody.AddPair('shell', TJSONBool.Create(True));
     if FTimeoutSeconds > 0 then
       LBody.AddPair('timeout', TJSONNumber.Create(FTimeoutSeconds));
+    if Length(FSkills) > 0 then
+    begin
+      var LSkillsJson := TJSONArray.Create;
+      for var LSkillName in FSkills do
+        LSkillsJson.Add(LSkillName);
+      LBody.AddPair('skills', LSkillsJson);
+    end;
     if ANetwork then
       LBody.AddPair('network', TJSONBool.Create(True));
     if Length(AFiles) > 0 then

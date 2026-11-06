@@ -112,9 +112,9 @@ class FakeBackend:
     def can_network(self):
         return self.network_ok
 
-    def run(self, code, network, files, session, shell, timeout):
+    def run(self, code, network, files, session, shell, timeout, skills=None):
         self.runs.append({"code": code, "network": network, "files": [dict(f) for f in files], "session": session,
-                          "shell": shell, "timeout": timeout})
+                          "shell": shell, "timeout": timeout, "skills": list(skills or [])})
         if "BUSY" in code:
             return {"error": "busy"}
         out = {"status": "ok", "stdout": "42\n", "stderr": "", "exit_code": 0, "timed_out": False, "network": network,
@@ -531,6 +531,17 @@ def main():
         events = collect(job)
         assert events[-1]["state"] == "stopped", events[-1]
         assert orch.active_job(chat) is None
+        # Directory instructions and activation reach the executor, including following messages.
+        package = store.directory / "skills" / "package-test"
+        package.mkdir(parents=True)
+        (package / "SKILL.md").write_text("---\ndescription: Package test\n---\nUse references/guide.md", encoding="utf-8")
+        (package / "references").mkdir()
+        (package / "references/guide.md").write_text("PACKAGE_REFERENCE", encoding="utf-8")
+        events, requests = ask("/package-test check", [("calls", [("run_python", {"code": "print(1)"})]), ("text", "ok")])
+        assert "/work/.skills/package-test" in requests[0]["messages"][0]["content"]
+        assert backend.runs[-1]["skills"] == ["package-test"]
+        events, requests = ask("continue", [("calls", [("run_bash", {"command": "echo ok"})]), ("text", "ok")])
+        assert backend.runs[-1]["skills"] == ["package-test"]
         print("orch_tools: ok")
     finally:
         llm.shutdown()

@@ -308,6 +308,7 @@ class ToolState:
         self.files = []                     # [{id, name, size}] для событий и итога
         self.vision = []                    # сообщения с картинками для модели, идут после ответов инструментов круга
         self.pdf = None                     # (имя, base64)
+        self.skills = []                    # активные /имя; ресурсы сервер добавляет в .skills перед запуском
 
     def add_source(self, title, url):
         if not any(s["url"].lower() == url.lower() for s in self.sources):
@@ -488,7 +489,8 @@ class ToolBox:
         timeout = args.get("timeout")
         timeout = min(float(timeout), 60.0) if isinstance(timeout, (int, float)) and not isinstance(timeout, bool) and timeout > 0 else None
         job.emit("status", text="Выполняю код…")
-        result = self.backend.run(code, wanted, state.workspace, "s%d-0" % state.chat_id, shell, timeout)
+        result = self.backend.run(code, wanted, state.workspace, "s%d-0" % state.chat_id, shell, timeout,
+                                  skills=state.skills)
         if result.get("error") == "busy":
             return "Песочница занята, повтори запуск чуть позже."
         if result.get("error"):
