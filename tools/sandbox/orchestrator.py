@@ -11,6 +11,7 @@ generate_image), скиллы (/имя и save_skill), повтор ответа
 Модуль не знает про сервер HTTP: sandbox_server.py вызывает OrchApi.get/post и отдаёт результат.
 """
 import base64
+import image_service as image_lifecycle
 import datetime
 import http.client
 import json
@@ -350,11 +351,13 @@ class Job:
 
 
 class Orchestrator:
-    def __init__(self, store, llm_url, sd_url="", llm_key="", system_prompt="", model="", toolbox=None):
+    def __init__(self, store, llm_url, sd_url="", llm_key="", system_prompt="", model="", toolbox=None,
+                 image_service=None):
         self.store = store
         self.toolbox = toolbox
         self.llm = Upstream(llm_url, llm_key)
         self.sd = Upstream(sd_url) if sd_url else None
+        self.image_service = image_service
         self.system_prompt = system_prompt
         self.model = model
         self._model_cache = ""
@@ -787,6 +790,8 @@ class Orchestrator:
                     tools.extend(box.declarations(state))
                 if self.sd is not None and not image_done:
                     tools.append(IMAGE_TOOL)
+                if self.image_service is not None:
+                    tools.extend(image_lifecycle.TOOLS)
                 if not skill_saved:
                     tools.append(SKILL_TOOL)
             result = self._stream(job, messages, tools, request)
@@ -803,6 +808,11 @@ class Orchestrator:
                 tool_started = time.monotonic()
                 if box is not None and box.handles(call["name"]):
                     tool_text = box.execute(self, job, call, state)
+                elif self.image_service is not None and call["name"] in image_lifecycle.ACTIONS:
+                    try:
+                        tool_text = json.dumps(self.image_service.action(image_lifecycle.ACTIONS[call["name"]]), ensure_ascii=False)
+                    except ApiError as error:
+                        tool_text = error.message
                 elif call["name"] == "generate_image" and self.sd is not None:
                     if image_done:
                         tool_text = "Изображение уже создано в этом запросе. Не вызывай инструмент повторно."
@@ -971,14 +981,25 @@ class Orchestrator:
             job.truncated = choice["finish_reason"] == "length"
 
     # ------------------------------------------------------------------------------------------------ картинки
+    def _sd_request(self, method, path, body=None):
+        if self.image_service is not None:
+            return self.image_service.api(method, path, body)
+        return self.sd.json(method, path, body)
+
     def _generate_image(self, job, opts, reference):
         try:
             explicit_size = normalize_image_size(opts.get("size"))
         except ValueError as error:
             raise LlmError(str(error)) from error
+        if self.image_service is not None:
+            with self.image_service.generation(job):
+                return self._generate_image_ready(job, opts, reference, explicit_size)
+        return self._generate_image_ready(job, opts, reference, explicit_size)
+
+    def _generate_image_ready(self, job, opts, reference, explicit_size):
         if self.sd is None:
             raise LlmError("Генерация изображений не настроена на сервере.")
-        caps = self.sd.json("GET", "/sdcpp/v1/capabilities")
+        caps = self._sd_request("GET", "/sdcpp/v1/capabilities")
         fmt = "png" if opts["png"] else "jpeg"
         formats = (caps.get("output_formats_by_mode") or {}).get("img_gen") or caps.get("output_formats")
         if isinstance(formats, list) and fmt not in formats:
@@ -1006,7 +1027,7 @@ class Orchestrator:
             body["ref_images"] = [reference]
         if job.cancelled:
             raise Cancelled()
-        sd_job = self.sd.json("POST", "/sdcpp/v1/img_gen", body)             # отправку не повторяем
+        sd_job = self._sd_request("POST", "/sdcpp/v1/img_gen", body)             # отправку не повторяем
         sd_id = sd_job.get("id") or ""
         if not re.match(r"^[A-Za-z0-9_-]+$", sd_id):
             raise LlmError("sd-server не вернул корректный id задачи.")
@@ -1020,7 +1041,7 @@ class Orchestrator:
                 if time.monotonic() - started > SD_LIMIT_S:
                     raise LlmError("Истекло время ожидания изображения (15 минут).")
                 try:
-                    state = self.sd.json("GET", "/sdcpp/v1/jobs/" + sd_id)
+                    state = self._sd_request("GET", "/sdcpp/v1/jobs/" + sd_id)
                     failures = 0
                 except LlmError:
                     failures += 1
@@ -1056,7 +1077,7 @@ class Orchestrator:
         finally:
             if not finished:
                 try:
-                    self.sd.json("POST", "/sdcpp/v1/jobs/" + sd_id + "/cancel", {})
+                    self._sd_request("POST", "/sdcpp/v1/jobs/" + sd_id + "/cancel", {})
                 except LlmError:
                     pass
 

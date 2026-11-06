@@ -2404,6 +2404,24 @@ begin
                   end;
                 end;
               end
+              else if SameText(LCall.Name, 'start_image_server') or
+                SameText(LCall.Name, 'stop_image_server') or SameText(LCall.Name, 'image_server_status') then
+              begin
+                var LImageControl := TSandboxClient.Create(LSettings);
+                try
+                  try
+                    var LImageAction := 'status';
+                    if SameText(LCall.Name, 'start_image_server') then LImageAction := 'start';
+                    if SameText(LCall.Name, 'stop_image_server') then LImageAction := 'stop';
+                    var LServiceReply := LImageControl.ImageService(LImageAction);
+                    LToolText := LServiceReply.Text;
+                  except
+                    on E: Exception do LToolText := 'Ошибка управления сервером изображений: ' + E.Message;
+                  end;
+                finally
+                  LImageControl.Free;
+                end;
+              end
               else if SameText(LCall.Name, 'generate_image') then
               begin
                 if LImageCount >= 1 then

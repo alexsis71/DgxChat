@@ -43,7 +43,7 @@ type
       var AAbort: Boolean);
     procedure HandleReceiveData(const Sender: TObject; AContentLength, AReadCount: Int64;
       var AAbort: Boolean);
-    function PostRun(const ABody: string): TPostReply;
+    function PostRun(const ABody: string; const APath: string = '/run'): TPostReply;
     procedure PutFile(const AHash: string; const AData: TBytes);
     procedure UploadFiles(const AFiles: TArray<TSandboxFile>; const AHashes, AMissing: TArray<string>);
     procedure Report(const AStatus: string);
@@ -56,6 +56,7 @@ type
     procedure SetShell(AEnabled: Boolean);
     procedure SetTimeout(ASeconds: Integer);
     procedure Cancel;
+    function ImageService(const AAction: string): TPostReply;
   end;
 
 /// <summary>Достаёт код из аргументов вызова run_python ({"code": "..."}).</summary>
@@ -229,7 +230,7 @@ begin
   AAbort := IsCancelled;
 end;
 
-function TSandboxClient.PostRun(const ABody: string): TPostReply;
+function TSandboxClient.PostRun(const ABody: string; const APath: string): TPostReply;
 var
   LHttp: THTTPClient;
   LResponse: IHTTPResponse;
@@ -257,7 +258,7 @@ begin
     LHttp.OnReceiveData := HandleReceiveData;
     try
       // /run не повторяем автоматически: повтор выполнил бы код второй раз
-      LResponse := LHttp.Post(Trim(FSettings.BaseUrl).TrimRight(['/']) + '/sandbox/run', LRequestBody, nil, LHeaders);
+      LResponse := LHttp.Post(Trim(FSettings.BaseUrl).TrimRight(['/']) + '/sandbox' + APath, LRequestBody, nil, LHeaders);
     except
       on E: Exception do
         if IsCancelled then
@@ -285,6 +286,13 @@ begin
     LRequestBody.Free;
     LHttp.Free;
   end;
+end;
+
+function TSandboxClient.ImageService(const AAction: string): TPostReply;
+begin
+  if (AAction <> 'start') and (AAction <> 'stop') and (AAction <> 'status') then
+    raise EArgumentException.Create('Unknown image service action');
+  Result := PostRun('{}', '/services/images/' + AAction);
 end;
 
 procedure TSandboxClient.Report(const AStatus: string);
