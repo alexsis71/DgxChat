@@ -62,9 +62,16 @@ def main():
     code = ParagraphStyle("code", fontName="Mono", fontSize=8.5, leading=11, backColor=colors.whitesmoke,
                           borderPadding=4, spaceAfter=8)
     cell = ParagraphStyle("cell", fontName="Sans", fontSize=9, leading=12)
+    quote = ParagraphStyle("quote", parent=body, leftIndent=12, textColor=colors.darkslategrey)
 
     story = [Paragraph(inline(title), heads[1])]
     lines = content.splitlines()
+    # title уже напечатан выше; модель часто повторяет его первым Markdown-заголовком.
+    first = next((n for n, line in enumerate(lines) if line.strip()), None)
+    if first is not None:
+        heading = re.fullmatch(r"\s*#{1,3}\s+(.+?)\s*", lines[first])
+        if heading and inline(heading.group(1)) == inline(title):
+            lines.pop(first)
     i = 0
 
     def flush_list(items, ordered):
@@ -84,6 +91,13 @@ def main():
             story.append(Preformatted("\n".join(block), code))
         elif re.fullmatch(r"-{3,}|\*{3,}", line.strip()):
             story.append(HRFlowable(width="100%", color=colors.lightgrey))
+        elif re.match(r"\s*>\s?", line):
+            block = []
+            while i < len(lines) and re.match(r"\s*>\s?", lines[i]):
+                block.append(re.sub(r"^\s*>\s?", "", lines[i]).strip())
+                i += 1
+            story.append(Paragraph(inline(" ".join(block)), quote))
+            continue
         elif (m := re.match(r"(#{1,3})\s+(.*)", line)):
             story.append(Paragraph(inline(m.group(2)), heads[len(m.group(1))]))
         elif re.match(r"\s*([-*]|\d+[.)])\s+", line):
@@ -112,7 +126,7 @@ def main():
             para = [line.strip()]
             i += 1
             while i < len(lines) and lines[i].strip() and not re.match(
-                    r"(#{1,3}\s|```|\||\s*([-*]|\d+[.)])\s)", lines[i]):
+                    r"(#{1,3}\s|```|\||\s*>|\s*([-*]|\d+[.)])\s)", lines[i]):
                 para.append(lines[i].strip())
                 i += 1
             story.append(Paragraph(inline(" ".join(para)), body))

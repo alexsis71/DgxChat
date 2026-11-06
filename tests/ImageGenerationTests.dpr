@@ -54,6 +54,17 @@ begin
     try ParseImageTool('{"transparent":true}', '');
     except on E: EArgumentException do Rejected := True; end;
     Check(Rejected, 'Transparent flag does not hide a missing prompt');
+    for var BadSize in TArray<string>.Create('"1024"', '"1024x"', '"1024x768x512"', '1024', 'false', '[]', '{}') do
+    begin
+      Rejected := False;
+      try ParseImageTool('{"prompt":"test","size":' + BadSize + '}', '');
+      except on E: EArgumentException do Rejected := True; end;
+      Check(Rejected, 'Malformed tool size rejected: ' + BadSize);
+    end;
+    Options := ParseImageTool('{"prompt":"test","size":"768 × 512"}', '');
+    Check(Options.Size = '768x512', 'Tool size normalised');
+    Options := ParseImageTool('{"prompt":"test","size":null}', '');
+    Check(Options.Size = '', 'Null tool size uses default');
     ValidateGeneratedImage(TNetEncoding.Base64String.EncodeBytesToString(TFile.ReadAllBytes(
       TPath.Combine(ExtractFilePath(ParamStr(0)), 'fixtures\generated-transparent.png'))));
     Rejected := False;

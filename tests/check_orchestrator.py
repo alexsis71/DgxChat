@@ -64,7 +64,20 @@ class FakeLlm(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
         if messages[-1]["role"] == "tool":
+            if text == "recover image args" and "Ошибка генерации изображения" in messages[-1]["content"]:
+                sse(self, delta(tool_calls=[{"index": 0, "id": "fixed1", "function": {"name": "generate_image",
+                    "arguments": json.dumps({"prompt": "test", "size": "768x512"})}}]))
+                sse(self, {"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]})
+                sse(self, b"[DONE]")
+                return
             sse(self, delta(content="Готово!"))
+        elif text.startswith("bad image args:") or text == "recover image args":
+            args = json.loads(text.split(":", 1)[1]) if ":" in text else {"prompt": "test", "size": "1024"}
+            sse(self, delta(content="prefix saved ", tool_calls=[{"index": 0, "id": "bad1", "function": {
+                "name": "generate_image", "arguments": json.dumps(args)}}]))
+            sse(self, {"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]})
+            sse(self, b"[DONE]")
+            return
         elif "draw" in text:
             sse(self, delta(tool_calls=[{"index": 0, "id": "c1", "function": {"name": "generate_image", "arguments": '{"prompt": "a '}}]))
             sse(self, delta(tool_calls=[{"index": 0, "function": {"arguments": 'cat"}'}}]))
@@ -288,6 +301,28 @@ def main():
         assert STATE["sd_bodies"][-1]["prompt"] == "a cat" and STATE["sd_bodies"][-1]["width"] == 1024
         assert len(STATE["llm_requests"]) == before + 2, "запрос и продолжение после инструмента"
 
+        # Ошибка аргументов инструмента возвращается модели, не обрывает задачу и не отправляет SD-запрос.
+        for bad in ("1024", "1024x", "1024x768x512", 1024, False, [], {}, "100x100", "8192x8192", "4096x4096"):
+            before_sd = len(STATE["sd_bodies"])
+            job, events = ask("bad image args:" + json.dumps({"prompt": "test", "size": bad}))
+            assert events[-1]["state"] == "complete", events[-1]
+            assert "prefix saved " in rows()[-1]["content"], rows()[-1]
+            assert len(STATE["sd_bodies"]) == before_sd
+            replies = [m for m in STATE["llm_requests"][-1]["messages"] if m["role"] == "tool"]
+            assert "Ошибка генерации изображения" in replies[-1]["content"], replies
+        for bad_args in ([], 42, "text", None):
+            job, events = ask("bad image args:" + json.dumps(bad_args))
+            assert events[-1]["state"] == "complete", events[-1]
+        for valid_size in ("768 × 512", "768x512", ""):
+            job, events = ask("bad image args:" + json.dumps({"prompt": "test", "size": valid_size}))
+            assert events[-1]["state"] == "complete", events[-1]
+            expected = (768, 512) if valid_size else (1024, 1024)
+            assert (STATE["sd_bodies"][-1]["width"], STATE["sd_bodies"][-1]["height"]) == expected
+        before_sd = len(STATE["sd_bodies"])
+        job, events = ask("recover image args")
+        assert events[-1]["state"] == "complete", events[-1]
+        assert len(STATE["sd_bodies"]) == before_sd + 1, "validation error must not consume the image attempt"
+
         # --- команда /image: напрямую в sd-server, без модели; размер и образец
         before = len(STATE["llm_requests"])
         job, events = ask("/image 512x256 a robot", images=[JPEG_B64])
@@ -296,6 +331,7 @@ def main():
         assert (body["width"], body["height"], body["prompt"]) == (512, 256, "a robot") and body["ref_images"] == [JPEG_B64]
         assert rows()[-1]["content"] == "Изображение создано." and rows()[-1]["image_base64"] == JPEG_B64
         job, events = ask("/image 100x100 bad size")
+        assert not any("Внутренняя ошибка" in e.get("text", "") for e in events), events
         assert events[-1]["state"] == "error" and any(e["t"] == "error" and "кратен 32" in e["text"] for e in events)
 
         # --- размер по умолчанию (настройка клиента): без размера в команде и без образца; размер в команде и образец главнее

@@ -54,7 +54,8 @@ CODE_GUIDE = (
     "и читай pd.read_pickle. Файлы, имя которых начинается с «_», и всё внутри папок с таким именем (например _tiles/) "
     "служебные: они хранятся на сервере между запусками этого диалога (видны коду по имени), пользователю не показываются "
     "и в ответе о них упоминать не надо. Всё, что должно пережить запуск (скачанные данные, собранная карта, кэш), клади "
-    "в такой файл или папку; обычные папки и скрытые («.tmp») между запусками не сохраняются, а /tmp недоступен для записи: "
+    "в такой файл или папку; скрытые файлы и подпапки внутри _… тоже сохраняются (кроме __pycache__ и *.part). "
+    "Обычные папки и корневые скрытые («.tmp») между запусками не сохраняются, а /tmp недоступен для записи: "
     "временные файлы делай в .tmp рабочего каталога. Перед повторной загрузкой проверяй, нет ли уже файла. Число запусков "
     "кода в одном ответе ограничено: проверки доступности и загрузки нескольких адресов делай одним запуском параллельно "
     "(concurrent.futures, общий таймаут), а не по одному адресу в запуске. Для разового "
@@ -63,7 +64,12 @@ CODE_GUIDE = (
     "Выбор инструмента: по умолчанию run_python (анализ данных, расчёты, pandas дают проверяемый результат); run_bash "
     "только для готовых утилит (ffmpeg, pandoc, qpdf, jq, rg, zip, sqlite3, pdftoppm, tesseract) и коротких операций над "
     "файлами, не вместо анализа на Python. Пустой вывод при коде возврата 0 не доказывает, что сделано то, что нужно: "
-    "проверяй результат. Если в песочнице есть каталог /repos, там git-репозитории пользователя только для чтения (ls /repos; "
+    "проверяй результат. Пороговые значения считай кодом с округлением в нужную сторону и проверкой соседних целых "
+    "(n-1 и n). При создании XLSX с формулами запиши также вычисленные значения формул в кэш "
+    "(например value в xlsxwriter.write_formula) и проверь их чтением data_only; одного наличия формул недостаточно. "
+    "Не объявляй совпадение подробных строк документов, если прочитаны только агрегаты. "
+    "Изображения без масштаба позволяют считать объекты, но не доказывают вместимость или безопасность. "
+    "Если в песочнице есть каталог /repos, там git-репозитории пользователя только для чтения (ls /repos; "
     "git -C /repos/имя log, show, diff, grep, blame). Чтобы предложить правки, склонируй репозиторий в скрытую папку "
     "(git clone /repos/имя /work/.w/имя), измени копию и верни патч файлом (git diff > имя.patch в /work): оригинал изменить нельзя.")
 WORKSPACE_DROPPED = ("Рабочий каталог переполнен (не больше 16 файлов и 32 МБ): из него убраны самые старые файлы %s. "
@@ -152,7 +158,9 @@ TOOL_DECLARATIONS = {
         "name": "create_pdf",
         "description": "Create a PDF file for the user from markdown text (headings #/##/###, paragraphs, - and 1. lists, | tables |, "
                        "``` code blocks, **bold**, *italic*). Use when the user asks for a PDF, report, document or printable "
-                       "version. Write the complete document in content; do not summarize. The file is delivered to the user in "
+                       "version. The title is printed automatically; do not repeat it as the first heading. "
+                       "Write the complete document in content; respect the requested length and include only verified conclusions. "
+                       "The file is delivered to the user in "
                        "the chat. One PDF per user request.",
         "parameters": {"type": "object", "properties": {
             "title": {"type": "string", "description": "Document title, also used for the file name"},

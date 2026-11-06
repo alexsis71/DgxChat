@@ -171,11 +171,9 @@ for name in sorted(os.listdir(root)):
     elif stat.S_ISDIR(info.st_mode) and req.get("session"):
         # без сессии папка «_…» — обычная папка: её файлы идут пользователю общим обходом
         for folder, dirs, names in os.walk(top):
-            # скрытые папки и файлы — временные, как везде: между запусками не живут и пользователю не возвращаются
-            dirs[:] = sorted(d for d in dirs if d != "__pycache__" and not d.startswith("."))
+            # Внутри служебного корня сохраняем и скрытые данные; корневая .tmp остаётся временной.
+            dirs[:] = sorted(d for d in dirs if d != "__pycache__")
             for item in sorted(names):
-                if item.startswith("."):
-                    continue
                 walked += 1
                 if walked > %(svcwalk)d:
                     break
@@ -264,7 +262,7 @@ def safe_file_name(name):
 def is_service_name(name):
     """Служебный файл кода: корень с именем «_…» или внутри папки «_…» (путь без «..»)."""
     return (isinstance(name, str) and safe_file_name(name) == name and name.startswith("_")
-            and not name.endswith(".part") and not any(part.startswith(".") for part in name.split("/")))
+            and not name.endswith(".part") and "__pycache__" not in name.split("/"))
 
 
 class SessionStore:

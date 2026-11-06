@@ -152,7 +152,8 @@ const
     '{"type":"function","function":{"name":"create_pdf",' +
     '"description":"Create a PDF file for the user from markdown text (headings #/##/###, paragraphs, ' +
     '- and 1. lists, | tables |, ``` code blocks, **bold**, *italic*). Use when the user asks for a PDF, ' +
-    'report, document or printable version. Write the complete document in content; do not summarize. ' +
+    'report, document or printable version. The title is printed automatically; do not repeat it as the first heading. ' +
+    'Write the complete document in content; respect the requested length and include only verified conclusions. ' +
     'The file is delivered to the user in the chat. One PDF per user request.",' +
     '"parameters":{"type":"object","properties":{' +
     '"title":{"type":"string","description":"Document title, also used for the file name"},' +

@@ -108,12 +108,20 @@ def check_sessions():
     call("/run", {"code": "import os; os.makedirs('.tmp'); open('.tmp/a','w').write('x'); open('_k','w').write('k')", "session": sess5})
     status, r = call("/run", {"code": "import os; print(os.path.exists('.tmp/a'))", "session": sess5})
     assert r["stdout"].strip() == "False", r
-    # скрытые файлы внутри папки «_…» не сохраняются и пользователю не возвращаются, обычные соседи сохраняются
+    # Скрытые подпапки/файлы внутри служебного корня сохраняются; клиенту не выдаются.
     status, r = call("/run", {"code": "import os; os.makedirs('_cache/.meta'); open('_cache/.meta/state.json','w').write('s'); "
+                                      "open('_cache/.state','w').write('hidden'); "
                                       "open('_cache/normal.txt','w').write('n')", "session": sess5})
     assert status == 200 and r["files"] == [], r
     status, r = call("/run", {"code": "import os; print(sorted(os.listdir('_cache')))", "session": sess5})
-    assert "['normal.txt']" in r["stdout"], r
+    assert "['.meta', '.state', 'normal.txt']" in r["stdout"] and r["files"] == [], r
+    status, r = call("/run", {"code": "print(open('_cache/.meta/state.json').read(), open('_cache/.state').read()); "
+                                      "open('_cache/.meta/state.json','w').write('updated')", "session": sess5})
+    assert status == 200 and r["stdout"].strip() == "s hidden" and r["files"] == [], r
+    status, r = call("/run", {"code": "print(open('_cache/.meta/state.json').read())", "session": sess5})
+    assert r["stdout"].strip() == "updated" and r["files"] == [], r
+    status, r = call("/run", {"code": "import os; print(os.path.exists('_cache/.meta/state.json'))", "session": "88-8888"})
+    assert r["stdout"].strip() == "False", r
     # без сессии файлы папки «_…» возвращаются как обычные
     status, r = call("/run", {"code": "import os; os.makedirs('_d'); open('_d/x.txt','w').write('x')"})
     assert [f["name"] for f in r["files"]] == ["_d/x.txt"], r

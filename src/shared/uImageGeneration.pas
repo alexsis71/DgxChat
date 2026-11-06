@@ -62,7 +62,7 @@ begin
 end;
 
 function ParseImageTool(const AArguments, AReference: string): TImageGenerationOptions;
-var J: TJSONValue; Transparent: Boolean;
+var J, SizeValue: TJSONValue; Transparent: Boolean; Normalized: string;
 begin
   Result := Default(TImageGenerationOptions);
   Result.OutputFormat := 'jpeg';
@@ -74,7 +74,16 @@ begin
     J.TryGetValue<string>('prompt', Result.Prompt);
     if Trim(Result.Prompt) = '' then
       raise EArgumentException.Create('Нужно описание изображения.');
-    J.TryGetValue<string>('size', Result.Size);
+    SizeValue := TJSONObject(J).GetValue('size');
+    if (SizeValue <> nil) and not (SizeValue is TJSONNull) then
+    begin
+      if not (SizeValue is TJSONString) then
+        raise EArgumentException.Create('Размер изображения должен быть строкой WIDTHxHEIGHT.');
+      Result.Size := SizeValue.Value;
+    end;
+    if not TryNormalizeImageSize(Result.Size, Normalized) then
+      raise EArgumentException.Create('Размер изображения: WIDTHxHEIGHT, стороны кратны 32, от 64 до 4096.');
+    Result.Size := Normalized;
     Transparent := False;
     J.TryGetValue<Boolean>('transparent', Transparent);
     if Transparent then

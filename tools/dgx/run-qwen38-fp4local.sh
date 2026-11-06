@@ -1,14 +1,15 @@
 #!/bin/bash
 # Запуск nvidia/Qwen3.8-Flash-Next-FP4-Local рядом с sd-server на DGX Spark (эксперимент 2026-10-20).
 # Контейнер сообщества eugr/spark-vllm-b12x, порт 8004; параметры памяти — как у работающего qwen38-flash-v030
-# (утилизация 0,72, контекст 131072, 8 последовательностей), чтобы осталось место для qwen-image-sd (~17 ГБ).
+# (утилизация 0,72, 8 последовательностей), чтобы осталось место для qwen-image-sd (~17 ГБ).
+# Контекст 262144 — штатный предел модели; с 2026-11-02 включён и на основном endpoint 8002.
 # Остановка: docker rm -f qwen38-fp4local
 # Контейнер с --network host: ufw закрывает его порт, нужно правило (см. docs/OPERATIONS.md, строка «Файрвол»),
 # иначе NAS и клиенты по LAN получают таймаут (в приложении 502).
 set -e
 PORT=${PORT:-8004}
 UTIL=${UTIL:-0.72}
-CTX=${CTX:-131072}
+CTX=${CTX:-262144}
 NAME=${NAME:-qwen38-fp4local}
 # имя модели в API (для замены flash-next на порту 8002: SERVED=qwen3.8-flash-next PORT=8002)
 SERVED=${SERVED:-qwen3.8-flash-next-fp4local}

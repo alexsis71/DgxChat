@@ -203,15 +203,17 @@ def skill_command(text):
 
 def normalize_image_size(value):
     """Размер картинки «ШxВ» (как в настройках приложения): разделитель x, ×, х или *, кратно 32, от 64 до 4096; пусто — без размера."""
-    text = re.sub(r"[×х*]", "x", str(value or "").strip().lower()).replace(" ", "")
+    if value is not None and not isinstance(value, str):
+        raise ValueError("Размер изображения должен быть строкой WIDTHxHEIGHT.")
+    text = re.sub(r"[×х*]", "x", (value or "").strip().lower()).replace(" ", "")
     if not text:
         return ""
     match = re.match(r"^(\d{1,5})x(\d{1,5})$", text)
     if not match:
-        raise ValueError("bad image size")
+        raise ValueError("Размер изображения должен иметь формат WIDTHxHEIGHT, например 1024x768.")
     width, height = int(match.group(1)), int(match.group(2))
     if not (64 <= width <= 4096 and 64 <= height <= 4096 and width % 32 == 0 and height % 32 == 0):
-        raise ValueError("bad image size")
+        raise ValueError("Размер изображения должен быть кратен 32, от 64 до 4096 по каждой стороне.")
     return "%dx%d" % (width, height)
 
 
@@ -805,8 +807,7 @@ class Orchestrator:
                     if image_done:
                         tool_text = "Изображение уже создано в этом запросе. Не вызывай инструмент повторно."
                     else:
-                        image_done = True
-                        tool_text = self._tool_image(job, call, user_images)
+                        tool_text, image_done = self._tool_image(job, call, user_images)
                 elif call["name"] == "save_skill":
                     if skill_saved:
                         tool_text = "Скилл уже сохранён в этом запросе. Не вызывай инструмент повторно."
@@ -828,21 +829,25 @@ class Orchestrator:
         return "complete"
 
     def _tool_image(self, job, call, reference):
+        attempted = False
         try:
             args = json.loads(call["args"] or "{}")
+            if not isinstance(args, dict):
+                raise ValueError("Аргументы изображения должны быть объектом JSON.")
             prompt = str(args.get("prompt") or "").strip()
             if not prompt:
                 raise ValueError("Нужно описание изображения.")
-            opts = {"png": bool(args.get("transparent")), "size": str(args.get("size") or ""), "prompt": prompt}
+            opts = {"png": bool(args.get("transparent")), "size": normalize_image_size(args.get("size")), "prompt": prompt}
             if opts["png"]:
                 opts["prompt"] = "This is an RGBA image with transparency. " + prompt + " The background is transparent."
             job.emit("status", text="Изображение: подключаюсь к серверу…")
+            attempted = True
             self._generate_image(job, opts, reference)
-            return "Изображение создано и показано пользователю в чате. Кратко подтверди результат; не придумывай URL."
+            return "Изображение создано и показано пользователю в чате. Кратко подтверди результат; не придумывай URL.", True
         except (Cancelled, ApiError):
             raise
         except (ValueError, LlmError) as error:
-            return "Ошибка генерации изображения: %s" % (getattr(error, "message", None) or error)
+            return "Ошибка генерации изображения: %s" % (getattr(error, "message", None) or error), attempted
 
     def _tool_skill(self, call):
         try:
@@ -967,6 +972,10 @@ class Orchestrator:
 
     # ------------------------------------------------------------------------------------------------ картинки
     def _generate_image(self, job, opts, reference):
+        try:
+            explicit_size = normalize_image_size(opts.get("size"))
+        except ValueError as error:
+            raise LlmError(str(error)) from error
         if self.sd is None:
             raise LlmError("Генерация изображений не настроена на сервере.")
         caps = self.sd.json("GET", "/sdcpp/v1/capabilities")
@@ -978,9 +987,8 @@ class Orchestrator:
         if not all(k in limits for k in ("min_width", "max_width", "min_height", "max_height")):
             raise LlmError("sd-server не сообщил допустимые размеры.")
         width = height = 1024
-        if opts["size"]:
-            parts = opts["size"].lower().split("x")
-            width, height = int(parts[0]), int(parts[1])
+        if explicit_size:
+            width, height = map(int, explicit_size.split("x"))
         elif reference:
             size = image_size(base64.b64decode(reference))
             if size:
