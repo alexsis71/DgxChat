@@ -7,6 +7,7 @@
 #   - маршрут POST /screenshot (снимок публичной страницы для инструмента screenshot_url) добавляется, если его ещё нет;
 #   - ожидание ответа /run поднимается с 35 до 85 с (запуск по просьбе модели может идти до 60 с);
 #   - маршрут /shared/* (общие чаты на DGX, вкладка «Общие» приложения) добавляется, если его ещё нет.
+#   - GET/POST /dgx/status и /services/images* для прямых запросов Delphi добавляются отдельно.
 # Запуск на NAS от root:   sudo sh ~/caddy-bundle/caddy-update-files-route.sh
 # Проверка без root и без изменений:   DRY_RUN=1 sh ~/caddy-bundle/caddy-update-files-route.sh
 # Делает резервную копию Caddyfile, проверяет новый конфиг (caddy validate) и только потом делает reload;
@@ -215,6 +216,32 @@ ds888.dscloud.me:8002 {"""
     out = out.replace(SCREENSHOT_ANCHOR, SCREENSHOT_ANCHOR + """	@sbx_shared path /shared/*
 """, 1).replace(FALLBACK4, SHARED + FALLBACK4, 1)
 
+# Web вызывает эти операции внутри оркестратора, Delphi обращается через Caddy.
+# Внешняя Bearer-проверка остаётся общей для всего snippet.
+if "@sbx_control" not in out:
+    anchor = "(dgx_sandbox) {"
+    if out.count(anchor) != 1:
+        sys.exit("не нашёл ровно один snippet dgx_sandbox")
+    control = """
+	@sbx_control {
+		method GET POST
+		path /dgx/status /services/images /services/images/*
+	}
+	handle @sbx_control {
+		request_body {
+			max_size 32MB
+		}
+		reverse_proxy 10.8.0.10:8020 {
+			header_up Authorization "Bearer {file./var/packages/caddy/var/secrets/dgx-sandbox-token}"
+			transport http {
+				dial_timeout 5s
+				response_header_timeout 45s
+			}
+		}
+	}
+"""
+    out = out.replace(anchor, anchor + control, 1)
+
 # 6. /run ждёт ответ дольше 35 с: модель может попросить до 60 с на запуск (поле timeout), плюс до 10 с ожидания сессии и запуск
 # контейнера; клиент ждёт 90 с
 start = out.find("handle @sbx_run {")
@@ -254,7 +281,7 @@ chmod 644 "$CF"
 echo "бэкап: $BACKUP"
 
 if "$CADDY" reload --config "$CF" --adapter caddyfile; then
-  echo "caddy перезагружен: /llm/sandbox/run (тело до 32 МБ), маршруты /fetch, /image, /screenshot и PUT /files/<sha256> есть"
+  echo "caddy перезагружен: маршруты песочницы, /dgx/status и /services/images доступны"
 else
   echo "reload не удался, возвращаю прежний Caddyfile" >&2
   cp -p "$BACKUP" "$CF"

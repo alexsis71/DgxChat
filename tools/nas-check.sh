@@ -36,7 +36,7 @@ echo "boot=$(uptime -s 2>/dev/null)"
 echo "sshport=$(grep '^ssh_port' /etc/synoinfo.conf | cut -d'"' -f2)"
 cfg=$(curl -s -m 5 http://localhost:2019/config/ 2>/dev/null)
 if [ -n "$cfg" ]; then echo "caddy_admin=yes"; else echo "caddy_admin=no"; fi
-for r in /run /fetch /image /screenshot /files/ /shared/ /pdf/extract /pdf/create; do
+for r in /run /fetch /image /screenshot /files/ /shared/ /pdf/extract /pdf/create /dgx/status /services/images; do
   case "$cfg" in *"$r"*) echo "route$r=yes" ;; *) echo "route$r=NO" ;; esac
 done
 echo "caddyfile=$(ls -l --time-style=+%Y-%m-%d_%H:%M /volume1/@appdata/caddy/Caddyfile 2>/dev/null | awk '{print $6}')"
@@ -64,7 +64,7 @@ else
   [ "$(val "$nas_out" caddy_admin)" = yes ] && ok "Caddy работает (админ-API отвечает)" \
     || bad "Caddy не отвечает на localhost:2019: запустите его в Центре пакетов (после обновления DSM пакет мог остановиться)"
   missing=""
-  for r in /run /fetch /image /screenshot /files/ /shared/ /pdf/extract /pdf/create; do
+  for r in /run /fetch /image /screenshot /files/ /shared/ /pdf/extract /pdf/create /dgx/status /services/images; do
     [ "$(val "$nas_out" "route$r")" = yes ] || missing="$missing $r"
   done
   [ -z "$missing" ] && ok "в конфигурации Caddy есть все маршруты песочницы" \
@@ -154,7 +154,7 @@ fi
 
 # --------------------------------------------------------------------------------------------- снаружи (с этого ПК)
 sec "Снаружи: https://$HOST:$PORT"
-for r in run fetch image screenshot shared/chats pdf/extract pdf/create; do
+for r in run fetch image screenshot shared/chats pdf/extract pdf/create dgx/status services/images/status; do
   code=$(curl -s -o /dev/null -w '%{http_code}' -m 15 -X POST "https://$HOST:$PORT/llm/sandbox/$r" -d '{}' 2>/dev/null)
   [ "$code" = 401 ] && ok "POST /llm/sandbox/$r → 401 (адрес доступен, ключ нужен)" \
     || bad "POST /llm/sandbox/$r → '$code' (ожидалось 401: проброс портов, DDNS или Caddy)"

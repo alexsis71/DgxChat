@@ -9,6 +9,8 @@
 #   POST /screenshot          render a public web page to an image (headless Chromium)
 #   POST /pdf/extract         read a PDF (text layer, scanned pages are recognised with OCR), up to 8 MB (12 MB body)
 #   POST /pdf/create          make a PDF
+#   GET/POST /dgx/status      fixed read-only DGX telemetry
+#   GET/POST /services/images* image server lifecycle and managed image API
 #
 # Place the (dgx_sandbox) snippet at the top level of the Caddyfile and the handle block INSIDE the existing site block,
 # beside /llm/search, before the handle for /llm/*. The client key is the same as for /llm/v1/* (file dgx-api-key).
@@ -20,6 +22,22 @@
 # routes, raises the /run wait, makes a backup, validates the result (caddy adapt) and reloads Caddy; DRY_RUN=1 only shows the diff.
 
 (dgx_sandbox) {
+	@sbx_control {
+		method GET POST
+		path /dgx/status /services/images /services/images/*
+	}
+	handle @sbx_control {
+		request_body {
+			max_size 32MB
+		}
+		reverse_proxy 10.8.0.10:8020 {
+			header_up Authorization "Bearer {file./var/packages/caddy/var/secrets/dgx-sandbox-token}"
+			transport http {
+				dial_timeout 5s
+				response_header_timeout 45s
+			}
+		}
+	}
 	@sbx_run {
 		method POST
 		path /run
