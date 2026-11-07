@@ -5,7 +5,8 @@ backend (песочница, воркеры чтения страниц) и по
 картинки страниц и PDF сохраняются в общем чате и привязываются к ответу ассистента.
 
 Модуль не знает про HTTP-сервер: backend подаётся снаружи (sandbox_server.RunnerBackend, в проверках — подмена).
-Интернет коду даёт только запрос клиента (`network: true` в задаче): сервер не может спросить пользователя в середине ответа.
+Интернет коду даёт запрос клиента (`network: true` в задаче). Установка пакетов отдельно подтверждается
+событием pip_approval и запросом решения из интерфейса, пока задача ожидает без вызовов модели.
 """
 import base64
 import binascii
@@ -13,6 +14,7 @@ import collections
 import datetime
 import json
 import re
+import time
 from urllib.parse import quote
 
 from shared_chats import ApiError, clean_name, format_size
@@ -138,6 +140,15 @@ TOOL_DECLARATIONS = {
             "timeout": {"type": "integer", "description": "seconds the run may take; default 20, up to 60. Ask for more only for "
                                                           "genuinely heavy work (large files, long computations)"}},
             "required": ["code"]}}},
+    "pip_install": {"type": "function", "function": {
+        "name": "pip_install",
+        "description": "Request Python packages for this conversation. The server resolves exact versions and dependencies, "
+                       "then asks the user to approve installation. Only PyPI binary wheels are allowed. "
+                       "Packages become available to run_python and persist for this conversation. "
+                       "Use only when a required import is missing. At most two requests per answer.",
+        "parameters": {"type": "object", "properties": {
+            "packages": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 16}},
+            "required": ["packages"], "additionalProperties": False}}},
     "run_bash": {"type": "function", "function": {
         "name": "run_bash",
         "description": "Run bash on DGX in the configured sandbox (Docker, or restricted host systemd if enabled). Host mode "
@@ -170,7 +181,7 @@ TOOL_DECLARATIONS = {
 }
 GROUP_TOOLS = {
     "search": ("web_search", "fetch_url", "show_image", "screenshot_url"),
-    "code": ("run_python", "run_bash"),
+    "code": ("run_python", "run_bash", "pip_install"),
     "pdf": ("create_pdf",),
 }
 
@@ -343,6 +354,8 @@ class ToolBox:
             for name in GROUP_TOOLS[group]:
                 if name == "web_search" and self.searx is None:
                     continue
+                if name == "pip_install" and not getattr(self.backend, "can_pip", lambda: False)():
+                    continue
                 if name != "web_search" and group == "search" and not self.backend.can_fetch():
                     continue
                 names.append(name)
@@ -381,9 +394,46 @@ class ToolBox:
                 return self._picture(job, args, state, name == "screenshot_url")
             if name in ("run_python", "run_bash"):
                 return self._code(orch, job, args, state, name == "run_bash")
+            if name == "pip_install":
+                return self._pip(job, args, state)
             return self._pdf(job, args, state)
         except ApiError as error:
             return "Ошибка инструмента: %s" % error.message
+
+    def _pip(self, job, args, state):
+        if not getattr(self.backend, "can_pip", lambda: False)():
+            return "Установка Python-пакетов отключена на сервере."
+        if state.counts["pip"] >= 2:
+            return "Лимит запросов установки исчерпан. Продолжи следующим сообщением."
+        state.counts["pip"] += 1
+        manager = self.backend.runner.pip
+        session = "s%d-0" % state.chat_id
+        plan = manager.create(args.get("packages"), session)
+        deadline = time.monotonic() + 360
+        approval_shown = False
+        last_state = ""
+        try:
+            while time.monotonic() < deadline:
+                if job.cancelled:
+                    return "Установка отменена пользователем."
+                plan = manager.get(plan["id"], session)
+                if plan["state"] in ("installed", "failed", "cancelled", "expired", "denied"):
+                    job.emit("pip_state", id=plan["id"], state=plan["state"])
+                    return json.dumps(plan, ensure_ascii=False)
+                if plan["state"] == "approval_required" and not approval_shown:
+                    job.emit("pip_approval", plan=plan)
+                    approval_shown = True
+                if plan["state"] != last_state:
+                    job.emit("pip_state", id=plan["id"], state=plan["state"])
+                    status = {"resolving": "Подбираю версии Python-пакетов…", "approval_required": "Ожидаю согласие на установку…",
+                              "installing": "Устанавливаю согласованные Python-пакеты…"}
+                    job.emit("status", text=status.get(plan["state"], plan["state"]))
+                    last_state = plan["state"]
+                time.sleep(0.25)
+            return "Истёк общий бюджет установки Python-пакетов."
+        finally:
+            if plan["state"] not in ("installed", "failed", "cancelled", "expired", "denied"):
+                manager.cancel(plan["id"], session)
 
     def _search(self, job, args, state):
         query = str(args.get("query") or "").strip()

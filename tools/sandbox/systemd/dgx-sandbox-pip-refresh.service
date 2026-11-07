@@ -1,0 +1,9 @@
+[Unit]
+Description=Refresh DGX sandbox PyPI address allowlist
+Requires=dgx-sandbox-pip-network.service
+After=dgx-sandbox-pip-network.service
+PartOf=dgx-sandbox-pip-network.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/dgx-sandbox-network pip

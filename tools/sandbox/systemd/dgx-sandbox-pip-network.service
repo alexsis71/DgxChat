@@ -1,0 +1,14 @@
+[Unit]
+Description=DGX sandbox PyPI-only network
+Requires=docker.service
+After=docker.service network-online.target
+PartOf=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/dgx-sandbox-network pip
+ExecStop=/usr/bin/python3 /usr/local/lib/dgx-sandbox/setup_pip_network.py stop
+
+[Install]
+WantedBy=multi-user.target

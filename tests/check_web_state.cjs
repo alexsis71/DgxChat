@@ -17,6 +17,7 @@ function element() {
     hidden: false, disabled: false, classList: { toggle() {} },
     addEventListener(name, fn) { this.listeners[name] = fn; },
     appendChild(child) { this.children.push(child); return child; },
+    append(...children) { this.children.push(...children); },
     focus() {}, setAttribute() {},
   };
 }
@@ -51,7 +52,8 @@ function app(route = () => ({})) {
     liveBubble = () => ({ errors: [], done: null, paint() {},
       timer: setTimeout(() => {}, 60), tick: setInterval(() => {}, 1000) });
     globalThis.appTest = {
-      init, openChat, newChat, send, finishJob, runJob,
+      init, openChat, newChat, send, finishJob, runJob, showPipApproval, stopLive,
+      active: (live) => { activeLive = live; },
       state: () => ({ conv, messages, busy, loading, preparing, jobId, notice, viewToken }),
       set: (s) => {
         if ('conv' in s) conv = s.conv;
@@ -245,4 +247,37 @@ test('failed upload restores send controls and keeps the unsent question', async
   assert.equal(a.el('btnAttach').disabled, false);
   assert.equal(a.el('input').value, 'unsent question');
   assert.match(a.el('status').textContent, /upload failed/);
+});
+
+test('pip approval displays every exact pin and sends only a human decision', async () => {
+  const a = app(() => ({}));
+  const live = { b: { el: element() }, done: null };
+  a.api.active(live);
+  const plan = { id: 'pip_test', session: 's12-0', pins: Array.from({ length: 64 }, (_, n) => `pkg${n}==1.2`),
+    download_bytes: 200, installed_bytes_estimate: 400, expires: Date.now() / 1000 + 120 };
+  a.api.showPipApproval(plan, live);
+  assert.equal(a.calls.length, 0, 'rendering a request cannot approve it');
+  const box = live.b.el.children[0];
+  assert.equal(box.children[1].textContent.split('\n').length, 64);
+  assert.match(box.children[1].textContent, /pkg63==1.2/);
+  await live.pipButtons[1].listeners.click();
+  assert.equal(a.calls.length, 1);
+  assert.ok(a.calls[0].url.endsWith('/shared/pip/pip_test/approve'));
+  assert.deepEqual(JSON.parse(a.calls[0].body), { session: 's12-0', remember: true });
+  assert.ok(live.pipButtons.every((button) => button.disabled));
+  a.api.stopLive(live);
+  assert.equal(a.timers.size, 0);
+});
+
+test('navigation closes pip controls and ignores a late approval click', async () => {
+  const a = app();
+  const live = { b: { el: element() }, done: null };
+  a.api.active(live);
+  a.api.showPipApproval({ id: 'pip_cancel', session: 's12-0', pins: ['demo==1'],
+    download_bytes: 1, installed_bytes_estimate: 2, expires: Date.now() / 1000 + 120 }, live);
+  a.api.newChat();
+  await live.pipButtons[1].listeners.click();
+  assert.ok(live.pipButtons.every((button) => button.disabled));
+  assert.equal(a.calls.length, 0);
+  assert.equal(a.timers.size, 0);
 });

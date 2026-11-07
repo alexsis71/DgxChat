@@ -16,7 +16,7 @@ type
     procedure AllowOnceClick(Sender: TObject);
     procedure DenyClick(Sender: TObject);
   public
-    constructor CreateApproval(AOwner: TComponent; const ACode: string);
+    constructor CreateApproval(AOwner: TComponent; const ACode: string; APackages: Boolean = False);
   end;
 
 /// <summary>Уникальные хосты из http(s)-адресов в коде (до восьми).</summary>
@@ -74,7 +74,7 @@ end;
 
 { TfrmNetworkApproval }
 
-constructor TfrmNetworkApproval.CreateApproval(AOwner: TComponent; const ACode: string);
+constructor TfrmNetworkApproval.CreateApproval(AOwner: TComponent; const ACode: string; APackages: Boolean);
 var
   LTop: TRectangle;
   LTitle: TText;
@@ -85,15 +85,25 @@ var
   LHosts: TArray<string>;
   LHostsText: string;
   LCode: string;
+  LCaption, LDialogText, LOnceText: string;
 begin
   inherited CreateNew(AOwner);
-  Caption := STitle;
+  LCaption := STitle;
+  LDialogText := SAllowDialog;
+  LOnceText := SAllowOnce;
+  if APackages then
+  begin
+    LCaption := 'Установка Python-пакетов';
+    LDialogText := 'Эти версии на диалог';
+    LOnceText := 'Установить один раз';
+  end;
+  Caption := LCaption;
   ApplyDarkForm(Self);
 
   LTop := CreateRect(Self, clrSidebar, TAlphaColorRec.Null, 0);
   LTop.Align := TAlignLayout.Top;
   LTop.Height := 52;
-  LTitle := CreateText(LTop, STitle, 17, clrText, TTextAlign.Center);
+  LTitle := CreateText(LTop, LCaption, 17, clrText, TTextAlign.Center);
   LTitle.Align := TAlignLayout.Client;
 
   // Кнопки внизу: «Назад» на телефоне закрывает окно с отказом
@@ -102,12 +112,12 @@ begin
   LBottom.Align := TAlignLayout.Bottom;
   LBottom.Height := 3 * (BUTTON_HEIGHT + 8) + 12;
 
-  LButton := CreateButton(LBottom, SAllowDialog, clrAccent, clrBg, AllowDialogClick);
+  LButton := CreateButton(LBottom, LDialogText, clrAccent, clrBg, AllowDialogClick);
   LButton.Align := TAlignLayout.Top;
   LButton.Height := BUTTON_HEIGHT;
   LButton.Position.Y := 1;
   LButton.Margins.Rect := TRectF.Create(12, 8, 12, 0);
-  LButton := CreateButton(LBottom, SAllowOnce, clrPanel2, clrAccent2, AllowOnceClick);
+  LButton := CreateButton(LBottom, LOnceText, clrPanel2, clrAccent2, AllowOnceClick);
   LButton.Align := TAlignLayout.Top;
   LButton.Height := BUTTON_HEIGHT;
   LButton.Position.Y := 2;
@@ -124,7 +134,7 @@ begin
   else
     LHostsText := string.Join(', ', LHosts);
   LCode := Trim(ACode);
-  if Length(LCode) > MAX_CODE_PREVIEW then
+  if not APackages and (Length(LCode) > MAX_CODE_PREVIEW) then
     LCode := Copy(LCode, 1, MAX_CODE_PREVIEW) + sLineBreak + SCodeCut;
 
   // Код читается в неизменяемом поле с прокруткой: любой длины, без расчёта высоты вручную
@@ -134,8 +144,12 @@ begin
   LBox.Margins.Rect := TRectF.Create(12, 12, 12, 4);
   LMemo.ReadOnly := True;
   LMemo.Font.Size := 13;
-  LMemo.Text := SIntro + sLineBreak + sLineBreak + SHostsLabel + LHostsText + sLineBreak + sLineBreak +
-    SCodeLabel + sLineBreak + LCode;
+  if APackages then
+    LMemo.Text := 'Разрешить эти точные версии, включая зависимости? Установка из PyPI, только готовые wheels. ' +
+      'Пакеты доступны коду Python в этом диалоге. На ответ — до 120 секунд.' + sLineBreak + sLineBreak + LCode
+  else
+    LMemo.Text := SIntro + sLineBreak + sLineBreak + SHostsLabel + LHostsText + sLineBreak + sLineBreak +
+      SCodeLabel + sLineBreak + LCode;
 end;
 
 procedure TfrmNetworkApproval.AllowDialogClick(Sender: TObject);

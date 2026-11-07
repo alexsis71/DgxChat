@@ -122,7 +122,7 @@ type
     procedure OpenImage(const ABase64: string);
     procedure UseImage(const ABase64: string; AEdit: Boolean);
     procedure AskNetworkApproval(const ACode: string; ADecide: TProc<TNetworkDecision>;
-      ARegisterDismiss: TProc<TProc>);
+      ARegisterDismiss: TProc<TProc>; APackages: Boolean = False);
     procedure PhotoClick(Sender: TObject);
     procedure TakeFromCamera;
     procedure TakeFromLibrary;
@@ -340,6 +340,11 @@ begin
     procedure(const ACode: string; ADecide: TProc<TNetworkDecision>; ARegisterDismiss: TProc<TProc>)
     begin
       AskNetworkApproval(ACode, ADecide, ARegisterDismiss);
+    end;
+  FService.OnPackageRequest :=
+    procedure(const ACode: string; ADecide: TProc<TNetworkDecision>; ARegisterDismiss: TProc<TProc>)
+    begin
+      AskNetworkApproval(ACode, ADecide, ARegisterDismiss, True);
     end;
   FView.OnOpenImage :=
     procedure(ABase64: string)
@@ -1392,7 +1397,7 @@ begin
 end;
 
 procedure TfrmMain.AskNetworkApproval(const ACode: string; ADecide: TProc<TNetworkDecision>;
-  ARegisterDismiss: TProc<TProc>);
+  ARegisterDismiss: TProc<TProc>; APackages: Boolean);
 var
   LForm: TfrmNetworkApproval;
   LDecide: TProc<TNetworkDecision>;
@@ -1401,7 +1406,7 @@ begin
   LDecide := ADecide;
   LClosed := False;
   HideKeyboard;
-  LForm := TfrmNetworkApproval.CreateApproval(Self, ACode);
+  LForm := TfrmNetworkApproval.CreateApproval(Self, ACode, APackages);
   // Если запрос истёк (60 с без ответа) или отменён, пока окно открыто, сервис просит закрыть его: иначе поздний
   // выбор «Разрешить» висел бы без последствий, но вводил бы в заблуждение
   ARegisterDismiss(

@@ -104,6 +104,7 @@ type
     /// <summary>Диалог, для которого пользователь разрешил интернет коду («на этот диалог»); 0 — нет.</summary>
     FNetworkGrant: TNetworkGrant;
     FOnNetworkRequest: TNetworkRequestProc;
+    FOnPackageRequest: TNetworkRequestProc;
     FPendingDocText: string;
     /// <summary>Файлы, прикреплённые к следующему вопросу: уходят вместе с ним в диалог и в рабочий каталог кода.</summary>
     FPendingFiles: TList<TSandboxFile>;
@@ -137,6 +138,9 @@ type
     procedure Detach(ASkipSave: Boolean);
     /// <summary>Из рабочего потока: спрашивает пользователя про интернет для кода и ждёт ответа (до минуты).</summary>
     function AskNetwork(ARequest: TChatRequest; ALife: ILifetime; const ACode: string): Boolean;
+    function AskPackages(ARequest: TChatRequest; ALife: ILifetime; const APreview: string;
+      ATimeoutMs: Integer): TNetworkDecision;
+    function InstallPackages(ARequest: TChatRequest; ALife: ILifetime; const AArguments: string): string;
     /// <summary>Главный поток: сохраняет файлы, созданные кодом, в диалоге и сообщает интерфейсу.</summary>
     procedure StoreRunFiles(ARequest: TChatRequest; ALife: ILifetime; const AFiles: TArray<TSandboxFile>);
     /// <summary>Из рабочего потока: ставит StoreRunFiles в очередь главного потока. Файлы передаются параметром,
@@ -229,6 +233,7 @@ type
     property ConversationId: Int64 read FConversationId;
     /// <summary>Кто спрашивает пользователя про интернет для кода (форма подтверждения).</summary>
     property OnNetworkRequest: TNetworkRequestProc read FOnNetworkRequest write FOnNetworkRequest;
+    property OnPackageRequest: TNetworkRequestProc read FOnPackageRequest write FOnPackageRequest;
     /// <summary>Код создал файлы в текущем ответе (главный поток; только пока ответ не отсоединён от экрана).</summary>
     property OnFilesCreated: TFilesCreatedProc read FOnFilesCreated write FOnFilesCreated;
   end;
@@ -828,6 +833,114 @@ begin
     end;
   end;
   Result := LTicket.Decision in [ndOnce, ndDialog];
+end;
+
+function TChatService.AskPackages(ARequest: TChatRequest; ALife: ILifetime; const APreview: string;
+  ATimeoutMs: Integer): TNetworkDecision;
+var
+  LTicket: IApprovalTicket;
+  LWatch: TStopwatch;
+begin
+  LTicket := TApprovalTicket.Create;
+  LWatch := TStopwatch.StartNew;
+  TThread.Queue(nil,
+    procedure
+    begin
+      if (not ALife.Alive) or ARequest.Finalized or ARequest.Detached or
+        (LWatch.ElapsedMilliseconds >= ATimeoutMs) then
+      begin
+        LTicket.Expire;
+        Exit;
+      end;
+      if not Assigned(FOnPackageRequest) then
+      begin
+        LTicket.Expire;
+        Exit;
+      end;
+      ARequest.Approval := LTicket;
+      ARequest.OnStatus('Ожидаю подтверждение Python-пакетов…');
+      FOnPackageRequest(APreview,
+        procedure(ADecision: TNetworkDecision)
+        begin
+          LTicket.Decide(ADecision);
+        end,
+        procedure(ADismiss: TProc)
+        begin
+          LTicket.SetDismiss(ADismiss);
+        end);
+    end);
+  while not LTicket.Wait(200) do
+    if (LWatch.ElapsedMilliseconds >= ATimeoutMs) or ARequest.Client.IsCancelled then
+    begin
+      LTicket.Expire;
+      Break;
+    end;
+  Result := LTicket.Decision;
+end;
+
+function TChatService.InstallPackages(ARequest: TChatRequest; ALife: ILifetime; const AArguments: string): string;
+var
+  LPip: IPipInstaller;
+  LPlan: TPipPlan;
+  LId, LPreview, LStatus: string;
+  LWatch: TStopwatch;
+  LDecision: TNetworkDecision;
+  LRemaining: Integer;
+begin
+  Result := 'Установка пакетов недоступна.';
+  if not Supports(ARequest.Sandbox, IPipInstaller, LPip) then
+    Exit;
+  LId := '';
+  LPlan := Default(TPipPlan);
+  LWatch := TStopwatch.StartNew;
+  try
+    LPlan := LPip.PreparePackages(ExtractPipPackages(AArguments));
+    LId := LPlan.Id;
+    while not ARequest.Client.IsCancelled and (LWatch.ElapsedMilliseconds < 360000) do
+    begin
+      if LPlan.State = 'installed' then
+        Exit('Пакеты установлены для run_python этого диалога: ' + string.Join(', ', LPlan.Pins));
+      if (LPlan.State = 'failed') or (LPlan.State = 'denied') or (LPlan.State = 'expired') or
+        (LPlan.State = 'cancelled') then
+        Exit('Установка пакетов: ' + LPlan.State + '. ' + LPlan.Error);
+      if LPlan.State = 'approval_required' then
+      begin
+        LPreview := string.Join(sLineBreak, LPlan.Pins) + sLineBreak + sLineBreak +
+          Format('Скачано: %.1f MiB. После установки: около %.1f MiB.',
+            [LPlan.DownloadBytes / 1048576, LPlan.InstalledBytes / 1048576]);
+        // Сервер определяет окончательный срок; клиент также ограничивает весь цикл шестью минутами.
+        LRemaining := 360000 - Integer(LWatch.ElapsedMilliseconds);
+        if LRemaining > 120000 then
+          LRemaining := 120000;
+        LDecision := AskPackages(ARequest, ALife, LPreview, LRemaining);
+        if ARequest.Client.IsCancelled then
+          Break;
+        LPlan := LPip.DecidePackages(LId, LDecision in [ndOnce, ndDialog], LDecision = ndDialog);
+        Continue;
+      end;
+      if LPlan.State = 'resolving' then
+        LStatus := 'Определяю версии Python-пакетов…'
+      else
+        LStatus := 'Устанавливаю согласованные Python-пакеты…';
+      TThread.Queue(nil,
+        procedure
+        begin
+          if ALife.Alive and not ARequest.Finalized and not ARequest.Detached then
+            ARequest.OnStatus(LStatus);
+        end);
+      TThread.Sleep(500);
+      LPlan := LPip.PollPackages(LId);
+    end;
+    Result := 'Установка отменена или исчерпан бюджет 360 секунд.';
+  finally
+    if (LId <> '') and (LPlan.State <> 'installed') and (LPlan.State <> 'failed') and
+      (LPlan.State <> 'denied') and (LPlan.State <> 'expired') then
+      try
+        LPip.CancelPackages(LId);
+      except
+        // Сервер всё равно остановит рабочий контейнер по фазовому таймауту.
+      end;
+  end;
 end;
 
 procedure TChatService.Detach(ASkipSave: Boolean);
@@ -1974,6 +2087,7 @@ begin
       LImageCount: Integer;
       LCode: string;
       LCodeCount: Integer;
+      LPipCount: Integer;
       LWantNetwork: Boolean;
       LAllowNetwork: Boolean;
       LCodeResult: TSandboxResult;
@@ -2059,6 +2173,7 @@ begin
       try
         LImageCount := 0;
         LCodeCount := 0;
+        LPipCount := 0;
         // загрузка файлов в песочницу идёт минутами по медленному каналу: прогресс показываем в строке состояния
         LSandbox.SetSession(LSessionKey);
         LSandbox.SetStatusHandler(
@@ -2164,6 +2279,22 @@ begin
                       LToolText := SSearchError + E.Message;
                   end;
                   Inc(LSearchMs, LSearchWatch.ElapsedMilliseconds);
+                end;
+              end
+              else if SameText(LCall.Name, 'pip_install') then
+              begin
+                if not LCodeOn then
+                  LToolText := SCodeOff
+                else if LPipCount >= 2 then
+                  LToolText := 'Лимит установки: не более двух попыток за ответ.'
+                else
+                begin
+                  Inc(LPipCount);
+                  try
+                    LToolText := InstallPackages(LRequest, LLife, LCall.Arguments);
+                  except
+                    on E: Exception do LToolText := 'Ошибка установки пакетов: ' + E.Message;
+                  end;
                 end;
               end
               else if SameText(LCall.Name, 'run_python') or SameText(LCall.Name, 'run_bash') then

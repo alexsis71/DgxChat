@@ -57,6 +57,7 @@ import orchestrator  # noqa: E402
 import shared_chats  # noqa: E402
 import image_service  # noqa: E402
 import dgx_status  # noqa: E402
+import pip_environments  # noqa: E402
 
 MAX_CODE_BYTES = 64 * 1024
 MAX_OUTPUT_BYTES = 16 * 1024
@@ -145,7 +146,10 @@ for item in req.get("files") or []:
     info = os.stat(path)
     before[rel] = (info.st_size, info.st_mtime_ns)
 # -I не кладёт рабочий каталог в sys.path: добавляем его в конец (стандартные модули главнее), чтобы работал import _helpers
-runner = "import sys, os, __main__; sys.path.append(os.getcwd()); exec(compile(sys.stdin.read(), '<stdin>', 'exec'), __main__.__dict__)"
+runner = ("import sys, os, __main__\n"
+          "if os.path.isdir('/work/_site'):\n    sys.path.insert(0, '/work/_site')\n"
+          "sys.path.append(os.getcwd())\n"
+          "exec(compile(sys.stdin.read(), '<stdin>', 'exec'), __main__.__dict__)\n")
 if req.get("shell"):
     # run_bash: команда для bash в том же контейнере и рабочем каталоге; stdin закрыт, чтобы команды не ждали ввода
     # корень контейнера только для чтения, а patch, mktemp, ffmpeg пишут во временные файлы: TMPDIR — скрытая папка рабочего
@@ -162,7 +166,7 @@ found, skipped, total, seen = [], [], 0, 0
 svc = []
 walked = 0
 for name in sorted(os.listdir(root)):
-    if not name.startswith("_") or name == "__pycache__":
+    if not name.startswith("_") or name in ("__pycache__", "_site"):
         continue
     top = os.path.join(root, name)
     try:
@@ -202,7 +206,7 @@ for name, info in svc:
     svc_found.append({"name": name, "size": len(data), "b64": base64.b64encode(data).decode("ascii")})
 found = list(svc_found)
 for folder, dirs, names in os.walk(root):
-    dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d != "__pycache__"
+    dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d != "__pycache__" and not (folder == root and d == "_site")
                      and not (req.get("session") and folder == root and d.startswith("_")))
     for name in sorted(names):
         if name.startswith("."):
@@ -503,6 +507,9 @@ class Runner:
         self.args = args
         self.slots = threading.BoundedSemaphore(args.concurrency)
         self.cache = FileCache(os.path.expanduser(args.cache_dir), int(args.cache_max_gb * 1024 ** 3))
+        self.pip = pip_environments.PipEnvironments(
+            os.path.expanduser(args.cache_dir).rstrip("/\\") + "-python", getattr(args, "image", "dgx-sandbox:latest"), self._exec,
+            enabled=bool(getattr(args, "allow_pip", False)))
         # служебные файлы кода по диалогам лежат рядом с кэшем: <cache-dir>-sessions
         self.sessions = SessionStore(os.path.expanduser(args.cache_dir).rstrip("/\\") + "-sessions")
         # общие чаты (вкладка «Общие» приложения): по умолчанию рядом с кэшем, в серверном режиме — --shared-dir
@@ -648,20 +655,22 @@ class Runner:
                           proc.returncode, started, sinks["out"]["seen"], sinks["err"]["seen"], overflow,
                           b"".join(sinks["out"]["tail"]))
 
-    def _docker_cmd(self, tail, network, pids=64, memory=None, repos=False):
+    def _docker_cmd(self, tail, network, pids=64, memory=None, repos=False, package_env=None):
         a = self.args
         name = "dgxsbx-" + uuid.uuid4().hex[:12]
         memory = memory or a.memory
         extra = []
         if repos and getattr(a, "repos_dir", ""):
             extra = ["-v", a.repos_dir + ":/repos:ro"] + GIT_ENV
+        if package_env:
+            extra += ["-v", package_env["directory"] + ":/work/_site:ro", "-e", "PYTHONPATH=/work/_site"]
         cmd = ["docker", "run", "--rm", "-i", "--name", name,
                "--network", network, "--memory", memory, "--memory-swap", memory,
                "--cpus", str(a.cpus), "--pids-limit", str(pids), "--read-only",
                "--tmpfs", "/work:rw,size=192m,mode=1777", "--workdir", "/work",
                "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
                "--user", "65534:65534", "-e", "PYTHONDONTWRITEBYTECODE=1", "-e", "HOME=/work"] + extra + [
-               a.image] + tail
+               package_env["image"] if package_env else a.image] + tail
 
         def kill():
             try:
@@ -674,12 +683,13 @@ class Runner:
                     pass
         return cmd, kill
 
-    def _run_isolated(self, tail, local_tail, stdin, timeout, network, pids=64, memory=None, repos=False, **limits):
+    def _run_isolated(self, tail, local_tail, stdin, timeout, network, pids=64, memory=None, repos=False,
+                      package_env=None, **limits):
         """tail — команда внутри образа; local_tail — её аналог для --unsafe-local."""
         if self.args.unsafe_local:
             with tempfile.TemporaryDirectory() as cwd:
                 return self._exec([sys.executable, "-I"] + local_tail, stdin, timeout, cwd=cwd, **limits)
-        cmd, kill = self._docker_cmd(tail, network, pids, memory, repos)
+        cmd, kill = self._docker_cmd(tail, network, pids, memory, repos, package_env)
         return self._exec(cmd, stdin, timeout, kill, **limits)
 
     def network_for(self, requested: bool) -> str:
@@ -735,12 +745,13 @@ class Runner:
             nonce = uuid.uuid4().hex
             marker = ("\n@@DGX-FILES:" + nonce + "@@\n").encode()
             files = list(files or [])
-            if any(f["name"].split("/", 1)[0] == ".skills" for f in files):
-                return {"error": ".skills is reserved for installed skill packages"}
+            if any(f["name"].split("/", 1)[0] in (".skills", "_site") for f in files):
+                return {"error": ".skills and _site are reserved for installed resources"}
             if session:
                 # служебные файлы прошлых запусков диалога; одноимённый файл из запроса главнее
                 taken = {f["name"] for f in files}
-                files += [f for f in self.sessions.load(session) if f["name"] not in taken]
+                files += [f for f in self.sessions.load(session) if f["name"] not in taken
+                          and f["name"].split("/", 1)[0] not in ("_site", ".skills")]
             try:
                 skill_files = self.shared.skill_files(skills if skills is not None else [])
                 files += skill_files
@@ -765,9 +776,13 @@ class Runner:
                 res = self._exec(["sudo", "-n", helper, "run", unit], request, limit_s, stop_unit,
                                  tail_keep=FILES_TAIL_BYTES, marker=marker)
             else:
+                try:
+                    package_env = self.pip.environment(session)
+                except (shared_chats.ApiError, OSError, ValueError) as error:
+                    return {"error": str(error)}
                 res = self._run_isolated(
                     ["python", "-I", "-c", BOOT], ["-c", BOOT], request, limit_s, network,
-                    repos=True, tail_keep=FILES_TAIL_BYTES, marker=marker)
+                    repos=True, package_env=package_env, tail_keep=FILES_TAIL_BYTES, marker=marker)
             exit_code = -1 if res.timed_out else res.returncode
             out_len, out_files, skipped, present = res.seen_out, [], [], None
             at = res.tail.rfind(marker) if res.tail else -1
@@ -849,6 +864,9 @@ class RunnerBackend:
         return self.runner.network_for(True) != "none"
 
     can_network = can_fetch
+
+    def can_pip(self):
+        return self.runner.pip.enabled
 
     def run(self, code, network, files, session, shell, timeout, skills=None):
         if len(code.encode("utf-8")) > MAX_CODE_BYTES:
@@ -1012,6 +1030,8 @@ def make_handler(runner: Runner, token: str = ""):
             if not self._authorized():
                 return
             if self.path.startswith("/shared/"):
+                if self.path.startswith("/shared/pip/"):
+                    return self._pip_call("GET")
                 return self._shared_get()
             if self.path == "/health":
                 self._send(200, {"ok": True, "isolated": not runner.args.unsafe_local,
@@ -1024,7 +1044,7 @@ def make_handler(runner: Runner, token: str = ""):
                                  "fetch": runner.network_for(True) != "none",
                                  "host_bash": bool(getattr(runner.args, "host_bash", False)),
                                  "image_service": runner.image_service is not None, "dgx_status": True,
-                                 "skill_packages": True})
+                                 "skill_packages": True, "pip": runner.pip.enabled})
             elif self.path == "/dgx/status":
                 self._send(200, dgx_status.collect())
             elif self.path == "/services/images":
@@ -1101,9 +1121,37 @@ def make_handler(runner: Runner, token: str = ""):
             except orchestrator.LlmError as error:
                 self._send(502, {"error": error.message})
 
+        def _pip_call(self, method):
+            data = self._read_json(8192) if method == "POST" else None
+            if method == "POST" and data is None:
+                return
+            from urllib.parse import parse_qs, urlsplit
+            route = urlsplit(self.path)
+            parts = route.path.split("/")[3:]
+            try:
+                if method == "POST" and parts == ["plan"]:
+                    result = runner.pip.create(data.get("packages"), data.get("session"))
+                elif len(parts) == 1 and method == "GET":
+                    result = runner.pip.get(parts[0], parse_qs(route.query).get("session", [None])[0])
+                elif len(parts) == 2 and method == "POST" and parts[1] in ("approve", "deny", "cancel", "status"):
+                    if parts[1] == "status":
+                        result = runner.pip.get(parts[0], data.get("session"))
+                    elif parts[1] == "cancel":
+                        result = runner.pip.cancel(parts[0], data.get("session"))
+                    else:
+                        result = runner.pip.decide(parts[0], data.get("session"), parts[1] == "approve",
+                                                   remember=data.get("remember") is True)
+                else:
+                    raise shared_chats.ApiError(404, "pip endpoint not found")
+                self._send(200, result)
+            except shared_chats.ApiError as error:
+                self._send(error.status, {"error": error.message})
+
         def do_POST(self):
             if not self._authorized():
                 return
+            if self.path.startswith("/shared/pip/"):
+                return self._pip_call("POST")
             if self.path == "/dgx/status":
                 data = self._read_json(1024)
                 if data is None:
@@ -1123,6 +1171,8 @@ def make_handler(runner: Runner, token: str = ""):
                 data = self._read_json(MAX_RUN_BODY)
                 if data is None:
                     return
+                if "pip" in data:
+                    return self._send(400, {"error": "Use the approved pip plan API; inline pip execution is forbidden"})
                 code = data.get("code")
                 if not isinstance(code, str) or not code.strip():
                     return self._send(400, {"error": "code is required"})
@@ -1207,6 +1257,8 @@ def main():
     p.add_argument("--host-bash", action="store_true",
                    default=os.environ.get("DGX_SANDBOX_HOST_BASH") == "1",
                    help="run_bash runs in a systemd host unit via the installed root-owned helper; no network")
+    p.add_argument("--allow-pip", action="store_true", default=os.environ.get("DGX_SANDBOX_ALLOW_PIP") == "1",
+                   help="enable user-approved Python wheel installations through the dedicated PyPI-only network")
     p.add_argument("--image-container", default=os.environ.get("DGX_SANDBOX_IMAGE_CONTAINER", ""),
                    help="enable on-demand lifecycle for this existing fixed Docker container (requires --sd-url)")
     p.add_argument("--timeout", type=float, default=20.0)
@@ -1248,6 +1300,8 @@ def main():
     p.add_argument("--unsafe-local", action="store_true",
                    help="выполнять без Docker (только для отладки, НЕТ изоляции)")
     args = p.parse_args()
+    if args.allow_pip and args.unsafe_local:
+        sys.exit("--allow-pip requires Docker isolation")
     if args.host_bash:
         if sys.platform != "linux" or not os.path.isfile(HOST_BASH_HELPER):
             sys.exit("--host-bash requires Linux and the installed root-owned host_bash.py helper")

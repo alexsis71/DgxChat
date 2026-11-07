@@ -396,6 +396,8 @@
     if (!live) return;
     clearTimeout(live.timer);
     clearInterval(live.tick);
+    clearTimeout(live.pipTimer);
+    if (live.pipButtons) live.pipButtons.forEach((button) => { button.disabled = true; });
     if (activeLive === live) activeLive = null;
   }
   // Любой переход инвалидирует старые загрузки, даже если задача ещё не успела начаться.
@@ -613,6 +615,52 @@
     return live;
   }
 
+  function showPipApproval(plan, live) {
+    if (live.pipId === plan.id) return;
+    live.pipId = plan.id;
+    const box = document.createElement('section');
+    box.className = 'pip-approval';
+    const title = document.createElement('strong');
+    title.textContent = 'Разрешить установку Python-пакетов в этом диалоге?';
+    const list = document.createElement('pre');
+    list.textContent = plan.pins.join('\n');
+    const detail = document.createElement('p');
+    detail.textContent = 'PyPI · скачано ' + Math.ceil(plan.download_bytes / 1048576) + ' MiB · после установки около ' +
+      Math.ceil(plan.installed_bytes_estimate / 1048576) + ' MiB. На ответ отведено 120 секунд.';
+    box.append(title, list, detail);
+    const buttons = [];
+    const decide = async (action, remember) => {
+      if (activeLive !== live || live.done || Date.now() >= plan.expires * 1000 || buttons.some((button) => button.disabled)) return;
+      buttons.forEach((button) => { button.disabled = true; });
+      try {
+        await api('POST', '/shared/pip/' + plan.id + '/' + action, { session: plan.session, remember });
+        detail.textContent = action === 'approve' ? 'Установка согласована.' : 'Установка отклонена.';
+        clearTimeout(live.pipTimer);
+      } catch (error) {
+        detail.textContent = error.message;
+        if ((!error.status || error.status >= 500 || error.status === 429) &&
+            !live.done && activeLive === live && Date.now() < plan.expires * 1000) {
+          buttons.forEach((button) => { button.disabled = false; });
+        }
+      }
+    };
+    [['Установить один раз', 'approve', false], ['Эти версии на диалог', 'approve', true], ['Отказать', 'deny', false]]
+      .forEach(([label, action, remember]) => {
+        const button = document.createElement('button');
+        button.textContent = label;
+        button.addEventListener('click', () => decide(action, remember));
+        buttons.push(button);
+        box.appendChild(button);
+      });
+    live.pipButtons = buttons;
+    live.pipTimer = setTimeout(() => {
+      buttons.forEach((button) => { button.disabled = true; });
+      detail.textContent = 'Время подтверждения истекло.';
+    }, Math.max(0, plan.expires * 1000 - Date.now()));
+    live.b.el.appendChild(box);
+    scrollDown(false);
+  }
+
   function handleEvent(ev, live) {
     switch (ev.t) {
       case 'status': live.progress(ev.text, 0, 0); break;
@@ -621,6 +669,13 @@
       case 'preview': if (ev.b64) live.progress('Рисую: шаг ' + ev.step + ' из ' + ev.total, ev.step, ev.total, dataUrl(ev.b64)); break;
       case 'image': live.image = dataUrl(ev.b64); setPicture(live.b, live.image, false); break;
       case 'file': setStatus('Файл: ' + ev.name); break;
+      case 'pip_approval': showPipApproval(ev.plan, live); break;
+      case 'pip_state':
+        if (live.pipId === ev.id && ev.state !== 'approval_required') {
+          clearTimeout(live.pipTimer);
+          live.pipButtons.forEach((button) => { button.disabled = true; });
+        }
+        break;
       case 'error': live.errors.push(ev.text); break;
       case 'done': live.done = ev; break;
       default: break;

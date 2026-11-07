@@ -1,0 +1,12 @@
+[Unit]
+Description=Keep DGX sandbox PyPI addresses current
+PartOf=dgx-sandbox-pip-network.service
+
+[Timer]
+OnActiveSec=30s
+OnUnitActiveSec=30s
+AccuracySec=1s
+Unit=dgx-sandbox-pip-refresh.service
+
+[Install]
+WantedBy=timers.target

@@ -53,6 +53,22 @@ type
     SkippedFiles: TArray<string>;
   end;
 
+  TPipPlan = record
+    Id, State, Error: string;
+    Pins: TArray<string>;
+    DownloadBytes, InstalledBytes: Int64;
+    Expires: Double;
+  end;
+
+  /// <summary>Асинхронная установка: только точный набор версий из плана после решения пользователя.</summary>
+  IPipInstaller = interface
+    ['{AC02507C-77BA-494C-AD03-41C983AF341E}']
+    function PreparePackages(const APackages: TArray<string>): TPipPlan;
+    function PollPackages(const AId: string): TPipPlan;
+    function DecidePackages(const AId: string; AApprove, ARemember: Boolean): TPipPlan;
+    procedure CancelPackages(const AId: string);
+  end;
+
   ICodeSandbox = interface
     ['{3F1D8A52-9C47-4B0E-A6D1-7E2B5C90F418}']
     /// <summary>Выполняет Python-код на сервере (вызывается из рабочего потока).</summary>

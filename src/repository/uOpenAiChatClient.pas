@@ -131,6 +131,15 @@ const
     'genuinely heavy work (large files, long computations)"}},' +
     '"required":["code"]}}}';
 
+  PIP_TOOL_JSON =
+    '{"type":"function","function":{"name":"pip_install",' +
+    '"description":"Install missing Python packages for run_python in this conversation. ' +
+    'Use PEP 508 names, preferably exact versions (pkg==1.2). Only PyPI binary wheels; no URLs, git or archives. ' +
+    'All resolved versions including dependencies need explicit user approval. A refusal must be respected. ' +
+    'Do not install through run_bash or run_python. At most 2 attempts per answer.",' +
+    '"parameters":{"type":"object","properties":{"packages":{"type":"array",' +
+    '"items":{"type":"string"},"minItems":1,"maxItems":16}},"required":["packages"]}}}';
+
   DGX_STATUS_TOOL_JSON =
     '{"type":"function","function":{"name":"dgx_status",' +
     '"description":"Read current DGX host GPU, RAM, swap, CPU load and Docker container states. ' +
@@ -441,6 +450,7 @@ begin
       begin
         LTools.AddElement(TJSONObject.ParseJSONValue(SANDBOX_TOOL_JSON));
         LTools.AddElement(TJSONObject.ParseJSONValue(BASH_TOOL_JSON));
+        LTools.AddElement(TJSONObject.ParseJSONValue(PIP_TOOL_JSON));
       end;
       LTools.AddElement(TJSONObject.ParseJSONValue(PDF_TOOL_JSON));
       LTools.AddElement(TJSONObject.ParseJSONValue(SKILL_TOOL_JSON));

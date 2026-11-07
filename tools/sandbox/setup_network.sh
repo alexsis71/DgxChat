@@ -15,6 +15,12 @@ BLOCKED=(10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 127.0.0.0/8 169.254.0.0/16 100.
 
 [ "$(id -u)" -eq 0 ] || { echo "нужен root" >&2; exit 1; }
 
+if [ "${1:-}" = "pip" ]; then
+  helper="$(dirname "$0")/setup_pip_network.py"
+  [ -f "$helper" ] || helper=/usr/local/lib/dgx-sandbox/setup_pip_network.py
+  exec /usr/bin/python3 "$helper"
+fi
+
 cleanup_rules() {
   iptables -D DOCKER-USER -i "$BRIDGE" -j "$CHAIN" 2>/dev/null || true
   iptables -D INPUT -i "$BRIDGE" -j DROP 2>/dev/null || true

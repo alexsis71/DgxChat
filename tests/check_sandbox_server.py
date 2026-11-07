@@ -540,6 +540,11 @@ def main():
                 break
             except OSError:
                 time.sleep(0.1)
+        assert call('/health')[1]['pip'] is False
+        assert call('/shared/pip/plan', {'session': 's1-0', 'packages': ['demo==1']})[0] == 403
+        assert call('/run', {'code': 'print(1)', 'pip': ['demo==1']})[0] == 400
+        assert 'reserved' in call('/run', {'code': 'print(1)', 'files': [
+            {'name': '_site/evil.py', 'b64': 'eA=='}]})[1]['error']
         status, r = call("/run", {"code": "print(sum(range(10)))"})
         assert status == 200 and r["stdout"].replace("\r\n", "\n") == "45\n" and r["status"] == "ok" and not r["truncated"], r
         status, r = call("/run", {"code": "raise ValueError('boom')"})

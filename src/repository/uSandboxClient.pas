@@ -28,7 +28,7 @@ type
   end;
 
   /// <summary>Выполнение Python на сервере: POST {BaseUrl}/sandbox/run. Изоляция — на стороне сервера (Docker, без сети).</summary>
-  TSandboxClient = class(TInterfacedObject, ICodeSandbox)
+  TSandboxClient = class(TInterfacedObject, ICodeSandbox, IPipInstaller)
   private
     FSettings: TChatSettings;
     FCancelFlag: Integer;
@@ -44,7 +44,9 @@ type
       var AAbort: Boolean);
     procedure HandleReceiveData(const Sender: TObject; AContentLength, AReadCount: Int64;
       var AAbort: Boolean);
-    function PostRun(const ABody: string; const APath: string = '/run'): TPostReply;
+    function PostRun(const ABody: string; const APath: string = '/run'; AIgnoreCancel: Boolean = False): TPostReply;
+    function PipRequest(const AAction, AId: string; const APackages: TArray<string>;
+      ARemember: Boolean = False; AIgnoreCancel: Boolean = False): TPipPlan;
     procedure PutFile(const AHash: string; const AData: TBytes);
     procedure UploadFiles(const AFiles: TArray<TSandboxFile>; const AHashes, AMissing: TArray<string>);
     procedure Report(const AStatus: string);
@@ -60,10 +62,15 @@ type
     procedure Cancel;
     function ImageService(const AAction: string): TPostReply;
     function DgxStatus: TPostReply;
+    function PreparePackages(const APackages: TArray<string>): TPipPlan;
+    function PollPackages(const AId: string): TPipPlan;
+    function DecidePackages(const AId: string; AApprove, ARemember: Boolean): TPipPlan;
+    procedure CancelPackages(const AId: string);
   end;
 
 /// <summary>Достаёт код из аргументов вызова run_python ({"code": "..."}).</summary>
 function ExtractSandboxCode(const AArguments: string): string;
+function ExtractPipPackages(const AArguments: string): TArray<string>;
 /// <summary>Просит ли модель интернет для кода ({"code": "...", "network": true}).</summary>
 function ExtractSandboxNetwork(const AArguments: string): Boolean;
 /// <summary>Сколько секунд просит модель на выполнение (поле timeout, 0 — не просила); сервер ограничивает до 60.</summary>
@@ -233,7 +240,7 @@ begin
   AAbort := IsCancelled;
 end;
 
-function TSandboxClient.PostRun(const ABody: string; const APath: string): TPostReply;
+function TSandboxClient.PostRun(const ABody: string; const APath: string; AIgnoreCancel: Boolean): TPostReply;
 var
   LHttp: THTTPClient;
   LResponse: IHTTPResponse;
@@ -244,7 +251,7 @@ var
 begin
   Result := Default(TPostReply);
   Result.Cancelled := True;
-  if IsCancelled then
+  if IsCancelled and not AIgnoreCancel then
     Exit;
   // Ответ с файлами может быть большим, а канал до сервера медленный: просим сжатие (deflate), разворачиваем сами
   LHeaders := [TNetHeader.Create('Content-Type', 'application/json'), TNetHeader.Create('Accept-Encoding', 'deflate')];
@@ -256,20 +263,25 @@ begin
   try
     LHttp.ConnectionTimeout := 5000;
     LHttp.ResponseTimeout := RUN_TIMEOUT_MS;
+    if APath.StartsWith('/shared/pip/') then
+      LHttp.ResponseTimeout := 15000;
     LHttp.HandleRedirects := False;
-    LHttp.OnSendData := HandleSendData;
-    LHttp.OnReceiveData := HandleReceiveData;
+    if not AIgnoreCancel then
+    begin
+      LHttp.OnSendData := HandleSendData;
+      LHttp.OnReceiveData := HandleReceiveData;
+    end;
     try
       // /run не повторяем автоматически: повтор выполнил бы код второй раз
       LResponse := LHttp.Post(Trim(FSettings.BaseUrl).TrimRight(['/']) + '/sandbox' + APath, LRequestBody, nil, LHeaders);
     except
       on E: Exception do
-        if IsCancelled then
+        if IsCancelled and not AIgnoreCancel then
           Exit
         else
           raise EChatNetworkException.Create('Нет связи с песочницей: ' + E.Message);
     end;
-    if IsCancelled then
+    if IsCancelled and not AIgnoreCancel then
       Exit;
     Result.Cancelled := False;
     Result.StatusCode := LResponse.StatusCode;
@@ -289,6 +301,108 @@ begin
     LRequestBody.Free;
     LHttp.Free;
   end;
+end;
+
+function ExtractPipPackages(const AArguments: string): TArray<string>;
+var
+  LJson: TJSONValue;
+  LArray: TJSONArray;
+  LItem: TJSONValue;
+begin
+  Result := nil;
+  LJson := TJSONObject.ParseJSONValue(AArguments);
+  try
+    if (LJson = nil) or not LJson.TryGetValue<TJSONArray>('packages', LArray) then
+      raise EArgumentException.Create('packages must be an array of Python requirements');
+    if (LArray.Count < 1) or (LArray.Count > 16) then
+      raise EArgumentException.Create('Specify 1 to 16 packages');
+    for LItem in LArray do
+    begin
+      if not (LItem is TJSONString) then
+        raise EArgumentException.Create('Package requirements must be strings');
+      Result := Result + [LItem.Value];
+    end;
+  finally
+    LJson.Free;
+  end;
+end;
+
+function TSandboxClient.PipRequest(const AAction, AId: string; const APackages: TArray<string>;
+  ARemember, AIgnoreCancel: Boolean): TPipPlan;
+var
+  LBody: TJSONObject;
+  LArray: TJSONArray;
+  LPackage, LPath: string;
+  LReply: TPostReply;
+  LJson, LItem: TJSONValue;
+begin
+  Result := Default(TPipPlan);
+  LBody := TJSONObject.Create;
+  try
+    LBody.AddPair('session', FSession);
+    LBody.AddPair('remember', TJSONBool.Create(ARemember));
+    if AAction = 'plan' then
+    begin
+      LArray := TJSONArray.Create;
+      LBody.AddPair('packages', LArray);
+      for LPackage in APackages do
+        LArray.Add(LPackage);
+      LPath := '/shared/pip/plan';
+    end
+    else
+      LPath := '/shared/pip/' + AId + '/' + AAction;
+    LReply := PostRun(LBody.ToJSON, LPath, AIgnoreCancel);
+  finally
+    LBody.Free;
+  end;
+  if LReply.Cancelled then
+  begin
+    Result.State := 'cancelled';
+    Exit;
+  end;
+  if (LReply.StatusCode < 200) or (LReply.StatusCode >= 300) then
+    raise EChatNetworkException.CreateFmt('Python packages (HTTP %d): %s', [LReply.StatusCode, LReply.Text]);
+  LJson := TJSONObject.ParseJSONValue(LReply.Text);
+  try
+    if (LJson = nil) or not (LJson is TJSONObject) then
+      raise EChatNetworkException.Create('Invalid pip response');
+    LJson.TryGetValue<string>('id', Result.Id);
+    LJson.TryGetValue<string>('state', Result.State);
+    LJson.TryGetValue<string>('error', Result.Error);
+    LJson.TryGetValue<Int64>('download_bytes', Result.DownloadBytes);
+    LJson.TryGetValue<Int64>('installed_bytes_estimate', Result.InstalledBytes);
+    LJson.TryGetValue<Double>('expires', Result.Expires);
+    if LJson.TryGetValue<TJSONArray>('pins', LArray) then
+      for LItem in LArray do
+        Result.Pins := Result.Pins + [LItem.Value];
+    if (Result.Id = '') or (Result.State = '') then
+      raise EChatNetworkException.Create('Incomplete pip response');
+  finally
+    LJson.Free;
+  end;
+end;
+
+function TSandboxClient.PreparePackages(const APackages: TArray<string>): TPipPlan;
+begin
+  Result := PipRequest('plan', '', APackages);
+end;
+
+function TSandboxClient.PollPackages(const AId: string): TPipPlan;
+begin
+  Result := PipRequest('status', AId, nil);
+end;
+
+function TSandboxClient.DecidePackages(const AId: string; AApprove, ARemember: Boolean): TPipPlan;
+begin
+  if AApprove then
+    Result := PipRequest('approve', AId, nil, ARemember)
+  else
+    Result := PipRequest('deny', AId, nil);
+end;
+
+procedure TSandboxClient.CancelPackages(const AId: string);
+begin
+  PipRequest('cancel', AId, nil, False, True);
 end;
 
 function TSandboxClient.DgxStatus: TPostReply;
