@@ -318,6 +318,7 @@ end;
 procedure TfrmMain.FormCreate(Sender: TObject);
 var
   LRepository: IChatRepository;
+  LLife: ILifetime;
 begin
   FLife := TLifetime.Create;
   FStore := TIniSettingsStore.Create;
@@ -392,6 +393,25 @@ begin
   UpdateModelCaption;
   UpdateThinkCaption;
   SetBusyUi(False);
+  LLife := FLife;
+  TThread.ForceQueue(nil,
+    procedure
+    var
+      LSettings: TChatSettings;
+      LPrompt: TSharedSystemPrompt;
+    begin
+      if not LLife.Alive then Exit;
+      try
+        LSettings := FStore.Load;
+        if Trim(LSettings.BaseUrl) = '' then Exit;
+        LPrompt := TSharedChatRepository.ReadSystemPrompt(LSettings);
+        if not LLife.Alive then Exit;
+        LSettings.SystemPrompt := LPrompt.Text;
+        FStore.Save(LSettings);
+      except
+        on E: Exception do Log.d('DgxChat: общий промпт не загружен: ' + E.Message);
+      end;
+    end);
   if FStartupWarning <> '' then
     TThread.ForceQueue(nil,
       procedure

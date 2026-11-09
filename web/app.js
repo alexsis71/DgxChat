@@ -22,11 +22,11 @@
   function saveSettings() {
     try { localStorage.setItem('dgxchat.settings', JSON.stringify(settings)); } catch (e) { /* не страшно */ }
   }
-  const sandboxBase = () => (settings.base || '/llm').replace(/\/+$/, '') + '/sandbox';
-  function authHeaders(json) {
+  const sandboxBase = (target = settings) => (target.base || '/llm').replace(/\/+$/, '') + '/sandbox';
+  function authHeaders(json, target = settings) {
     const h = {};
     if (json) h['Content-Type'] = 'application/json';
-    if (settings.key) h['Authorization'] = 'Bearer ' + settings.key;
+    if (target.key) h['Authorization'] = 'Bearer ' + target.key;
     return h;
   }
 
@@ -34,11 +34,11 @@
   class ApiError extends Error {
     constructor(status, message) { super(message); this.status = status; }
   }
-  async function request(method, path, body, signal, raw) {
-    const opts = { method, headers: authHeaders(body !== undefined && !raw), signal };
+  async function request(method, path, body, signal, raw, target = settings) {
+    const opts = { method, headers: authHeaders(body !== undefined && !raw, target), signal };
     if (body !== undefined) opts.body = raw ? body : JSON.stringify(body);
     let res;
-    try { res = await fetch(sandboxBase() + path, opts); } catch (e) {
+    try { res = await fetch(sandboxBase(target) + path, opts); } catch (e) {
       if (e.name === 'AbortError') throw e;
       throw new ApiError(0, 'Нет связи с сервером: ' + e.message);
     }
@@ -721,7 +721,6 @@
       const body = Object.assign({ chat_id: chatId, thinking: settings.thinking, auto_title: true }, extra);
       if (settings.model) body.model = settings.model;
       if (settings.imageSize) body.image_size = settings.imageSize;
-      if (settings.system.trim()) body.system = settings.system.trim();
       let created;
       try {
         created = await api('POST', '/shared/jobs', body, ctl.signal);
@@ -899,24 +898,84 @@
   $('viewerSave').addEventListener('click', () => {
     saveUrl(viewerImage, 'image' + (viewerImage.startsWith('data:image/png') ? '.png' : '.jpg'));
   });
+  const PROMPT_PATH = '/shared/settings/system-prompt';
+  let promptVersion = null, promptTarget = null, promptGeneration = 0;
+  const sameTarget = (a, b) => a && b && a.base === b.base && a.key === b.key;
+  const formTarget = () => ({ base: $('setBase').value.trim() || '/llm', key: $('setKey').value.trim() });
+  async function promptRequest(target, body) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15000);
+    try {
+      const value = await (await request(body === undefined ? 'GET' : 'POST', PROMPT_PATH,
+        body, controller.signal, false, target)).json();
+      if (typeof value.text !== 'string' || !Number.isSafeInteger(value.revision) || value.revision < 0)
+        throw new Error('Некорректный ответ сервера системного промпта.');
+      return value;
+    } finally { clearTimeout(timer); }
+  }
+  async function loadPromptIntoForm() {
+    const generation = ++promptGeneration, target = formTarget();
+    promptVersion = null; promptTarget = null;
+    $('setSystem').disabled = true; $('setSave').disabled = true;
+    $('setPromptStatus').textContent = 'Загрузка с сервера…';
+    try {
+      const value = await promptRequest(target);
+      if (generation !== promptGeneration || !$('settings').open) return;
+      if (!sameTarget(target, formTarget())) throw new Error('Адрес или ключ изменены. Загрузите промпт выбранного сервера.');
+      $('setSystem').value = value.text;
+      promptVersion = value.revision; promptTarget = target;
+      $('setPromptStatus').textContent = 'Общий для всех клиентов · версия ' + value.revision;
+      if (sameTarget(target, settings)) { settings.system = value.text; saveSettings(); }
+    } catch (e) {
+      if (generation === promptGeneration) $('setPromptStatus').textContent = e.message;
+    } finally {
+      if (generation === promptGeneration) { $('setSystem').disabled = false; $('setSave').disabled = false; }
+    }
+  }
   function openSettings() {
     $('setBase').value = settings.base; $('setKey').value = settings.key;
     $('setModel').value = settings.model; $('setImageSize').value = settings.imageSize; $('setSystem').value = settings.system;
     $('settings').showModal();
+    loadPromptIntoForm();
   }
-  $('settings').addEventListener('close', () => {
-    if ($('settings').returnValue !== 'ok') return;
-    settings.base = $('setBase').value.trim() || '/llm';
-    settings.key = $('setKey').value.trim();
-    settings.model = $('setModel').value.trim();
-    // размер картинки по умолчанию, как в приложении: ШxВ, кратно 32, от 64 до 4096; пусто — 1024x1024
+  async function saveSettingsForm(e) {
+    e.preventDefault();
+    if ($('setSave').disabled) return;
     const size = normalizeImageSize($('setImageSize').value);
-    if (size === null) setStatus('Размер картинки: ширина и высота кратны 32, от 64 до 4096, например 1024x768.');
-    else settings.imageSize = size;
-    settings.system = $('setSystem').value;
-    saveSettings();
-    refreshList();
+    if (size === null) { $('setPromptStatus').textContent = 'Размер картинки: кратно 32, от 64 до 4096, например 1024x768.'; return; }
+    const target = formTarget();
+    if (promptVersion === null || !sameTarget(target, promptTarget)) {
+      await loadPromptIntoForm();
+      if (promptVersion !== null) $('setPromptStatus').textContent += '. Проверьте текст и нажмите «Сохранить» ещё раз.';
+      return;
+    }
+    const generation = promptGeneration;
+    const model = $('setModel').value.trim();
+    $('setSave').disabled = true;
+    try {
+      const value = await promptRequest(target, { text: $('setSystem').value, expected_revision: promptVersion });
+      if (generation !== promptGeneration || !$('settings').open) return;
+      settings = { ...settings, ...target, model, imageSize: size, system: value.text };
+      saveSettings();
+      $('settings').close('saved');
+      refreshList();
+    } catch (error) {
+      if (generation === promptGeneration) $('setPromptStatus').textContent = error.message;
+    } finally { if (generation === promptGeneration) $('setSave').disabled = false; }
+  }
+  $('settingsForm').addEventListener('submit', saveSettingsForm);
+  $('setCancel').addEventListener('click', () => $('settings').close('cancel'));
+  $('setPromptReload').addEventListener('click', () => {
+    if (window.confirm('Заменить текст в поле серверной версией?')) loadPromptIntoForm();
   });
+  $('settings').addEventListener('close', () => { ++promptGeneration; });
+  async function refreshPromptCache() {
+    const target = { base: settings.base, key: settings.key };
+    try {
+      const value = await promptRequest(target);
+      if (sameTarget(target, settings)) { settings.system = value.text; saveSettings(); }
+    } catch (e) { /* при открытии настроек покажем ошибку; модель использует серверный промпт */ }
+  }
 
   // ----------------------------------------------------------------------------------------------- wiring
   elSend.addEventListener('click', send);
@@ -950,7 +1009,7 @@
 
   async function init() {
     newChat();
-    await refreshList();
+    await Promise.all([refreshList(), refreshPromptCache()]);
   }
   init();
 })();

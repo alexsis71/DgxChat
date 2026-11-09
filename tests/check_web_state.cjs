@@ -19,6 +19,8 @@ function element() {
     appendChild(child) { this.children.push(child); return child; },
     append(...children) { this.children.push(...children); },
     focus() {}, setAttribute() {},
+    showModal() { this.open = true; },
+    close(value) { this.open = false; this.returnValue = value; if (this.listeners.close) this.listeners.close(); },
   };
 }
 function app(route = () => ({})) {
@@ -32,7 +34,7 @@ function app(route = () => ({})) {
     AbortController, DOMException, URL, Blob, console,
     localStorage: { getItem: () => null, setItem() {} },
     document: { getElementById: el, createElement: element, querySelectorAll: () => [], addEventListener() {} },
-    window: { innerHeight: 800, matchMedia: () => ({ matches: false }) },
+    window: { innerHeight: 800, matchMedia: () => ({ matches: false }), confirm: () => true },
     setTimeout: () => { timers.add(++timerId); return timerId; },
     setInterval: () => { timers.add(++timerId); return timerId; },
     clearTimeout: (id) => timers.delete(id), clearInterval: (id) => timers.delete(id),
@@ -53,6 +55,8 @@ function app(route = () => ({})) {
       timer: setTimeout(() => {}, 60), tick: setInterval(() => {}, 1000) });
     globalThis.appTest = {
       init, openChat, newChat, send, finishJob, runJob, showPipApproval, stopLive,
+      openSettings, loadPromptIntoForm, saveSettingsForm,
+      settings: () => ({ ...settings }),
       active: (live) => { activeLive = live; },
       state: () => ({ conv, messages, busy, loading, preparing, jobId, notice, viewToken }),
       set: (s) => {
@@ -69,12 +73,71 @@ function app(route = () => ({})) {
 const row = (text) => ({ seq: 1, role: 1, content: text });
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 
+test('settings loads server prompt, saves revision and keeps blank chat', async () => {
+  let prompt = { text: 'SERVER', revision: 4 };
+  const a = app((c) => {
+    if (c.url.endsWith('/settings/system-prompt')) {
+      if (c.method === 'POST') {
+        const body = JSON.parse(c.body);
+        assert.equal(body.expected_revision, 4);
+        prompt = { text: body.text, revision: 5 };
+      }
+      return prompt;
+    }
+    return { chats: [] };
+  });
+  a.api.openSettings(); await flush();
+  assert.equal(a.el('setSystem').value, 'SERVER');
+  a.el('setSystem').value = 'NEW';
+  await a.api.saveSettingsForm({ preventDefault() {} });
+  assert.equal(prompt.text, 'NEW');
+  assert.equal(a.api.settings().system, 'NEW');
+  assert.equal(a.api.state().conv, null);
+  assert.equal(a.el('settings').open, false);
+});
+
+test('prompt save failure preserves unsaved text and keeps settings open', async () => {
+  const a = app((c) => {
+    if (c.method === 'POST') throw new Error('409 changed by another client');
+    return { text: 'SERVER', revision: 7 };
+  });
+  a.api.openSettings(); await flush();
+  a.el('setSystem').value = 'MY DRAFT';
+  await a.api.saveSettingsForm({ preventDefault() {} });
+  assert.equal(a.el('setSystem').value, 'MY DRAFT');
+  assert.equal(a.el('settings').open, true);
+  assert.match(a.el('setPromptStatus').textContent, /409/);
+  assert.equal(a.el('setSave').disabled, false);
+  assert.equal(a.api.settings().system, 'SERVER');
+});
+
+test('switching server loads its prompt before allowing any upload', async () => {
+  const a = app((c) => ({ text: c.url.startsWith('/other/') ? 'OTHER' : 'FIRST', revision: 2 }));
+  a.api.openSettings(); await flush();
+  a.el('setBase').value = '/other';
+  a.el('setSystem').value = 'STALE';
+  await a.api.saveSettingsForm({ preventDefault() {} });
+  assert.equal(a.el('setSystem').value, 'OTHER');
+  assert.equal(a.calls.filter((c) => c.method === 'POST').length, 0);
+  assert.equal(a.el('settings').open, true);
+});
+
+test('late prompt from closed dialog cannot overwrite reopened settings', async () => {
+  const late = deferred(); let count = 0;
+  const a = app(() => ++count === 1 ? late.promise : { text: 'FRESH', revision: 3 });
+  a.api.openSettings();
+  a.el('settings').close('cancel');
+  a.api.openSettings(); await flush();
+  late.resolve({ text: 'OLD', revision: 1 }); await flush();
+  assert.equal(a.el('setSystem').value, 'FRESH');
+});
+
 test('startup and saving settings keep a blank chat even when history exists', async () => {
   const a = app(() => ({ chats: [{ id: 7, title: 'Old chat', updated_at: 1 }] }));
   await a.api.init();
   assert.equal(a.api.state().conv, null);
   assert.equal(a.api.state().messages.length, 0);
-  assert.equal(a.calls.length, 1);
+  assert.equal(a.calls.length, 2);
   assert.ok(a.calls[0].url.endsWith('/shared/chats'));
   const view = a.api.state().viewToken;
   a.el('settings').returnValue = 'ok';

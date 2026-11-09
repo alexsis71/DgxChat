@@ -16,6 +16,11 @@ uses
   uChatInterfaces;
 
 type
+  TSharedSystemPrompt = record
+    Text: string;
+    Revision: Int64;
+  end;
+
   /// <summary>Общие чаты на DGX (вкладка «Общие»): тот же IChatRepository, но поверх HTTP к серверу песочницы
   /// ({BaseUrl}/sandbox/shared/...). Идентификаторы диалогов в приложении смещены на SHARED_ID_BASE, файлы и сообщения
   /// лежат на сервере. Каждый вызов блокирует вызывающий поток, пока сетевой запрос идёт в отдельном потоке: на Android сетевой
@@ -38,6 +43,10 @@ type
     class function DoExecute(const ASettings: TChatSettings; const AMethod, APath, AContentType: string;
       const ABody: TBytes; ADeflated: Boolean): TCallResult; static;
     function Execute(const AMethod, APath, AContentType: string; const ABody: TBytes; ADeflated: Boolean): TCallResult;
+    class function ExecuteWithSettings(const ASettings: TChatSettings; const AMethod, APath, AContentType: string;
+      const ABody: TBytes; ADeflated: Boolean): TCallResult; static;
+    class function PromptRequest(const ASettings: TChatSettings; AWrite: Boolean; const AText: string;
+      ARevision: Int64): TSharedSystemPrompt; static;
     procedure CheckReply(const AReply: TCallResult);
     function CallJson(const AMethod, APath: string; ABody: TJSONObject = nil): TJSONObject;
     procedure Post(const APath: string; ABody: TJSONObject = nil);
@@ -46,6 +55,9 @@ type
     procedure PostRevised(AConversationId: Int64; const APath: string; ABody: TJSONObject);
     class function ParseMessage(AItem: TJSONObject): TChatMessage; static;
   public
+    class function ReadSystemPrompt(const ASettings: TChatSettings): TSharedSystemPrompt; static;
+    class function WriteSystemPrompt(const ASettings: TChatSettings; const AText: string;
+      AExpectedRevision: Int64): TSharedSystemPrompt; static;
     constructor Create(const ASettingsStore: ISettingsStore);
     destructor Destroy; override;
     function ListConversations: TArray<TConversationInfo>;
@@ -139,6 +151,8 @@ begin
   try
     LHttp.ConnectionTimeout := CONNECT_TIMEOUT_MS;
     LHttp.ResponseTimeout := RESPONSE_TIMEOUT_MS;
+    if APath = '/shared/settings/system-prompt' then
+      LHttp.ResponseTimeout := 15000;
     LHttp.HandleRedirects := False;
     if AMethod = 'GET' then
       LReply := LHttp.Get(LUrl, LResponse, LHeaders)
@@ -159,12 +173,18 @@ end;
 
 function TSharedChatRepository.Execute(const AMethod, APath, AContentType: string; const ABody: TBytes;
   ADeflated: Boolean): TCallResult;
+begin
+  Result := ExecuteWithSettings(FSettingsStore.Load, AMethod, APath, AContentType, ABody, ADeflated);
+end;
+
+class function TSharedChatRepository.ExecuteWithSettings(const ASettings: TChatSettings;
+  const AMethod, APath, AContentType: string; const ABody: TBytes; ADeflated: Boolean): TCallResult;
 var
   LSettings: TChatSettings;
   LThread: TThread;
   LResult: TCallResult;
 begin
-  LSettings := FSettingsStore.Load;
+  LSettings := ASettings;
   LResult := Default(TCallResult);
   LThread := TThread.CreateAnonymousThread(
     procedure
@@ -187,6 +207,64 @@ begin
     LThread.Free;
   end;
   Result := LResult;
+end;
+
+class function TSharedChatRepository.PromptRequest(const ASettings: TChatSettings; AWrite: Boolean;
+  const AText: string; ARevision: Int64): TSharedSystemPrompt;
+var
+  LReply: TCallResult;
+  LBody: TJSONObject;
+  LJson: TJSONValue;
+  LBytes: TBytes;
+  LMethod, LError: string;
+begin
+  LMethod := 'GET';
+  LBytes := nil;
+  if AWrite then
+  begin
+    LMethod := 'POST';
+    LBody := TJSONObject.Create;
+    try
+      LBody.AddPair('text', AText);
+      LBody.AddPair('expected_revision', TJSONNumber.Create(ARevision));
+      LBytes := TEncoding.UTF8.GetBytes(LBody.ToJSON);
+    finally
+      LBody.Free;
+    end;
+  end;
+  LReply := ExecuteWithSettings(ASettings, LMethod, '/shared/settings/system-prompt',
+    'application/json; charset=utf-8', LBytes, False);
+  if LReply.Error <> '' then
+    raise EChatNetworkException.Create('Не удалось загрузить общий системный промпт: ' + LReply.Error);
+  LJson := TJSONObject.ParseJSONValue(TEncoding.UTF8.GetString(LReply.Body));
+  try
+    if LReply.Status <> 200 then
+    begin
+      LError := 'Ошибка системного промпта (HTTP ' + IntToStr(LReply.Status) + ')';
+      if LJson is TJSONObject then
+        (LJson as TJSONObject).TryGetValue<string>('error', LError);
+      raise EChatHttpException.Create(LReply.Status, LError);
+    end;
+    Result := Default(TSharedSystemPrompt);
+    if not (LJson is TJSONObject) then
+      raise EChatException.Create('Некорректный ответ сервера системного промпта');
+    if not (LJson as TJSONObject).TryGetValue<string>('text', Result.Text) or
+       not (LJson as TJSONObject).TryGetValue<Int64>('revision', Result.Revision) then
+      raise EChatException.Create('В ответе нет текста или версии системного промпта');
+  finally
+    LJson.Free;
+  end;
+end;
+
+class function TSharedChatRepository.ReadSystemPrompt(const ASettings: TChatSettings): TSharedSystemPrompt;
+begin
+  Result := PromptRequest(ASettings, False, '', 0);
+end;
+
+class function TSharedChatRepository.WriteSystemPrompt(const ASettings: TChatSettings; const AText: string;
+  AExpectedRevision: Int64): TSharedSystemPrompt;
+begin
+  Result := PromptRequest(ASettings, True, AText, AExpectedRevision);
 end;
 
 procedure TSharedChatRepository.CheckReply(const AReply: TCallResult);

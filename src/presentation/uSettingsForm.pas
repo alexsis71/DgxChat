@@ -17,7 +17,8 @@ uses
   FMX.Memo,
   FMX.Memo.Types,
   FMX.ScrollBox,
-  uChatModels;
+  uChatModels,
+  uSharedChatRepository;
 
 type
   TfrmSettings = class(TForm)
@@ -40,6 +41,9 @@ type
     FFieldCount: Integer;
     FScroll: TVertScrollBox;
     FOriginal: TChatSettings;
+    FPromptTarget: TChatSettings;
+    FPromptRevision: Int64;
+    procedure ReloadPromptClick(Sender: TObject);
     procedure BackClick(Sender: TObject);
     procedure SaveClick(Sender: TObject);
     procedure FormResized(Sender: TObject);
@@ -75,7 +79,7 @@ resourcestring
   SUserHint = 'Логин (пусто, если вход по API-ключу)';
   SPasswordHint = 'Пароль или API-ключ';
   SModelHint = 'Модель (пусто = первая с сервера)';
-  SSystemHint = 'Системный промпт (необязательно)';
+  SSystemHint = 'Общий системный промпт (на сервере)';
   SSave = 'Сохранить';
   SSearchToggle = 'Поиск в интернете';
   SCodeToggle = 'Выполнение кода (Python)';
@@ -86,6 +90,8 @@ resourcestring
 { TfrmSettings }
 
 constructor TfrmSettings.Create(AOwner: TComponent);
+var
+  LReload: TRectangle;
 begin
   inherited Create(AOwner);
   Caption := SCaption;
@@ -111,6 +117,13 @@ begin
   FPassword := AddField(SPasswordHint, True);
   FModel := AddField(SModelHint, False);
   FSystemPrompt := AddMemo(SSystemHint, SYSTEM_PROMPT_HEIGHT);
+  FPromptRevision := -1;
+  LReload := CreateButton(FScroll, 'Загрузить с сервера (заменить текст)', clrPanel2, clrAccent2, ReloadPromptClick);
+  Inc(FFieldCount);
+  LReload.Align := TAlignLayout.Top;
+  LReload.Position.Y := 100 + FFieldCount;
+  LReload.Height := 44;
+  LReload.Margins.Rect := TRectF.Create(12, 12, 12, 0);
   FSearchToggle := AddToggle(SearchToggleClick);
   FCodeToggle := AddToggle(CodeToggleClick);
 
@@ -200,6 +213,8 @@ end;
 procedure TfrmSettings.SaveClick(Sender: TObject);
 var
   LSize: string;
+  LSettings: TChatSettings;
+  LPrompt: TSharedSystemPrompt;
 begin
   // Размер проверяем до закрытия окна: ошибку иначе увидели бы только при первой генерации
   if not TryNormalizeImageSize(FImageSize.Text, LSize) then
@@ -208,7 +223,43 @@ begin
     FImageSize.SetFocus;
     Exit;
   end;
-  ModalResult := mrOk;
+  LSettings := GetSettings;
+  try
+    if (FPromptRevision < 0) or (LSettings.BaseUrl <> FPromptTarget.BaseUrl) or
+       (LSettings.UserName <> FPromptTarget.UserName) or (LSettings.Password <> FPromptTarget.Password) then
+    begin
+      ReloadPromptClick(nil);
+      if FPromptRevision >= 0 then
+        ShowMessage('Загружен промпт выбранного сервера. Проверьте текст и нажмите «Сохранить» ещё раз.');
+      Exit;
+    end;
+    LPrompt := TSharedChatRepository.WriteSystemPrompt(LSettings, LSettings.SystemPrompt, FPromptRevision);
+    FPromptRevision := LPrompt.Revision;
+    FSystemPrompt.Text := LPrompt.Text;
+    ModalResult := mrOk;
+  except
+    on E: Exception do ShowMessage(E.Message);
+  end;
+end;
+
+procedure TfrmSettings.ReloadPromptClick(Sender: TObject);
+var
+  LTarget: TChatSettings;
+  LPrompt: TSharedSystemPrompt;
+begin
+  try
+    LTarget := GetSettings;
+    LPrompt := TSharedChatRepository.ReadSystemPrompt(LTarget);
+    FPromptTarget := LTarget;
+    FPromptRevision := LPrompt.Revision;
+    FSystemPrompt.Text := LPrompt.Text;
+  except
+    on E: Exception do
+    begin
+      FPromptRevision := -1;
+      ShowMessage(E.Message);
+    end;
+  end;
 end;
 
 function TfrmSettings.GetSettings: TChatSettings;
@@ -221,7 +272,7 @@ begin
   Result.Password := FPassword.Text;
   Result.ModelName := Trim(FModel.Text);
   // переводы строк приводим к одному виду: на Windows поле отдаёт CRLF
-  Result.SystemPrompt := Trim(FSystemPrompt.Text.Replace(#13#10, #10).Replace(#13, #10));
+  Result.SystemPrompt := FSystemPrompt.Text.Replace(#13#10, #10).Replace(#13, #10);
   Result.SearchEnabled := FSearchOn;
   Result.CodeEnabled := FCodeOn;
 end;
@@ -239,6 +290,7 @@ begin
   FSearchOn := AValue.SearchEnabled;
   FCodeOn := AValue.CodeEnabled;
   UpdateToggles;
+  ReloadPromptClick(nil);
 end;
 
 end.

@@ -250,6 +250,7 @@ uses
   uImageGeneration,
   uSdImageClient,
   uSandboxClient,
+  uSharedChatRepository,
   uPageClient,
   uPdfClient,
   uImageVision;
@@ -1877,6 +1878,10 @@ begin
     for LImagePart in SplitImages(AImage) do
       ValidateChatImage(LImagePart);
     LSettings := FSettingsStore.Load;
+    // Сервер — единственный источник промпта, в том числе для локальных чатов.
+    // Снимок берём до записи вопроса в историю; при ошибке не отправляем устаревшую копию.
+    LSettings.SystemPrompt := TSharedChatRepository.ReadSystemPrompt(LSettings).Text;
+    FSettingsStore.Save(LSettings);
     // Уровень размышлений только для этого запроса; сохранённая настройка не меняется
     if AThinkingOverride <> '' then
       LSettings.ThinkingLevel := AThinkingOverride;
@@ -2000,7 +2005,7 @@ begin
   // Картинки прошлых ответов (показанные через show_image, графики) возвращаются модели: в истории от них остались файлы
   if LSearchOn or LCodeOn then
     LMessages := WithShownImages(LMessages);
-  LSystemPrompt := Trim(FSettingsStore.Load.SystemPrompt);
+  LSystemPrompt := LSettings.SystemPrompt;
   // Без явной подсказки модель по 3 раза перефразирует один и тот же запрос, а без даты ищет вслепую.
   if FSettingsStore.Load.SearchEnabled then
     LSystemPrompt := Trim(LSystemPrompt + sLineBreak + sLineBreak + Format(SSearchGuide, [TodayRussian]));

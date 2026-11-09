@@ -361,6 +361,7 @@ class Orchestrator:
         self.image_service = image_service
         self.status_provider = status_provider
         self.system_prompt = system_prompt
+        self.store.initialize_system_prompt(system_prompt)
         self.model = model
         self._model_cache = ""
         self.jobs = {}
@@ -451,7 +452,8 @@ class Orchestrator:
             job.image_size = default_size
             self.jobs[job.id] = job
             self.by_chat[chat_id] = job.id
-        request = {"text": text.strip(), "images": images, "retry": retry, "thinking": thinking, "system": system,
+        request = {"text": text.strip(), "images": images, "retry": retry, "thinking": thinking,
+                   "server_system": self.store.system_prompt()["text"], "system": system,
                    "client_id": client_id or (job.id + "u"), "model": data.get("model") if isinstance(data.get("model"), str) else "",
                    "tools": tools, "network": data.get("network") is not False, "files": files, "continue": cont,
                    "auto_title": data.get("auto_title") is True, "image_size": default_size}
@@ -719,7 +721,8 @@ class Orchestrator:
         return note
 
     def _api_messages(self, rows, request):
-        system = request["system"] if request["system"] is not None else self.system_prompt
+        # Legacy clients may still send 'system'; the shared server value is authoritative.
+        system = request["server_system"] if "server_system" in request else self.store.system_prompt()["text"]
         system = (system or "").strip()
         note = self._skills_note(rows)
         if note:

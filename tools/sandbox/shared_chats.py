@@ -72,6 +72,12 @@ CREATE TABLE IF NOT EXISTS files (
 );
 CREATE INDEX IF NOT EXISTS files_chat ON files (chat_id, message_id);
 CREATE INDEX IF NOT EXISTS files_sha ON files (sha256);
+CREATE TABLE IF NOT EXISTS system_prompt (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    text TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
 """
 
 
@@ -131,6 +137,40 @@ class SharedStore:
         if row is None:
             raise ApiError(404, "chat not found")
         return row
+
+    def initialize_system_prompt(self, text=""):
+        """Seed once; a restart must preserve even an explicitly cleared prompt."""
+        with self.lock:
+            self.db.execute("INSERT OR IGNORE INTO system_prompt VALUES (1, ?, 0, ?)", (text, self._now()))
+
+    def system_prompt(self):
+        with self.lock:
+            row = self.db.execute("SELECT text, revision, updated_at FROM system_prompt WHERE singleton = 1").fetchone()
+            return dict(row) if row else {"text": "", "revision": 0, "updated_at": 0}
+
+    def set_system_prompt(self, text, expected_revision):
+        if not isinstance(text, str) or type(expected_revision) is not int or expected_revision < 0:
+            raise ApiError(400, "text and non-negative expected_revision required")
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+        if len(text.encode("utf-8")) > 65536 or "\0" in text:
+            raise ApiError(400, "system prompt exceeds 64 KiB or contains NUL")
+        with self.lock:
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                current = self.system_prompt()
+                # A retried successful save is harmless even if its revision is now stale.
+                if text == current["text"]:
+                    self.initialize_system_prompt(text)
+                else:
+                    if current["revision"] != expected_revision:
+                        raise ApiError(409, "Системный промпт изменён другим клиентом. Загрузите серверную версию и повторите правку.")
+                    self.db.execute("INSERT OR REPLACE INTO system_prompt VALUES (1, ?, ?, ?)",
+                                    (text, current["revision"] + 1, self._now()))
+                self.db.execute("COMMIT")
+            except BaseException:
+                self.db.execute("ROLLBACK")
+                raise
+            return self.system_prompt()
 
     def _last_seq(self, chat_id):
         return self.db.execute("SELECT COALESCE(MAX(seq), 0) FROM messages WHERE chat_id = ?", (chat_id,)).fetchone()[0]
@@ -620,6 +660,8 @@ class SharedApi:
 
     def get(self, path, query):
         parts = self._parts(path)
+        if parts == ["settings", "system-prompt"]:
+            return 200, self.store.system_prompt()
         if parts == ["skills"]:
             return 200, self.store.list_skills()
         if len(parts) == 2 and parts[0] == "skills":
@@ -648,6 +690,10 @@ class SharedApi:
         parts = self._parts(path)
         if not isinstance(data, dict):
             raise ApiError(400, "bad body")
+        if parts == ["settings", "system-prompt"]:
+            if set(data) != {"text", "expected_revision"}:
+                raise ApiError(400, "text and expected_revision required")
+            return 200, self.store.set_system_prompt(data["text"], data["expected_revision"])
         if len(parts) == 2 and parts[0] == "skills":
             return 200, self.store.put_skill(parts[1], data.get("description"), data.get("body"), data.get("overwrite") is True)
         if len(parts) == 3 and parts[0] == "skills" and parts[2] == "delete":
