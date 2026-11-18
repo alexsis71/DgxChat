@@ -47,6 +47,7 @@
 - [OPERATIONS.md](OPERATIONS.md): схема инфраструктуры, маршруты Caddy, сервисы на DGX, сборка и установка, тесты, разбор неисправностей.
 - [CAMERA_VISION.md](CAMERA_VISION.md): фото и распознавание.
 - [IMAGE_GENERATION.md](IMAGE_GENERATION.md): генерация и правка картинок.
+- [DGX_WORKING_PROFILE.md](DGX_WORKING_PROFILE.md) — рабочий профиль Qwen и sd-server, лимиты и результаты совместного нагрузочного теста.
 - [ORCHESTRATOR.md](ORCHESTRATOR.md): оркестратор ответов на DGX: задачи с возобновляемым чтением событий, основа для веб-клиента.
 - [SKILLS.md](SKILLS.md): скиллы, вызов `/имя`, сохранение из диалога, хранение на DGX.
 - [SHARED_CHATS.md](SHARED_CHATS.md): общие чаты на DGX, копирование, хранилище и резервная копия.
