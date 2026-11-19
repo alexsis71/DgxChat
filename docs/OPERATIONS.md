@@ -4,19 +4,19 @@
 
 ```
 телефон / ПК (DGX Chat)
-   │  HTTPS :8002, Authorization: Bearer <ключ API>
+   │  HTTPS :443 или :8002, Authorization: Bearer <ключ API>
    ▼
-роутер → Synology NAS: Caddy (TLS, сертификат DSM)           ds888.dscloud.me:8002
+роутер → Synology NAS: прокси DSM / Caddy (TLS)              ds888.dscloud.me
    │  OpenVPN (адрес DGX в VPN закреплён: 10.8.0.10)
    ▼
 DGX
-   :8002  vLLM, контейнер qwen38-flash-v030 (чат)
+   :8002  vLLM, контейнер qwen38-fp4local (чат)
    :8888  SearXNG, docker (поиск)
-   :8010  sd-server, контейнер qwen-image-sd (картинки)
+   :8010  API изображений, контейнер qwen-image-sd (адаптер ComfyUI)
    :8020  sandbox_server.py, пользовательский сервис systemd (код и PDF), только на адресе VPN и с токеном
 ```
 
-Порты 443 и 8787 на NAS заняты другим проектом и не затрагиваются.
+DgxChat опубликован на 443 и 8002. Порт 8787 для этого маршрута не используется.
 
 **Адрес DGX.** С 2026-10-26 DGX подключён Ethernet'ом к оптике 500 Мбит/с в одну локальную сеть с NAS (`192.168.1.70`, шлюз `192.168.1.254`, тот же внешний адрес); раньше он выходил в интернет через 4G-роутер (`10.0.0.231`). Все обращения к DGX идут по адресу в OpenVPN **`10.8.0.10`** (закреплён за DGX на VPN Server): upstream всех маршрутов Caddy
 (`:8002` модель, `:8010` картинки, `:8020` песочница, `:8888` поиск), сервер песочницы (`--host 10.8.0.10`), правила `ufw`, скрипты и проверки.
@@ -30,16 +30,15 @@ SSH: `ssh dgx-sl` (в `~/.ssh/config` `HostName 10.8.0.10`), поэтому ПК
 |---|---|---|
 | `/llm/v1/*` | vLLM `10.8.0.10:8002` | `GET /v1/models`, `POST /v1/chat/completions` и `/v1/completions` (тело до 8 МБ) |
 | `/llm/search` | SearXNG `:8888` | только `GET` |
-| `/llm/images/*` | sd-server `:8010` | чтение `capabilities`, `jobs/*`, `POST img_gen` и генерации OpenAI (тело до 32 МБ) |
+| `/llm/images/*` | API изображений `:8010` | чтение `capabilities`, `jobs/*`, `POST img_gen` и генерации OpenAI (тело до 32 МБ) |
 | `/llm/sandbox/*` | песочница `:8020` | `POST /run` (код и bash; тело до 32 МБ; ждёт ответ до 85 с), `PUT /files/<sha256>` (файл в кэш, до 32 МБ), `/fetch` (чтение страницы), `/image` (картинка со страницы), `/screenshot` (снимок страницы), `/pdf/extract` (с OCR сканов), `/pdf/create`; Caddy подставляет токен песочницы. Маршруты добавляет и правит `tools/sandbox/caddy-update-files-route.sh`, эталон — [docs/sandbox/Caddy-snippet.txt](sandbox/Caddy-snippet.txt) |
 | `/llm/chat/v1/*`, `/llm/*` | веб-чат | Basic Auth |
 
 Для всех маршрутов приложения проверяется один Bearer-ключ из файла `dgx-api-key`; ключ дальше NAS не пересылается.
 Секреты на NAS (каталог `secrets`, не читается обычным пользователем): `dgx-api-key`, `dgx-sandbox-token`; оба без перевода строки в конце.
 
-Известный пробел: боевой маршрут картинок не пропускает `POST /sdcpp/v1/jobs/{id}/cancel`, поэтому серверная отмена задачи
-из приложения получает 404 и молча игнорируется (локальный «Стоп» работает). Чтобы отмена доходила, добавьте этот путь в список
-разрешённых `POST` у сниппета `(dgx_images)`.
+Управляемый маршрут `/llm/sandbox/services/images/api/…` передаёт запросы отмены серверу изображений. Прямой боевой маршрут
+`/llm/images/…` возвращает 404 на `POST /sdcpp/v1/jobs/{id}/cancel`. У клиентов с прямым URL срабатывает локальный «Стоп».
 
 ### Сервисы на DGX
 
@@ -47,7 +46,7 @@ SSH: `ssh dgx-sl` (в `~/.ssh/config` `HostName 10.8.0.10`), поэтому ПК
 |---|---|
 | vLLM (чат) | с 2026-10-20 контейнер `qwen38-fp4local` (nvidia/Qwen3.8-Flash-Next-FP4-Local на `eugr/spark-vllm-b12x`, порт 8002, имя модели `qwen3.8-flash-next`, `restart unless-stopped`); запуск — `PORT=8002 SERVED=qwen3.8-flash-next RESTART=unless-stopped bash tools/dgx/run-qwen38-fp4local.sh`. Прежний `qwen38-flash-v030` остановлен и оставлен для отката: `docker rm -f qwen38-fp4local && docker start qwen38-flash-v030` |
 | SearXNG | `~/searxng`, docker compose ([docs/searxng/](searxng/)) |
-| sd-server | контейнер `qwen-image-sd`, автозапуск |
+| Генерация изображений | Контейнер `qwen-image-sd`, ComfyUI с автозапуском `unless-stopped`; резерв `qwen-image-q8-fallback`. [Проверка и переключение](IMAGE_GENERATION.md#откат-и-возврат) |
 | Репозитории в песочнице (`/repos`, только чтение) | drop-in `~/.config/systemd/user/dgx-sandbox.service.d/repos.conf` (`DGX_SANDBOX_REPOS_DIR=%h/repos`); каталог `~/repos` — копии ваших репозиториев (`git clone --local …`); подробности в [CODE_SANDBOX.md](CODE_SANDBOX.md#репозитории-пользователя-repos) |
 | Песочница кода | `~/.config/systemd/user/dgx-sandbox.service` (`systemctl --user …`); после перезагрузки стартует благодаря `loginctl enable-linger` |
 | Сетевые правила песочницы | системный юнит `dgx-sandbox-network.service`, ставится `sudo sh tools/sandbox/systemd/install-network-autostart.sh` |

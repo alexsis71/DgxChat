@@ -21,7 +21,7 @@ shared        uChatSettingsStore, uChatAuth, uChatVision, uImageGeneration, uIma
 | `uMarkdown` | Разбор markdown в простой текст и список оформленных фрагментов; длинный код (больше экрана) заменяет заметкой и собирает в файл; без FMX, тестируется отдельно |
 | `uChatService` | Хранит текущий диалог, пишет в репозиторий, запускает запросы в фоне, крутит цикл инструментов, согласует интернет для кода |
 | `uOpenAiChatClient` | Потоковый запрос `/v1/chat/completions` (SSE), `tools`, `reasoning_effort`, usage, ошибки |
-| `uSdImageClient` + `uImageGeneration` | Асинхронные задачи sd-server: capabilities, `img_gen`, опрос, отмена, проверка результата |
+| `uSdImageClient` + `uImageGeneration` | Асинхронный API изображений DGX: capabilities, `img_gen`, опрос, отмена, проверка результата |
 | `uSandboxClient`, `uPdfClient` | Запуск кода и команд bash, загрузка файлов по хешу, чтение (с OCR сканов) и создание PDF на DGX |
 | `uPageClient` | Чтение страниц (`fetch_url`), картинки со страниц (`show_image`), снимки страниц (`screenshot_url`): всё через сервер песочницы |
 | `uTransferCodec` | sha256 и сжатие (zlib/deflate) для передачи файлов; какие имена стоит сжимать |
@@ -66,7 +66,7 @@ shared        uChatSettingsStore, uChatAuth, uChatVision, uImageGeneration, uIma
 | `screenshot_url` | включён «Поиск» | 3 снимка; страница режется на части по 1600 px, нужную часть модель просит параметром `part` |
 | `create_pdf` | всегда | 1 PDF |
 
-Команда `/image` обходит модель и сразу вызывает sd-server.
+Команда `/image` обходит языковую модель и обращается к [API изображений DGX](IMAGE_GENERATION.md). Адаптер запускает workflow ComfyUI и переводит его состояние в формат `/sdcpp/v1`.
 
 ### Файлы диалога
 

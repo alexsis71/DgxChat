@@ -8,7 +8,7 @@
 ## Включение
 
 Drop-in [dgx-sandbox-orchestrator.conf](../tools/sandbox/systemd/dgx-sandbox-orchestrator.conf) задаёт `DGX_SANDBOX_LLM_URL` (сервер модели),
-`DGX_SANDBOX_SD_URL` (sd-server) и `DGX_SANDBOX_SEARX_URL` (SearXNG, JSON включён; без него нет `web_search`). Необязательно: `DGX_SANDBOX_LLM_KEY_FILE`, `DGX_SANDBOX_SYSTEM_PROMPT_FILE`. `GET /health` показывает
+`DGX_SANDBOX_SD_URL` ([API изображений DGX](IMAGE_GENERATION.md), `http://127.0.0.1:8010`) и `DGX_SANDBOX_SEARX_URL` (SearXNG, JSON включён; без него нет `web_search`). Необязательно: `DGX_SANDBOX_LLM_KEY_FILE`, `DGX_SANDBOX_SYSTEM_PROMPT_FILE`. `GET /health` показывает
 `"orchestrator": true`. Маршруты идут под префиксом `/shared/`, поэтому настройки Caddy не меняются.
 
 ## API (все маршруты с токеном песочницы)
@@ -33,7 +33,7 @@ Drop-in [dgx-sandbox-orchestrator.conf](../tools/sandbox/systemd/dgx-sandbox-orc
 ## Что умеет
 
 * Поток текста и размышлений модели, vision (все изображения последнего вопроса с ними), повтор ответа.
-* `/image [--png] [ШxВ] описание` напрямую в sd-server (с превью шагов и отменой) и инструмент `generate_image` для модели; фото вопроса служит образцом.
+* `/image [--png] [ШxВ] описание` через API изображений DGX (прогресс по шагам и отмена, превью зависит от профиля) и инструмент `generate_image` для модели; фото вопроса служит образцом.
 * Скиллы: `/имя` подмешивает текст скилла (до трёх, новые первыми), инструмент `save_skill` сохраняет новый.
 * Обрыв потока модели: начало ответа сохраняется, в событиях `error` и `done` со `state: error`.
 * Инструменты ([orch_tools.py](../tools/sandbox/orch_tools.py)) те же, что у приложения, и с теми же лимитами на ответ (до 16 кругов «модель → инструменты»):
