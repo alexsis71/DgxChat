@@ -1,0 +1,12 @@
+# Separate browser runtime: the code sandbox image and approved per-chat pip environments stay unchanged.
+ARG BASE=dgx-sandbox:latest
+FROM ${BASE}
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/playwright-browsers
+RUN chmod 1777 /work/.tmp \
+    && python -m venv --system-site-packages /opt/playwright-venv \
+    && /opt/playwright-venv/bin/pip install --no-cache-dir 'playwright==1.64.1' \
+    && /opt/playwright-venv/bin/playwright install --with-deps --only-shell chromium \
+    && chmod -R a+rX /opt/playwright-browsers
+COPY worker/ /opt/sandbox/
+RUN chmod 755 /opt/sandbox/entrypoint.sh
+COPY browser_request.py /opt/sandbox/browser_request.py

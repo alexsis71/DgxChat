@@ -2,6 +2,7 @@
 import hashlib
 import ipaddress
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -102,7 +103,12 @@ class PipEnvironments:
         if enabled:
             if Requirement is None:
                 raise ValueError("--allow-pip requires python3-packaging")
-            network_policy()
+            try:
+                network_policy()
+            except ApiError as error:
+                # Optional pip egress must not prevent the entire sandbox from starting.
+                # create() rechecks the policy for every plan, including after recovery.
+                logging.getLogger(__name__).warning('pip network policy unavailable at startup: %s', error.message)
             for path in self.root.glob("plans/*/state.json"):
                 try:
                     job = json.loads(path.read_text())
@@ -273,7 +279,7 @@ class PipEnvironments:
                "--memory", "1g", "--memory-swap", "1g", "--cpus", "1", "--pids-limit", "64", "--read-only",
                "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--user",
                "%d:%d" % (getattr(os, "getuid", lambda: 65534)(), getattr(os, "getgid", lambda: 65534)()),
-               "--tmpfs", "/work:rw,size=128m,mode=1777", "--workdir", "/work", "-e", "HOME=/work", "-e", "TMPDIR=/work",
+               "--tmpfs", "/work:rw,size=512m,mode=1777", "--workdir", "/work", "-e", "HOME=/work", "-e", "TMPDIR=/work",
                "-v", str(folder) + ":/stage:rw"]
         for host, addresses in (hosts or {}).items():
             cmd += ["--add-host", host + ":" + addresses[0]]

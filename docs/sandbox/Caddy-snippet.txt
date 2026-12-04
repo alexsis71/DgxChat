@@ -31,7 +31,7 @@
 			max_size 32MB
 		}
 		reverse_proxy 10.8.0.10:8020 {
-			header_up Authorization "Bearer {file./var/packages/caddy/var/secrets/dgx-sandbox-token}"
+			header_up Authorization "Bearer {http.vars.dgx_sandbox_token}"
 			transport http {
 				dial_timeout 5s
 				response_header_timeout 45s
@@ -71,7 +71,7 @@
 			max_size 32MB
 		}
 		reverse_proxy 10.8.0.10:8020 {
-			header_up Authorization "Bearer {file./var/packages/caddy/var/secrets/dgx-sandbox-token}"
+			header_up Authorization "Bearer {http.vars.dgx_sandbox_token}"
 			transport http {
 				dial_timeout 5s
 				response_header_timeout 85s
@@ -83,7 +83,7 @@
 			max_size 12MB
 		}
 		reverse_proxy 10.8.0.10:8020 {
-			header_up Authorization "Bearer {file./var/packages/caddy/var/secrets/dgx-sandbox-token}"
+			header_up Authorization "Bearer {http.vars.dgx_sandbox_token}"
 			transport http {
 				dial_timeout 5s
 				response_header_timeout 65s
@@ -95,7 +95,7 @@
 			max_size 256KB
 		}
 		reverse_proxy 10.8.0.10:8020 {
-			header_up Authorization "Bearer {file./var/packages/caddy/var/secrets/dgx-sandbox-token}"
+			header_up Authorization "Bearer {http.vars.dgx_sandbox_token}"
 			transport http {
 				dial_timeout 5s
 				response_header_timeout 65s
@@ -107,7 +107,7 @@
 			max_size 8KB
 		}
 		reverse_proxy 10.8.0.10:8020 {
-			header_up Authorization "Bearer {file./var/packages/caddy/var/secrets/dgx-sandbox-token}"
+			header_up Authorization "Bearer {http.vars.dgx_sandbox_token}"
 			transport http {
 				dial_timeout 5s
 				response_header_timeout 40s
@@ -119,7 +119,7 @@
 			max_size 8KB
 		}
 		reverse_proxy 10.8.0.10:8020 {
-			header_up Authorization "Bearer {file./var/packages/caddy/var/secrets/dgx-sandbox-token}"
+			header_up Authorization "Bearer {http.vars.dgx_sandbox_token}"
 			transport http {
 				dial_timeout 5s
 				response_header_timeout 60s
@@ -131,7 +131,7 @@
 			max_size 32MB
 		}
 		reverse_proxy 10.8.0.10:8020 {
-			header_up Authorization "Bearer {file./var/packages/caddy/var/secrets/dgx-sandbox-token}"
+			header_up Authorization "Bearer {http.vars.dgx_sandbox_token}"
 			transport http {
 				dial_timeout 5s
 				response_header_timeout 300s
@@ -143,10 +143,23 @@
 			max_size 8KB
 		}
 		reverse_proxy 10.8.0.10:8020 {
-			header_up Authorization "Bearer {file./var/packages/caddy/var/secrets/dgx-sandbox-token}"
+			header_up Authorization "Bearer {http.vars.dgx_sandbox_token}"
 			transport http {
 				dial_timeout 5s
 				response_header_timeout 70s
+			}
+		}
+	}
+	@sbx_shared path /shared/*
+	handle @sbx_shared {
+		request_body {
+			max_size 100MB
+		}
+		reverse_proxy 10.8.0.10:8020 {
+			header_up Authorization "Bearer {http.vars.dgx_sandbox_token}"
+			transport http {
+				dial_timeout 5s
+				response_header_timeout 120s
 			}
 		}
 	}
@@ -159,6 +172,7 @@
 handle /llm/sandbox/* {
 	@authorized header Authorization "Bearer {file./var/packages/caddy/var/secrets/dgx-api-key}"
 	handle @authorized {
+		vars dgx_sandbox_token {file./var/packages/caddy/var/secrets/dgx-sandbox-token}
 		uri strip_prefix /llm/sandbox
 		import dgx_sandbox
 	}

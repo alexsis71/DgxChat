@@ -10,6 +10,7 @@ type
     Size: string;
     OutputFormat: string;
     ReferenceImage: string;
+    Backend: string;
   end;
 
 function ParseImageTool(const AArguments, AReference: string): TImageGenerationOptions;
@@ -84,6 +85,9 @@ begin
     if not TryNormalizeImageSize(Result.Size, Normalized) then
       raise EArgumentException.Create('Размер изображения: WIDTHxHEIGHT, стороны кратны 32, от 64 до 4096.');
     Result.Size := Normalized;
+    J.TryGetValue<string>('backend', Result.Backend);
+    if (Result.Backend <> '') and (Result.Backend <> 'q8') and (Result.Backend <> 'comfy') then
+      raise EArgumentException.Create('Генератор изображений: q8 или comfy.');
     Transparent := False;
     J.TryGetValue<Boolean>('transparent', Transparent);
     if Transparent then
@@ -104,10 +108,21 @@ begin
   Result.Prompt := ImageCommandPrompt(AText);
   Result.ReferenceImage := AReference;
   Result.OutputFormat := 'jpeg';
-  if Result.Prompt.StartsWith('--png ') then
+  while Result.Prompt.StartsWith('--') do
   begin
-    Result.OutputFormat := 'png';
-    Result.Prompt := Trim(Copy(Result.Prompt, 7, MaxInt));
+    P := Pos(' ', Result.Prompt);
+    if P = 0 then P := Length(Result.Prompt) + 1;
+    First := Copy(Result.Prompt, 1, P - 1);
+    Result.Prompt := Trim(Copy(Result.Prompt, P + 1, MaxInt));
+    if First = '--png' then
+      Result.OutputFormat := 'png'
+    else if First.StartsWith('--backend=') then
+    begin
+      Result.Backend := Copy(First, 11, MaxInt);
+      if (Result.Backend <> 'q8') and (Result.Backend <> 'comfy') then
+        raise EArgumentException.Create('Генератор изображений: q8 или comfy.');
+    end
+    else raise EArgumentException.Create('Неизвестный параметр /image: ' + First);
   end;
   P := Pos(' ', Result.Prompt);
   First := Copy(Result.Prompt, 1, P - 1);
@@ -211,6 +226,7 @@ begin
   Body := TJSONObject.Create;
   try
     Body.AddPair('prompt', AOptions.Prompt);
+    if AOptions.Backend <> '' then Body.AddPair('image_backend', AOptions.Backend);
     Body.AddPair('width', TJSONNumber.Create(W));
     Body.AddPair('height', TJSONNumber.Create(H));
     Body.AddPair('batch_count', TJSONNumber.Create(1));

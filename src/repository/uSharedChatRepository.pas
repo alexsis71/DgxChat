@@ -34,7 +34,7 @@ type
         Error: string;
       end;
   private
-    FSettingsStore: ISettingsStore;
+    FSettings: TChatSettings;
     FKeys: TDictionary<Int64, string>;
     // ревизия каждого открытого чата на момент нашего последнего чтения или записи: по ней сервер отклоняет устаревшие изменения
     FRevisions: TDictionary<Int64, Int64>;
@@ -102,7 +102,7 @@ const
 constructor TSharedChatRepository.Create(const ASettingsStore: ISettingsStore);
 begin
   inherited Create;
-  FSettingsStore := ASettingsStore;
+  FSettings := ASettingsStore.Load;
   FKeys := TDictionary<Int64, string>.Create;
   FRevisions := TDictionary<Int64, Int64>.Create;
   FLock := TCriticalSection.Create;
@@ -174,7 +174,7 @@ end;
 function TSharedChatRepository.Execute(const AMethod, APath, AContentType: string; const ABody: TBytes;
   ADeflated: Boolean): TCallResult;
 begin
-  Result := ExecuteWithSettings(FSettingsStore.Load, AMethod, APath, AContentType, ABody, ADeflated);
+  Result := ExecuteWithSettings(FSettings, AMethod, APath, AContentType, ABody, ADeflated);
 end;
 
 class function TSharedChatRepository.ExecuteWithSettings(const ASettings: TChatSettings;

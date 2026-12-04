@@ -1,0 +1,14 @@
+[Unit]
+Description=llama-swap for DGX text model containers
+After=docker.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/flock -n -F %h/model-switch/switch.lock %h/model-switch/llama-swap-v273/llama-swap -listen 127.0.0.1:8032 -config %h/model-switch/llama-swap-v273/config.yaml
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=90
+KillMode=mixed
+
+[Install]
+WantedBy=default.target

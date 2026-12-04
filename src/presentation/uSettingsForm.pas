@@ -14,6 +14,8 @@ uses
   FMX.Objects,
   FMX.Layouts,
   FMX.Edit,
+  FMX.ComboEdit,
+  FMX.ListBox,
   FMX.Memo,
   FMX.Memo.Types,
   FMX.ScrollBox,
@@ -29,9 +31,10 @@ type
     FUrl: TEdit;
     FImageUrl: TEdit;
     FImageSize: TEdit;
+    FImageBackend: TComboBox;
     FUser: TEdit;
     FPassword: TEdit;
-    FModel: TEdit;
+    FModel: TComboEdit;
     FSystemPrompt: TMemo;
     FSearchToggle: TRectangle;
     FCodeToggle: TRectangle;
@@ -78,7 +81,7 @@ resourcestring
   SUrlHint = 'Адрес, например https://host/llm';
   SUserHint = 'Логин (пусто, если вход по API-ключу)';
   SPasswordHint = 'Пароль или API-ключ';
-  SModelHint = 'Модель (пусто = первая с сервера)';
+  SModelHint = 'Модель чата (пусто = первая с сервера)';
   SSystemHint = 'Общий системный промпт (на сервере)';
   SSave = 'Сохранить';
   SSearchToggle = 'Поиск в интернете';
@@ -92,6 +95,10 @@ resourcestring
 constructor TfrmSettings.Create(AOwner: TComponent);
 var
   LReload: TRectangle;
+{$IFDEF ANDROID}
+  LIndex: Integer;
+  LItem: TListBoxItem;
+{$ENDIF}
 begin
   inherited Create(AOwner);
   Caption := SCaption;
@@ -115,7 +122,40 @@ begin
   FImageSize := AddField('Размер картинки по умолчанию, например 1024x768 (пусто = 1024x1024)', False);
   FUser := AddField(SUserHint, False);
   FPassword := AddField(SPasswordHint, True);
-  FModel := AddField(SModelHint, False);
+  FModel := TComboEdit.Create(Self);
+  FModel.Parent := FScroll;
+  FModel.Align := TAlignLayout.Top;
+  Inc(FFieldCount);
+  FModel.Position.Y := 100 + FFieldCount;
+  FModel.Height := 44;
+  FModel.Margins.Rect := TRectF.Create(12, 12, 12, 0);
+  FModel.TextPrompt := SModelHint;
+  FModel.Items.Add('qwen3.8-flash-next');
+  FModel.Items.Add('mistral-small-4');
+  FImageBackend := TComboBox.Create(Self);
+  FImageBackend.Parent := FScroll;
+  FImageBackend.Align := TAlignLayout.Top;
+  Inc(FFieldCount);
+  FImageBackend.Position.Y := 100 + FFieldCount;
+  FImageBackend.Height := 44;
+  FImageBackend.Margins.Rect := TRectF.Create(12, 12, 12, 0);
+  FImageBackend.Items.Add('Генератор: текущий профиль DGX');
+  FImageBackend.Items.Add('Генератор: стандартный (Q8_0)');
+  FImageBackend.Items.Add('Генератор: ComfyUI');
+{$IFDEF ANDROID}
+  // Светлый стиль FMX задаёт тёмный текст поверх фона формы. В закрытом
+  // TComboBox рисуется выбранный элемент, а Android-список берёт только строки.
+  FModel.StyledSettings := FModel.StyledSettings - [TStyledSetting.FontColor, TStyledSetting.Size];
+  FModel.TextSettings.FontColor := clrText;
+  FModel.Font.Size := 15;
+  for LIndex := 0 to FImageBackend.Count - 1 do
+  begin
+    LItem := FImageBackend.ListItems[LIndex];
+    LItem.StyledSettings := LItem.StyledSettings - [TStyledSetting.FontColor, TStyledSetting.Size];
+    LItem.TextSettings.FontColor := clrText;
+    LItem.Font.Size := 15;
+  end;
+{$ENDIF}
   FSystemPrompt := AddMemo(SSystemHint, SYSTEM_PROMPT_HEIGHT);
   FPromptRevision := -1;
   LReload := CreateButton(FScroll, 'Загрузить с сервера (заменить текст)', clrPanel2, clrAccent2, ReloadPromptClick);
@@ -271,6 +311,11 @@ begin
   Result.UserName := Trim(FUser.Text);
   Result.Password := FPassword.Text;
   Result.ModelName := Trim(FModel.Text);
+  Result.ImageBackend := '';
+  case FImageBackend.ItemIndex of
+    1: Result.ImageBackend := 'q8';
+    2: Result.ImageBackend := 'comfy';
+  end;
   // переводы строк приводим к одному виду: на Windows поле отдаёт CRLF
   Result.SystemPrompt := FSystemPrompt.Text.Replace(#13#10, #10).Replace(#13, #10);
   Result.SearchEnabled := FSearchOn;
@@ -286,6 +331,9 @@ begin
   FUser.Text := AValue.UserName;
   FPassword.Text := AValue.Password;
   FModel.Text := AValue.ModelName;
+  FImageBackend.ItemIndex := 0;
+  if AValue.ImageBackend = 'q8' then FImageBackend.ItemIndex := 1
+  else if AValue.ImageBackend = 'comfy' then FImageBackend.ItemIndex := 2;
   FSystemPrompt.Text := AValue.SystemPrompt;
   FSearchOn := AValue.SearchEnabled;
   FCodeOn := AValue.CodeEnabled;

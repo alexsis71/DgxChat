@@ -71,3 +71,5 @@ as-check.cmd` (PowerShell) или `bash tools/nas-check.sh` (Git Bash) ([OPERATI
 В частности, не прогонялись на устройстве: чтение PDF через системный выбор файла, сохранение снимков в галерею,
 окно подтверждения интернета для кода. Тесты Delphi (`tests/*.dpr`) нужно запускать из IDE; Python-тесты и проверки на DGX
 перечислены в [OPERATIONS.md](OPERATIONS.md#тесты).
+
+- [MEDIA_ACCOUNTS.md](MEDIA_ACCOUNTS.md) — расшифровка аудио, выбор профиля изображений, память и общие чаты по ключам.

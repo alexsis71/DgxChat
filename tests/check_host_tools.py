@@ -109,9 +109,11 @@ class HostToolsTests(unittest.TestCase):
     def test_orchestrator_starts_generates_and_releases(self):
         orch = orchestrator.Orchestrator.__new__(orchestrator.Orchestrator)
         orch.sd = self.sd
+        orch.account = ""
         orch.image_service = self.service
         job = SimpleNamespace(cancelled=False, emit=Mock(), image_size="", image="", reply="")
         self.sd.status = "completed"
+        job.image_backend = ""
         orch._generate_image(job, {"prompt": "test", "size": "", "png": False}, "")
         self.assertEqual(job.image, "aW1hZ2U=")
         self.assertEqual(self.service.active, 0)
@@ -162,6 +164,9 @@ class HostToolsTests(unittest.TestCase):
                      "MemoryMax=1G", "KillMode=control-group", "ProtectSystem=strict"):
             self.assertIn("--property=" + prop, cmd)
         self.assertEqual(cmd[-4:], ["/usr/bin/python3", "-I", "-c", "BOOT"])
+        mounts = next(arg for arg in cmd if arg.startswith('--property=TemporaryFileSystem='))
+        self.assertIn('/work:rw,size=512M,mode=1777', mounts)
+        self.assertIn('--property=ProcSubset=pid', cmd)
         for bad in ("qwen38-fp4local", "dgx-bash-../foo", "dgx-bash-" + "a" * 32 + ";id"):
             with self.assertRaises(ValueError):
                 host_bash.unit_name(bad)

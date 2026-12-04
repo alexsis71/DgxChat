@@ -30,7 +30,7 @@ def command(unit, boot):
         "MemoryMax=1G", "MemorySwapMax=0", "CPUQuota=100%", "RuntimeMaxSec=65",
         "KillMode=control-group", "TimeoutStopSec=2", "SendSIGKILL=yes",
         "TemporaryFileSystem=/run:rw,size=192M /var:ro /etc:ro /tmp:rw,size=64M "
-        "/var/tmp:rw,size=64M /work:rw,size=192M,mode=1777", "WorkingDirectory=/work",
+        "/var/tmp:rw,size=64M /work:rw,size=512M,mode=1777", "WorkingDirectory=/work",
         "InaccessiblePaths=-/root -/mnt -/media -/srv -/opt",
     ]
     cmd = ["/usr/bin/systemd-run", "--quiet", "--wait", "--pipe", "--collect",

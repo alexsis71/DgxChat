@@ -34,6 +34,7 @@ import base64
 import binascii
 import collections
 import contextlib
+import copy
 import hashlib
 import hmac
 import json
@@ -52,6 +53,8 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # shared_chats.py лежит рядом (в том числе при импорте из тестов)
+import audio_asr  # noqa: E402
+import browser_request  # noqa: E402
 import orch_tools  # noqa: E402
 import orchestrator  # noqa: E402
 import shared_chats  # noqa: E402
@@ -150,15 +153,16 @@ runner = ("import sys, os, __main__\n"
           "if os.path.isdir('/work/_site'):\n    sys.path.insert(0, '/work/_site')\n"
           "sys.path.append(os.getcwd())\n"
           "exec(compile(sys.stdin.read(), '<stdin>', 'exec'), __main__.__dict__)\n")
+tmpdir = os.path.join(root, ".tmp")
+os.makedirs(tmpdir, exist_ok=True)
 if req.get("shell"):
     # run_bash: команда для bash в том же контейнере и рабочем каталоге; stdin закрыт, чтобы команды не ждали ввода
     # корень контейнера только для чтения, а patch, mktemp, ffmpeg пишут во временные файлы: TMPDIR — скрытая папка рабочего
     # каталога (скрытые папки в результат не попадают)
-    tmpdir = os.path.join(root, ".tmp")
-    os.makedirs(tmpdir, exist_ok=True)
     proc = subprocess.run(["bash", "-c", req["code"]], stdin=subprocess.DEVNULL, env=dict(os.environ, TMPDIR=tmpdir))
 else:
-    proc = subprocess.run([sys.executable, "-I", "-c", runner], input=req["code"].encode("utf-8"))
+    proc = subprocess.run([sys.executable, "-I", "-c", runner], input=req["code"].encode("utf-8"),
+                          env=dict(os.environ, TMPDIR=tmpdir))
 code = proc.returncode if proc.returncode >= 0 else 128 - proc.returncode
 found, skipped, total, seen = [], [], 0, 0
 # Служебные файлы (корень с «_» в имени и всё внутри папок «_…») разбираем отдельно от ограниченного обхода: список present
@@ -503,9 +507,9 @@ def classify(exit_code: int, timed_out: bool, overflow: bool = False) -> str:
 
 
 class Runner:
-    def __init__(self, args):
+    def __init__(self, args, parent=None):
         self.args = args
-        self.slots = threading.BoundedSemaphore(args.concurrency)
+        self.slots = parent.slots if parent else threading.BoundedSemaphore(args.concurrency)
         self.cache = FileCache(os.path.expanduser(args.cache_dir), int(args.cache_max_gb * 1024 ** 3))
         self.pip = pip_environments.PipEnvironments(
             os.path.expanduser(args.cache_dir).rstrip("/\\") + "-python", getattr(args, "image", "dgx-sandbox:latest"), self._exec,
@@ -514,13 +518,26 @@ class Runner:
         self.sessions = SessionStore(os.path.expanduser(args.cache_dir).rstrip("/\\") + "-sessions")
         # общие чаты (вкладка «Общие» приложения): по умолчанию рядом с кэшем, в серверном режиме — --shared-dir
         shared_dir = getattr(args, "shared_dir", "") or (os.path.expanduser(args.cache_dir).rstrip("/\\") + "-shared")
+        self.account = getattr(args, "account", "")
         self.shared = shared_chats.SharedStore(os.path.expanduser(shared_dir))
         self.shared_api = shared_chats.SharedApi(self.shared)
         sd_url = getattr(args, "sd_url", "")
         image_container = getattr(args, "image_container", "")
-        self.image_service = (image_service.ImageService(image_container, orchestrator.Upstream(sd_url),
-                                                        state_file=Path(os.path.expanduser(shared_dir)) / "image-service.json")
-                              if image_container and sd_url else None)
+        self.image_service = parent.image_service if parent else None
+        if parent is None and image_container and sd_url:
+            self.image_service = image_service.ImageService(
+                image_container, orchestrator.Upstream(sd_url),
+                state_file=Path(os.path.expanduser(shared_dir)) / "image-service.json",
+                switch_script=getattr(args, "image_switch_script", None))
+        asr_url = getattr(args, "asr_url", "")
+        self.transcriber = parent.transcriber if parent else None
+        if asr_url and parent is None:
+            asr_key_file = getattr(args, "asr_key_file", "")
+            key = Path(asr_key_file).expanduser().read_text(encoding="utf-8").strip() if asr_key_file else ""
+            self.transcriber = audio_asr.Transcriber(asr_url, args.asr_container, args.asr_idle, args.asr_min_gib, key)
+            if self.image_service and args.image_min_gib:
+                self.image_service.before_start = self._image_memory_check
+        self.asr_jobs = audio_asr.Jobs(self.transcriber) if self.transcriber else None
         # оркестратор ответов (цикл «вопрос → модель → инструменты» на сервере): нужен адрес сервера модели
         self.orch = None
         self.orch_api = None
@@ -540,11 +557,19 @@ class Runner:
             searx = orch_tools.Searx(orchestrator.Upstream(searx_url)) if searx_url else None
             toolbox = orch_tools.ToolBox(self.shared, RunnerBackend(self), searx)
             self.orch = orchestrator.Orchestrator(self.shared, llm_url, sd_url, key, prompt, toolbox=toolbox,
-                                                  image_service=self.image_service, status_provider=dgx_status.collect)
+                                                  image_service=self.image_service, status_provider=dgx_status.collect,
+                                                  transcriber=self.transcriber, account=self.account)
             self.orch_api = orchestrator.OrchApi(self.orch)
         self.cache.fallback = self.shared.blob_bytes  # /run со ссылкой на файл общего чата берёт его прямо из хранилища
         self._session_locks = {}
         self._session_guard = threading.Lock()
+
+    def _image_memory_check(self):
+        threshold = self.args.image_min_gib * 1024 ** 2
+        if audio_asr.available_memory_kib() < threshold:
+            self.transcriber.stop_idle()
+            if audio_asr.available_memory_kib() < threshold:
+                raise shared_chats.ApiError(503, "Недостаточно памяти для запуска сервера изображений")
 
     # ---- низкий уровень -------------------------------------------------------------------
     def _exec(self, cmd, stdin: bytes, timeout, on_timeout=None, cwd=None,
@@ -655,7 +680,7 @@ class Runner:
                           proc.returncode, started, sinks["out"]["seen"], sinks["err"]["seen"], overflow,
                           b"".join(sinks["out"]["tail"]))
 
-    def _docker_cmd(self, tail, network, pids=64, memory=None, repos=False, package_env=None):
+    def _docker_cmd(self, tail, network, pids=64, memory=None, repos=False, package_env=None, image=None):
         a = self.args
         name = "dgxsbx-" + uuid.uuid4().hex[:12]
         memory = memory or a.memory
@@ -667,10 +692,11 @@ class Runner:
         cmd = ["docker", "run", "--rm", "-i", "--name", name,
                "--network", network, "--memory", memory, "--memory-swap", memory,
                "--cpus", str(a.cpus), "--pids-limit", str(pids), "--read-only",
-               "--tmpfs", "/work:rw,size=192m,mode=1777", "--workdir", "/work",
+               "--tmpfs", "/work:rw,size=512m,mode=1777", "--workdir", "/work",
                "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-               "--user", "65534:65534", "-e", "PYTHONDONTWRITEBYTECODE=1", "-e", "HOME=/work"] + extra + [
-               package_env["image"] if package_env else a.image] + tail
+               "--user", "65534:65534", "-e", "PYTHONDONTWRITEBYTECODE=1", "-e", "HOME=/work",
+               "-e", "TMPDIR=/work"] + extra + [
+               image or (package_env["image"] if package_env else a.image)] + tail
 
         def kill():
             try:
@@ -684,12 +710,12 @@ class Runner:
         return cmd, kill
 
     def _run_isolated(self, tail, local_tail, stdin, timeout, network, pids=64, memory=None, repos=False,
-                      package_env=None, **limits):
+                      package_env=None, image=None, **limits):
         """tail — команда внутри образа; local_tail — её аналог для --unsafe-local."""
         if self.args.unsafe_local:
             with tempfile.TemporaryDirectory() as cwd:
                 return self._exec([sys.executable, "-I"] + local_tail, stdin, timeout, cwd=cwd, **limits)
-        cmd, kill = self._docker_cmd(tail, network, pids, memory, repos, package_env)
+        cmd, kill = self._docker_cmd(tail, network, pids, memory, repos, package_env, image)
         return self._exec(cmd, stdin, timeout, kill, **limits)
 
     def network_for(self, requested: bool) -> str:
@@ -820,15 +846,15 @@ class Runner:
             self.slots.release()
 
     def worker(self, script: str, stdin: bytes, limit: int, network: str = "none",
-               timeout: float = PDF_TIMEOUT, pids: int = 64, memory=None) -> dict:
+               timeout: float = PDF_TIMEOUT, pids: int = 64, memory=None, image=None, executable="python") -> dict:
         """Запуск worker-скрипта: PDF — без сети, fetch_url.py — в сети песочницы."""
         if not self._acquire():
             return {"error": "busy"}
         try:
             # stdout держим до limit+1 байт (чтобы заметить превышение), остальное убивает процесс
             res = self._run_isolated(
-                ["python", "-I", f"{IMAGE_WORKER_DIR}/{script}"], [str(WORKER_DIR / script)],
-                stdin, timeout, network, pids=pids, memory=memory, keep_out=limit + 1, keep_err=MAX_OUTPUT_BYTES,
+                [executable, "-I", f"{IMAGE_WORKER_DIR}/{script}"], [str(WORKER_DIR / script)],
+                stdin, timeout, network, pids=pids, memory=memory, image=image, keep_out=limit + 1, keep_err=MAX_OUTPUT_BYTES,
                 kill_after=limit + 1)
             if res.timed_out:
                 return {"error": "timeout"}
@@ -864,6 +890,34 @@ class RunnerBackend:
         return self.runner.network_for(True) != "none"
 
     can_network = can_fetch
+
+    def can_browser(self):
+        return bool(getattr(self.runner.args, 'browser_image', '')) and not self.runner.args.unsafe_local
+
+    def browser(self, request, network):
+        if not self.can_browser():
+            return {'error': 'Playwright browser is not enabled on the server'}
+        if network is not True:
+            return {'error': 'Browser requires user network permission'}
+        try:
+            payload = browser_request.validate_request(request, min(self.runner.args.timeout, MAX_RUN_TIMEOUT))
+        except (ValueError, TypeError) as error:
+            return {'error': str(error)}
+        net = self.runner.network_for(True)
+        if net == 'none':
+            return {'error': 'Network access is disabled on the server'}
+        limit = min(MAX_RUN_TIMEOUT, max(self.runner.args.timeout, payload['timeout']))
+        payload['timeout'] = max(0.5, limit - 2)  # Leave time for JSON/driver shutdown within the existing outer deadline.
+        started = time.monotonic()
+        result = self.runner.worker('browser_playwright.py', json.dumps(payload, ensure_ascii=False).encode(), 32 * 1024**2,
+            network=net, timeout=limit, pids=SHOT_PIDS, memory=SHOT_MEMORY,
+            image=self.runner.args.browser_image, executable='/opt/playwright-venv/bin/python')
+        if result.get('error') == 'timeout':
+            result = {'status': 'timeout', 'timed_out': True, 'exit_code': -1,
+                      'stdout': '', 'stderr': 'Browser exceeded its total time budget', 'files': []}
+        if not result.get('error'):
+            result.update(network=True, execution='browser', duration_ms=round((time.monotonic()-started)*1000))
+        return result
 
     def can_pip(self):
         return self.runner.pip.enabled
@@ -922,16 +976,63 @@ def load_token(token_file):
     return os.environ.get("DGX_SANDBOX_TOKEN", "").strip()
 
 
-def make_handler(runner: Runner, token: str = ""):
+def load_accounts(path):
+    """Proxy credentials are distinct from public API keys and from each other."""
+    if not path:
+        return {}
+    try:
+        users = json.loads(Path(path).expanduser().read_text(encoding="utf-8"))
+        if not isinstance(users, dict) or not 1 <= len(users) <= 64:
+            raise ValueError
+        tokens = set()
+        for name, token in users.items():
+            if (not re.fullmatch(r"[a-z][a-z0-9_-]{0,39}", name)
+                    or not isinstance(token, str) or not re.fullmatch(r"[!-~]{24,256}", token)
+                    or token in tokens):
+                raise ValueError
+            tokens.add(token)
+        return users
+    except (OSError, ValueError):
+        raise SystemExit("Invalid sandbox accounts file") from None
+
+
+class AccountRunners:
+    def __init__(self, root, accounts, legacy=""):
+        self.root = root
+        self.tokens = {name: ("Bearer " + token).encode() for name, token in accounts.items()}
+        self.runners = {legacy: root} if legacy else {}
+        self.lock = threading.Lock()
+
+    def resolve(self, token):
+        account = None
+        for name, expected in self.tokens.items():
+            if hmac.compare_digest(token, expected):
+                account = name
+        if account is None:
+            return None
+        with self.lock:
+            if account not in self.runners:
+                args = copy.copy(self.root.args)
+                cache = Path(args.cache_dir).expanduser()
+                args.account = account
+                args.cache_dir = str(cache.parent / "accounts" / account / cache.name)
+                args.shared_dir = str(self.root.shared.directory / "accounts" / account)
+                self.runners[account] = Runner(args, parent=self.root)
+            return self.runners[account]
+
+
+def make_handler(runner: Runner, token: str = "", accounts=None):
     expected = ("Bearer " + token).encode("utf-8") if token else b""
 
     class Handler(BaseHTTPRequestHandler):
         def _authorized(self):
             """Постоянное по времени сравнение; без настроенного токена пускаем только loopback-запуск."""
-            if not expected:
-                return True
             given = (self.headers.get("Authorization") or "").encode("utf-8")
-            if hmac.compare_digest(given, expected):
+            self.runner = accounts.resolve(given) if accounts else runner
+            if accounts:
+                if self.runner is not None:
+                    return True
+            elif not expected or hmac.compare_digest(given, expected):
                 return True
             self._send(401, {"error": "unauthorized"})
             return False
@@ -973,18 +1074,18 @@ def make_handler(runner: Runner, token: str = ""):
         def _shared_get(self):
             parts = urlsplit(self.path)
             query = {key: values[0] for key, values in parse_qs(parts.query).items()}
-            if runner.orch_api is not None and runner.orch_api.handles("GET", parts.path):
-                return self._shared_call(lambda: runner.orch_api.get(parts.path, query))
-            self._shared_call(lambda: runner.shared_api.get(parts.path, query))
+            if self.runner.orch_api is not None and self.runner.orch_api.handles("GET", parts.path):
+                return self._shared_call(lambda: self.runner.orch_api.get(parts.path, query))
+            self._shared_call(lambda: self.runner.shared_api.get(parts.path, query))
 
         def _shared_post(self):
             data = self._read_json(MAX_SHARED_BODY)
             if data is None:
                 return
             parts = urlsplit(self.path)
-            if runner.orch_api is not None and runner.orch_api.handles("POST", parts.path):
-                return self._shared_call(lambda: runner.orch_api.post(parts.path, data))
-            self._shared_call(lambda: runner.shared_api.post(parts.path, data))
+            if self.runner.orch_api is not None and self.runner.orch_api.handles("POST", parts.path):
+                return self._shared_call(lambda: self.runner.orch_api.post(parts.path, data))
+            self._shared_call(lambda: self.runner.shared_api.post(parts.path, data))
 
         def _shared_put(self):
             """PUT /shared/chats/<id>/files?name=<имя>: байты файла чата (можно с Content-Encoding: deflate)."""
@@ -999,7 +1100,7 @@ def make_handler(runner: Runner, token: str = ""):
             deflated = (self.headers.get("Content-Encoding") or "").lower() == "deflate"
             parts = urlsplit(self.path)
             query = {key: values[0] for key, values in parse_qs(parts.query).items()}
-            self._shared_call(lambda: runner.shared_api.put_file(parts.path, query, body, deflated))
+            self._shared_call(lambda: self.runner.shared_api.put_file(parts.path, query, body, deflated))
 
         def _read_json(self, limit):
             try:
@@ -1029,22 +1130,26 @@ def make_handler(runner: Runner, token: str = ""):
         def do_GET(self):
             if not self._authorized():
                 return
+            if re.fullmatch(r"/shared/asr/jobs/[0-9a-f]{32}", self.path):
+                return self._asr_call("GET")
             if self.path.startswith("/shared/"):
                 if self.path.startswith("/shared/pip/"):
                     return self._pip_call("GET")
                 return self._shared_get()
             if self.path == "/health":
-                self._send(200, {"ok": True, "isolated": not runner.args.unsafe_local,
-                                 "network": runner.args.allow_network or runner.args.network_on_request,
-                                 "network_mode": ("always" if runner.args.allow_network else
-                                                  "on_request" if runner.args.network_on_request else "off"),
-                                 "pdf": True, "files": True, "file_cache": True, "timeout_s": runner.args.timeout,
-                                 "repos": bool(getattr(runner.args, "repos_dir", "")), "shared_chats": True,
-                                 "orchestrator": runner.orch is not None,
-                                 "fetch": runner.network_for(True) != "none",
-                                 "host_bash": bool(getattr(runner.args, "host_bash", False)),
-                                 "image_service": runner.image_service is not None, "dgx_status": True,
-                                 "skill_packages": True, "pip": runner.pip.enabled})
+                self._send(200, {"ok": True, "isolated": not self.runner.args.unsafe_local,
+                                 "network": self.runner.args.allow_network or self.runner.args.network_on_request,
+                                 "network_mode": ("always" if self.runner.args.allow_network else
+                                                  "on_request" if self.runner.args.network_on_request else "off"),
+                                 "pdf": True, "files": True, "file_cache": True, "timeout_s": self.runner.args.timeout,
+                                 "repos": bool(getattr(self.runner.args, "repos_dir", "")), "shared_chats": True,
+                                 "orchestrator": self.runner.orch is not None,
+                                 "fetch": self.runner.network_for(True) != "none",
+                                 "host_bash": bool(getattr(self.runner.args, "host_bash", False)),
+                                 "image_service": self.runner.image_service is not None, "dgx_status": True,
+                                 "skill_packages": True, "pip": self.runner.pip.enabled, "tmpfs_mb": 512,
+                                 "asr": self.runner.transcriber is not None,
+                                 "playwright": RunnerBackend(self.runner).can_browser()})
             elif self.path == "/dgx/status":
                 self._send(200, dgx_status.collect())
             elif self.path == "/services/images":
@@ -1095,26 +1200,29 @@ def make_handler(runner: Runner, token: str = ""):
                 return self._send(413, {"error": "file too large"})
             if hashlib.sha256(body).hexdigest() != sha:
                 return self._send(400, {"error": "hash mismatch"})
-            runner.cache.store(sha, body)
+            self.runner.cache.store(sha, body)
             self._send(200, {"stored": True, "size": len(body)})
 
-        def _image_service(self, action):
-            if runner.image_service is None:
+        def _image_service(self, action, profile=""):
+            if self.runner.image_service is None:
                 return self._send(503, {"error": "Image lifecycle is not configured"})
             try:
-                result = runner.image_service.action(action)
+                service = self.runner.image_service
+                result = service.action(action, profile) if profile else service.action(action)
                 self._send(409 if result["status"] == "busy" else 200, result)
             except shared_chats.ApiError as error:
                 self._send(error.status, {"error": error.message})
 
         def _image_service_api(self, method):
-            if runner.image_service is None:
+            if self.runner.image_service is None:
                 return self._send(503, {"error": "Image lifecycle is not configured"})
             body = self._read_json(MAX_RUN_BODY) if method == "POST" else None
             if method == "POST" and body is None:
                 return
             try:
-                result = runner.image_service.api(method, self.path[len("/services/images/api"):], body)
+                args = (method, self.path[len("/services/images/api"):], body)
+                service = self.runner.image_service
+                result = service.api(*args, owner=self.runner.account) if self.runner.account else service.api(*args)
                 self._send(200, result)
             except shared_chats.ApiError as error:
                 self._send(error.status, {"error": error.message})
@@ -1130,16 +1238,16 @@ def make_handler(runner: Runner, token: str = ""):
             parts = route.path.split("/")[3:]
             try:
                 if method == "POST" and parts == ["plan"]:
-                    result = runner.pip.create(data.get("packages"), data.get("session"))
+                    result = self.runner.pip.create(data.get("packages"), data.get("session"))
                 elif len(parts) == 1 and method == "GET":
-                    result = runner.pip.get(parts[0], parse_qs(route.query).get("session", [None])[0])
+                    result = self.runner.pip.get(parts[0], parse_qs(route.query).get("session", [None])[0])
                 elif len(parts) == 2 and method == "POST" and parts[1] in ("approve", "deny", "cancel", "status"):
                     if parts[1] == "status":
-                        result = runner.pip.get(parts[0], data.get("session"))
+                        result = self.runner.pip.get(parts[0], data.get("session"))
                     elif parts[1] == "cancel":
-                        result = runner.pip.cancel(parts[0], data.get("session"))
+                        result = self.runner.pip.cancel(parts[0], data.get("session"))
                     else:
-                        result = runner.pip.decide(parts[0], data.get("session"), parts[1] == "approve",
+                        result = self.runner.pip.decide(parts[0], data.get("session"), parts[1] == "approve",
                                                    remember=data.get("remember") is True)
                 else:
                     raise shared_chats.ApiError(404, "pip endpoint not found")
@@ -1147,9 +1255,36 @@ def make_handler(runner: Runner, token: str = ""):
             except shared_chats.ApiError as error:
                 self._send(error.status, {"error": error.message})
 
+        def _asr_call(self, method):
+            jobs = self.runner.asr_jobs
+            if jobs is None:
+                return self._send(503, {"error": "Распознавание аудио не настроено"})
+            try:
+                if method == "GET":
+                    return self._send(200, jobs.get(self.path.rsplit("/", 1)[1]))
+                payload = self._read_json(4096)
+                if payload is None:
+                    return
+                name, sha, size = (payload.get(key) for key in ("name", "sha256", "size"))
+                if (not isinstance(sha, str) or not SHA256_RE.fullmatch(sha)
+                        or type(size) is not int or not 0 < size <= shared_chats.MAX_FILE_BYTES):
+                    raise shared_chats.ApiError(400, "Неверный хеш или размер аудиофайла (до 16 МБ)")
+                name = shared_chats.clean_name(name)
+                if not self.runner.cache.ensure(sha, size):
+                    raise shared_chats.ApiError(404, "Аудиофайл ещё не загружен")
+                try:
+                    data = self.runner.cache.read(sha)
+                except OSError as exc:
+                    raise shared_chats.ApiError(404, "Аудиофайл исчез из кэша") from exc
+                self._send(202, jobs.start(name, data, payload.get("language", "")))
+            except shared_chats.ApiError as error:
+                self._send(error.status, {"error": error.message})
+
         def do_POST(self):
             if not self._authorized():
                 return
+            if self.path == "/shared/asr/jobs":
+                return self._asr_call("POST")
             if self.path.startswith("/shared/pip/"):
                 return self._pip_call("POST")
             if self.path == "/dgx/status":
@@ -1164,15 +1299,20 @@ def make_handler(runner: Runner, token: str = ""):
             if self.path.startswith("/services/images/api/"):
                 return self._image_service_api("POST")
             if self.path in ("/services/images/start", "/services/images/stop", "/services/images/status"):
-                if self._read_json(1024) is None:
+                options = self._read_json(1024)
+                if options is None:
                     return
-                return self._image_service(self.path.rsplit("/", 1)[1])
+                return self._image_service(self.path.rsplit("/", 1)[1], options.get("image_backend", ""))
             if self.path == "/run":
                 data = self._read_json(MAX_RUN_BODY)
                 if data is None:
                     return
                 if "pip" in data:
                     return self._send(400, {"error": "Use the approved pip plan API; inline pip execution is forbidden"})
+                if 'browser' in data:
+                    if set(data) - {'browser', 'network'}:
+                        return self._send(400, {'error': 'Browser runs cannot include code, sessions or conversation files'})
+                    return self._worker_reply(RunnerBackend(self.runner).browser(data['browser'], data.get('network') is True))
                 code = data.get("code")
                 if not isinstance(code, str) or not code.strip():
                     return self._send(400, {"error": "code is required"})
@@ -1185,11 +1325,11 @@ def make_handler(runner: Runner, token: str = ""):
                 session = data.get("session")
                 if session is not None and not (isinstance(session, str) and SESSION_KEY_RE.match(session)):
                     return self._send(400, {"error": "bad session"})
-                files, problem = parse_input_files(data.get("files"), runner.cache)
+                files, problem = parse_input_files(data.get("files"), self.runner.cache)
                 if problem:
                     extra = problem[2] if len(problem) > 2 else {}
                     return self._send(problem[0], dict({"error": problem[1]}, **extra))
-                result = runner.run(code, data.get("network") is True, files, session, data.get("shell") is True,
+                result = self.runner.run(code, data.get("network") is True, files, session, data.get("shell") is True,
                                     timeout, data.get("skills"))
                 return self._send(429 if result.get("error") == "busy" else 200, result)
 
@@ -1200,7 +1340,7 @@ def make_handler(runner: Runner, token: str = ""):
                 url = data.get("url")
                 if not valid_url(url):
                     return self._send(400, {"error": "bad url"})
-                net = runner.network_for(True)
+                net = self.runner.network_for(True)
                 if net == "none":
                     return self._send(503, {"error": "network disabled"})
                 payload = json.dumps({"url": url.strip()}).encode()
@@ -1209,13 +1349,13 @@ def make_handler(runner: Runner, token: str = ""):
                     if isinstance(part, bool) or not isinstance(part, int) or not 1 <= part <= MAX_SHOT_PART:
                         return self._send(400, {"error": "bad part"})
                     payload = json.dumps({"url": url.strip(), "part": part}).encode()
-                    return self._worker_reply(runner.worker(
+                    return self._worker_reply(self.runner.worker(
                         "screenshot_url.py", payload, MAX_IMAGE_RESULT_BYTES, network=net, timeout=SHOT_TIMEOUT,
                         pids=SHOT_PIDS, memory=SHOT_MEMORY))
                 if self.path == "/image":
-                    return self._worker_reply(runner.worker(
+                    return self._worker_reply(self.runner.worker(
                         "fetch_image.py", payload, MAX_IMAGE_RESULT_BYTES, network=net, timeout=IMAGE_TIMEOUT))
-                return self._worker_reply(runner.worker(
+                return self._worker_reply(self.runner.worker(
                     "fetch_url.py", payload, MAX_FETCH_RESULT_BYTES, network=net, timeout=FETCH_TIMEOUT))
 
             if self.path == "/pdf/extract":
@@ -1230,7 +1370,7 @@ def make_handler(runner: Runner, token: str = ""):
                     return self._send(400, {"error": "not a pdf"})
                 if len(pdf) > MAX_PDF_BYTES:
                     return self._send(413, {"error": "pdf too large"})
-                return self._worker_reply(runner.worker("extract_pdf.py", pdf, MAX_PDF_TEXT_BYTES, timeout=PDF_EXTRACT_TIMEOUT))
+                return self._worker_reply(self.runner.worker("extract_pdf.py", pdf, MAX_PDF_TEXT_BYTES, timeout=PDF_EXTRACT_TIMEOUT))
 
             if self.path == "/pdf/create":
                 data = self._read_json(MAX_CONTENT_BYTES + 4096)
@@ -1242,7 +1382,7 @@ def make_handler(runner: Runner, token: str = ""):
                 if len(content.encode("utf-8")) > MAX_CONTENT_BYTES:
                     return self._send(413, {"error": "content too large"})
                 payload = json.dumps({"title": data.get("title") or "", "content": content}).encode()
-                return self._worker_reply(runner.worker("render_pdf.py", payload, MAX_PDF_RESULT_BYTES))
+                return self._worker_reply(self.runner.worker("render_pdf.py", payload, MAX_PDF_RESULT_BYTES))
 
             self._send(404, {"error": "not found"})
 
@@ -1254,6 +1394,8 @@ def main():
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8020)
     p.add_argument("--image", default="dgx-sandbox:latest")
+    p.add_argument('--browser-image', default=os.environ.get('DGX_SANDBOX_BROWSER_IMAGE', ''),
+                   help='separate trusted Playwright image; empty disables browser_playwright')
     p.add_argument("--host-bash", action="store_true",
                    default=os.environ.get("DGX_SANDBOX_HOST_BASH") == "1",
                    help="run_bash runs in a systemd host unit via the installed root-owned helper; no network")
@@ -1297,6 +1439,17 @@ def main():
     p.add_argument("--token-file", default="",
                    help="файл с токеном: все запросы должны нести «Authorization: Bearer <токен>» "
                         "(обязателен, если --host не loopback)")
+    p.add_argument("--image-switch-script", default=os.environ.get("DGX_SANDBOX_IMAGE_SWITCH_SCRIPT", ""))
+    p.add_argument("--asr-url", default=os.environ.get("DGX_SANDBOX_ASR_URL", ""))
+    p.add_argument("--asr-key-file", default=os.environ.get("DGX_SANDBOX_ASR_KEY_FILE", ""))
+    p.add_argument("--asr-container", default=os.environ.get("DGX_SANDBOX_ASR_CONTAINER", ""))
+    p.add_argument("--asr-idle", type=int, default=int(os.environ.get("DGX_SANDBOX_ASR_IDLE_S", "600")))
+    p.add_argument("--image-min-gib", type=float, default=float(os.environ.get("DGX_SANDBOX_IMAGE_MIN_GIB", "0")))
+    p.add_argument("--asr-min-gib", type=float, default=float(os.environ.get("DGX_SANDBOX_ASR_MIN_GIB", "5")))
+    p.add_argument("--accounts-file", default=os.environ.get("DGX_SANDBOX_ACCOUNTS_FILE", ""),
+                   help="JSON mapping stable account names to distinct proxy bearer tokens")
+    p.add_argument("--legacy-account", default=os.environ.get("DGX_SANDBOX_LEGACY_ACCOUNT", ""),
+                   help="give the named account access to the existing single-account store")
     p.add_argument("--unsafe-local", action="store_true",
                    help="выполнять без Docker (только для отладки, НЕТ изоляции)")
     args = p.parse_args()
@@ -1308,6 +1461,10 @@ def main():
         helper_info = os.stat(HOST_BASH_HELPER)
         if helper_info.st_uid != 0 or helper_info.st_mode & 0o022:
             sys.exit("host_bash.py must be owned by root and not writable by group/others")
+    if args.asr_idle < 0 or not 0 < args.asr_min_gib <= 1024 or not 0 <= args.image_min_gib <= 1024:
+        sys.exit("Invalid ASR idle timeout or memory threshold")
+    if args.asr_container and (args.asr_container != "dgxchat-asr" or not args.asr_url or args.unsafe_local):
+        sys.exit("--asr-container must be dgxchat-asr with a dedicated ASR URL")
     if args.image_container and (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", args.image_container) or not args.sd_url):
         sys.exit("--image-container requires a valid fixed container name and --sd-url")
     if args.repos_dir:
@@ -1316,7 +1473,12 @@ def main():
             sys.exit(f"--repos-dir {args.repos_dir}: нужен существующий каталог с репозиториями (не / и не домашняя папка целиком)")
         args.repos_dir = repos
     token = load_token(args.token_file)
-    if not token and args.host not in LOOPBACK_HOSTS:
+    accounts = load_accounts(args.accounts_file)
+    if args.legacy_account and args.legacy_account not in accounts:
+        sys.exit("--legacy-account must be named in --accounts-file")
+    if accounts and args.unsafe_local:
+        sys.exit("--accounts-file requires Docker isolation")
+    if not token and not accounts and args.host not in LOOPBACK_HOSTS:
         sys.exit(f"--host {args.host} не loopback: задайте --token-file (или DGX_SANDBOX_TOKEN), "
                  "иначе код сможет выполнить любой узел сети")
     if (args.allow_network or args.network_on_request) and not args.unsafe_local:
@@ -1324,10 +1486,13 @@ def main():
                                capture_output=True)
         if found.returncode != 0:
             sys.exit(f"сеть {args.network_name} не найдена: выполните sudo tools/sandbox/setup_network.sh")
-    server = ThreadingHTTPServer((args.host, args.port), make_handler(Runner(args), token))
+    args.account = args.legacy_account
+    runner = Runner(args)
+    tenants = AccountRunners(runner, accounts, args.legacy_account) if accounts else None
+    server = ThreadingHTTPServer((args.host, args.port), make_handler(runner, token, tenants))
     print(f"sandbox on {args.host}:{args.port} isolated={not args.unsafe_local} "
           f"network={'always' if args.allow_network else 'on_request' if args.network_on_request else 'off'} "
-          f"auth={'token' if token else 'none'} repos={args.repos_dir or 'off'}", flush=True)
+          f"auth={'accounts' if tenants else 'token' if token else 'none'} repos={args.repos_dir or 'off'}", flush=True)
     server.serve_forever()
 
 

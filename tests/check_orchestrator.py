@@ -87,6 +87,16 @@ class FakeLlm(BaseHTTPRequestHandler):
         elif "partial" in text:
             sse(self, delta(content="abc"))
             return                                    # поток обрывается без [DONE] и finish_reason
+        elif text in ("cold start", "failed start"):
+            notice = "━━━━━\nllama-swap loading model: %s\n...\nDone! (0.25s)\n━━━━━\n " % request["model"]
+            for index in range(0, len(notice), 5):
+                sse(self, {"choices": [{"delta": {"reasoning_content": notice[index:index + 5]}}]})
+            if text == "failed start":
+                sse(self, {"error": {"message": "model did not start"}})
+                sse(self, b"[DONE]")
+                return
+            sse(self, delta(reasoning_content="real reasoning"))
+            sse(self, delta(content="ready"))
         elif "slow" in text:
             for index in range(30):
                 sse(self, delta(content="w%d " % index))
@@ -262,6 +272,16 @@ def main():
         # --- повтор ответа: прежний ответ заменяется, вопрос не дублируется
         job, events = ask("", retry=True)
         assert events[-1]["state"] == "complete" and [r["role"] for r in rows()] == [1, 2], rows()
+
+        # --- статус холодного старта не попадает в рассуждение или историю ответа
+        _, events = ask("cold start", model="mistral-small-4")
+        assert [e["text"] for e in events if e["t"] == "status"] == [
+            "Загружается модель «mistral-small-4»…", "Модель «mistral-small-4» готова. Жду ответ…"]
+        assert "".join(e["text"] for e in events if e["t"] == "think") == "real reasoning"
+        assert events[-1]["text"] == "ready" and events[-1]["state"] == "complete"
+        _, events = ask("failed start", model="qwen3.8-flash-next")
+        assert [e["text"] for e in events if e["t"] == "status"] == ["Загружается модель «qwen3.8-flash-next»…"]
+        assert any(e["t"] == "error" and "model did not start" in e["text"] for e in events)
 
         # --- изображения в вопросе: все идут в модель, в следующем вопросе без изображений — только пометка
         job, events = ask("images", images=["data:image/jpeg;base64," + JPEG_B64, JPEG_B64])

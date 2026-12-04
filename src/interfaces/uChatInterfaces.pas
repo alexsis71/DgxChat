@@ -31,7 +31,7 @@ type
     Size: Int64;
   end;
 
-  /// <summary>Результат выполнения кода в песочнице.</summary>
+  /// <summary>Результат выполнения инструмента в песочнице.</summary>
   TSandboxResult = record
     /// <summary>ok | runtime_error | timeout | resource_limit.</summary>
     Status: string;
@@ -51,6 +51,18 @@ type
     Files: TArray<TSandboxFile>;
     /// <summary>Файлы, не вошедшие в ответ из-за размера, в виде «имя (размер)».</summary>
     SkippedFiles: TArray<string>;
+    /// <summary>Снимок браузера для текущего цикла модели (не история сообщений).</summary>
+    VisionBase64: string;
+  end;
+
+  IBrowserSandbox = interface
+    ['{8D7F5E42-33C8-4E63-BF42-6CF61400E4D7}']
+    function Browse(const AArguments: string; ANetwork: Boolean): TSandboxResult;
+  end;
+
+  IAudioSandbox = interface
+    ['{CC337A98-6364-4B92-9A24-D3DA8C3BFF62}']
+    function Transcribe(const AFile: TSandboxFile; const ALanguage: string): string;
   end;
 
   TPipPlan = record
@@ -162,13 +174,15 @@ type
     /// <summary>ADelta — куски ответа, AReasoning — куски размышлений модели (если thinking включён).</summary>
     /// <summary>AAllowTools=False — не объявлять инструменты (последний круг после поиска). AToolCalls заполняется при cfToolCalls.</summary>
     function StreamChat(const AMessages: TArray<TChatMessage>; const ADelta, AReasoning: TChatDeltaProc;
-      AAllowTools: Boolean; out AToolCalls: TArray<TToolCall>): TChatFinish;
+      AAllowTools: Boolean; out AToolCalls: TArray<TToolCall>; const AStatus: TChatDeltaProc = nil): TChatFinish;
     /// <summary>Список id моделей с сервера (GET /v1/models).</summary>
     function ListModels: TArray<string>;
     procedure Cancel;
     function IsCancelled: Boolean;
     /// <summary>Сумма completion_tokens по кругам запроса; 0, если сервер usage не прислал.</summary>
     function CompletionTokens: Integer;
+    /// <summary>Текст и reasoning последнего шага: для полного assistant-сообщения перед результатами инструментов.</summary>
+    function LastAssistantMessage: TChatMessage;
   end;
 
   IWebSearch = interface

@@ -8,14 +8,80 @@ import threading
 import time
 from types import SimpleNamespace
 import unittest
+import urllib.error
+import urllib.request
+from http.server import ThreadingHTTPServer
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools/sandbox'))
 import pip_environments as pip
 import orch_tools
+import sandbox_server
 from shared_chats import ApiError
 
 HOSTS = {'pypi.org': ['151.101.0.223'], 'files.pythonhosted.org': ['151.101.0.223']}
+
+
+class PipStartupTests(unittest.TestCase):
+    def test_bad_policy_keeps_http_and_python_alive_and_recovers_without_restart(self):
+        for initial_state in ('missing', 'stale'):
+            with self.subTest(policy=initial_state), tempfile.TemporaryDirectory() as root:
+                state = {'value': initial_state}
+                def policy_stat():
+                    if state['value'] == 'missing':
+                        raise FileNotFoundError('policy not published')
+                    return SimpleNamespace(st_uid=0, st_mode=0o100644,
+                                           st_mtime=time.time() - (120 if state['value'] == 'stale' else 0))
+                policy = SimpleNamespace(stat=policy_stat, read_text=lambda: json.dumps({'network': pip.NETWORK, 'hosts': HOSTS}))
+                # Default: local BOOT execution for portable tests. DGX_PIP_STARTUP_DOCKER=1 uses real Docker.
+                # The production CLI still requires Docker for --allow-pip.
+                args = SimpleNamespace(concurrency=1, cache_dir=root + '/files', cache_max_gb=1,
+                                       allow_pip=True, unsafe_local=os.environ.get('DGX_PIP_STARTUP_DOCKER') != '1',
+                                       image='dgx-sandbox:latest', memory='1g', cpus=1, allow_network=False,
+                                       network_on_request=False, network_name='none', timeout=5)
+                with patch.object(pip, 'POLICY_FILE', policy), patch.object(pip.PipEnvironments, '_maintenance'):
+                    with self.assertLogs('pip_environments', level='WARNING') as logs:
+                        runner = sandbox_server.Runner(args)
+                    self.assertIn('network policy unavailable at startup', logs.output[0])
+                    resolved = threading.Event()
+                    with patch.object(runner.pip, '_image_id', return_value='sha256:test'), patch.object(
+                            runner.pip, '_resolve', side_effect=lambda *a: resolved.set()) as resolve:
+                        server = ThreadingHTTPServer(('127.0.0.1', 0), sandbox_server.make_handler(runner, 'test-token'))
+                        thread = threading.Thread(target=server.serve_forever, daemon=True)
+                        thread.start()
+                        def call(path, payload=None):
+                            request = urllib.request.Request('http://127.0.0.1:%d%s' % (server.server_port, path),
+                                data=None if payload is None else json.dumps(payload).encode(),
+                                headers={'Authorization': 'Bearer test-token', 'Content-Type': 'application/json'})
+                            try:
+                                response = urllib.request.urlopen(request, timeout=10)
+                            except urllib.error.HTTPError as error:
+                                response = error
+                            with response:
+                                return response.status, json.load(response)
+                        try:
+                            self.assertEqual(call('/health')[0], 200)
+                            self.assertTrue(call('/health')[1]['pip'])
+                            status, result = call('/run', {'code': 'print(6*7)'})
+                            self.assertEqual(status, 200)
+                            self.assertEqual(result['status'], 'ok')
+                            self.assertEqual(result['stdout'].strip(), '42')
+                            plan = {'packages': ['packaging==24.2'], 'session': 's12-0'}
+                            self.assertEqual(call('/shared/pip/plan', plan)[0], 503)
+                            resolve.assert_not_called()
+                            self.assertFalse(list(Path(root).glob('files-python/plans/*')))
+                            state['value'] = 'fresh'
+                            status, result = call('/shared/pip/plan', plan)
+                            self.assertEqual(status, 200)
+                            self.assertEqual(result['state'], 'resolving')
+                            self.assertTrue(resolved.wait(3))
+                            self.assertEqual(resolve.call_count, 1)
+                            self.assertTrue(runner.pip.enabled)
+                        finally:
+                            server.shutdown()
+                            thread.join(3)
+                            server.server_close()
+                            runner.shared.db.close()
 
 
 class FakeManager(pip.PipEnvironments):

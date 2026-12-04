@@ -13,7 +13,7 @@ type
     FCancelFlag: Integer;
     FManaged: Boolean;
     function Request(const AMethod, APath, ABody: string): TJSONValue;
-    function PrepareServer(const AProgress: TImageProgressProc): Boolean;
+    function PrepareServer(const AProfile: string; const AProgress: TImageProgressProc): Boolean;
     function Pause(AMilliseconds: Integer): Boolean;
   public
     constructor Create(const ASettings: TChatSettings);
@@ -94,24 +94,35 @@ begin
   end;
 end;
 
-function TSdImageClient.PrepareServer(const AProgress: TImageProgressProc): Boolean;
+function TSdImageClient.PrepareServer(const AProfile: string; const AProgress: TImageProgressProc): Boolean;
 var
   Control: TSandboxClient;
   Reply: TPostReply;
   Json: TJSONValue;
-  State: string;
+  State, Profile, SwitchError: string;
+  Requested: Boolean;
   Watch: TStopwatch;
 begin
   Result := False;
   FManaged := False;
   // An explicit external image endpoint has its own lifecycle.
-  if Trim(FSettings.ImageBaseUrl) <> '' then Exit(True);
+  if Trim(FSettings.ImageBaseUrl) <> '' then
+  begin
+    if AProfile <> '' then
+      raise EInvalidOperation.Create('Выбор профиля требует управляемого API. Очистите поле сервера картинок.');
+    Exit(True);
+  end;
+  Requested := False;
   Control := TSandboxClient.Create(FSettings);
   try
     Reply := Control.ImageService('status');
     if (Reply.StatusCode = 404) or
       ((Reply.StatusCode = 503) and (Pos('Image lifecycle is not configured', Reply.Text) > 0)) then
+    begin
+      if AProfile <> '' then
+        raise EInvalidOperation.Create('Сервер не поддерживает переключение генератора.');
       Exit(True);
+    end;
     Watch := TStopwatch.StartNew;
     while not IsCancelled do
     begin
@@ -120,19 +131,31 @@ begin
       Json := TJSONObject.ParseJSONValue(Reply.Text);
       try
         State := '';
-        if Json <> nil then Json.TryGetValue<string>('status', State);
+        Profile := '';
+        SwitchError := '';
+        if Json <> nil then
+        begin
+          Json.TryGetValue<string>('status', State);
+          Json.TryGetValue<string>('profile', Profile);
+          Json.TryGetValue<string>('switch_error', SwitchError);
+        end;
       finally
         Json.Free;
       end;
-      if State = 'ready' then
+      if (State = 'ready') and ((AProfile = '') or (Profile = AProfile)) then
       begin
         FManaged := True;
         Exit(True);
       end;
       if Watch.ElapsedMilliseconds >= 240000 then
         raise EInvalidOperation.Create('Истекло время загрузки модели изображений.');
-      if State = 'stopped' then
-        Reply := Control.ImageService('start')
+      if Requested and (SwitchError <> '') then
+        raise EInvalidOperation.Create(SwitchError);
+      if not Requested and ((State = 'stopped') or ((AProfile <> '') and (Profile <> AProfile))) then
+      begin
+        Requested := True;
+        Reply := Control.ImageService('start', AProfile);
+      end
       else
       begin
         if Assigned(AProgress) then AProgress('Загрузка модели изображений…', 0, 0);
@@ -153,13 +176,16 @@ var
   Step, Total, Failures: Integer;
   Watch: TStopwatch;
   Finished: Boolean;
+  Options: TImageGenerationOptions;
 begin
   Result := '';
   if IsCancelled then Exit;
-  if not PrepareServer(AProgress) then Exit;
+  Options := AOptions;
+  if Options.Backend = '' then Options.Backend := FSettings.ImageBackend;
+  if not PrepareServer(Options.Backend, AProgress) then Exit;
   if Assigned(AProgress) then AProgress('Изображение: подключаюсь к серверу…', 0, 0);
   Capabilities := Request('GET', '/sdcpp/v1/capabilities', '');
-  try Body := BuildImageJob(AOptions, Capabilities);
+  try Body := BuildImageJob(Options, Capabilities);
   finally Capabilities.Free; end;
   if IsCancelled then Exit;
   // Never retry submission: a timeout can mean the server already accepted the job.

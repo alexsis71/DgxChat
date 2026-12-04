@@ -101,7 +101,6 @@ type
     procedure HistoryClick(Sender: TObject);
     procedure RefreshClick(Sender: TObject);
     procedure UpdateSharedUi;
-    procedure ModelClick(Sender: TObject);
     procedure SettingsClick(Sender: TObject);
     procedure ThinkClick(Sender: TObject);
     procedure QuickClick(Sender: TObject);
@@ -195,7 +194,7 @@ resourcestring
   SRetry = 'Повторить';
   // короче «Продолжить»: на кнопке «Отправить» это слово переносилось на вторую строку
   SContinue = 'Дописать';
-  SPhoto = '+';
+  SPhoto = '📎';
   SPhotoTitle = 'Вложение к вопросу';
   SPdfAttach = 'Прикрепить PDF';
   SPdfAttachSub = 'Модель получит текст документа';
@@ -228,9 +227,7 @@ resourcestring
   SModelAutoShort = 'авто';
   SLimitHint = 'Лимит запусков кода исчерпан. «Отправить» продолжит работу: файлы диалога сохранены.';
   SLimitContinue = 'Продолжай';
-  SModelsLoading = 'загрузка…';
   SHistoryTitle = 'История';
-  SModelsTitle = 'Модель';
   SNewChat = 'Новый';
   STabMine = 'Мои';
   STabShared = 'Общие';
@@ -241,7 +238,6 @@ resourcestring
   SSharedLoadFailed = 'Не удалось загрузить общие чаты: ';
   SSharedOpenFailed = 'Не удалось открыть общий чат: ';
   SSharedRefreshed = 'Чат обновлён';
-  SAutoModel = 'Авто (первая с сервера)';
   SThinkTitle = 'Размышления';
   SThinkOff = 'Выкл';
   SThinkLow = 'Низкий';
@@ -262,7 +258,7 @@ resourcestring
   SStopped = '(остановлено)';
   SLengthNote = '[Ответ обрезан: достигнут лимит токенов]';
   SFileAttach = 'Прикрепить файл';
-  SFileAttachSub = 'Для обработки кодом: таблицы, тексты, документы';
+  SFileAttachSub = 'Документы, таблицы или аудио для команды /transcribe';
   SFileRemove = 'Убрать файлы';
   SFileAttached = 'Прикреплено файлов: %d. Новый: %s';
   SFilesPrefix = '[Файлы: %s]';
@@ -438,7 +434,8 @@ begin
   FTop.Align := TAlignLayout.Top;
   FTop.Height := BAR_HEIGHT;
   FBtnHistory := CreateButton(FTop, '☰', clrSidebar, clrAccent2, HistoryClick);
-  FBtnModel := CreateButton(FTop, '', clrPanel2, clrAccent2, ModelClick);
+  FBtnModel := CreateButton(FTop, '', clrSidebar, clrAccent2, nil);
+  FBtnModel.HitTest := False;
   FBtnNew := CreateButton(FTop, '+', clrSidebar, clrAccent2, NewClick);
   FBtnSettings := CreateButton(FTop, '⚙', clrSidebar, clrAccent2, SettingsClick);
   // Обновить открытый общий чат (сообщения с других устройств): видна только в общем чате
@@ -547,7 +544,7 @@ begin
     LModel := SModelAutoShort;
   ButtonText(FBtnModel).WordWrap := False;
   ButtonText(FBtnModel).Trimming := TTextTrimming.Character;
-  ButtonText(FBtnModel).Text := LModel + ' ▾';
+  ButtonText(FBtnModel).Text := LModel;
 end;
 
 function ThinkLevelCaption(const ALevel: string): string;
@@ -936,7 +933,7 @@ end;
 procedure TfrmMain.UpdateAttachCaption;
 begin
   // Миниатюра фото важнее подписи
-  // «+» крупный значок, подписи «PDF» и «Файл» — обычным мелким текстом
+  // Скрепка — крупный значок, подписи «PDF» и «Файл» — обычным мелким текстом
   ButtonText(FBtnPhoto).Font.Size := 12;
   if FPendingImage <> '' then
   begin
@@ -1893,57 +1890,29 @@ begin
     end);
 end;
 
-procedure TfrmMain.ModelClick(Sender: TObject);
-begin
-  ButtonText(FBtnModel).Text := SModelsLoading;
-  FService.LoadModels(
-    procedure(const AModels: TArray<string>; const AError: string)
-    var
-      LList: TfrmList;
-      LEntries: TArray<TListEntry>;
-      LCurrent: string;
-      LIndex: Integer;
-    begin
-      UpdateModelCaption;
-      if AError <> '' then
-      begin
-        ShowMessage(AError);
-        Exit;
-      end;
-
-      LCurrent := FService.CurrentModel;
-      SetLength(LEntries, Length(AModels) + 1);
-      LEntries[0] := TListEntry.Create('', SAutoModel, '', LCurrent = '');
-      for LIndex := 0 to High(AModels) do
-        LEntries[LIndex + 1] := TListEntry.Create(AModels[LIndex], AModels[LIndex], '',
-          AModels[LIndex] = LCurrent);
-
-      LList := TfrmList.Create(Self);
-      LList.Setup(SModelsTitle, LEntries, False, '', nil);
-      ShowModalAndFree(LList,
-        procedure(AResult: TModalResult)
-        begin
-          if AResult = mrOk then
-          begin
-            FService.SelectModel(LList.SelectedKey);
-            UpdateModelCaption;
-          end;
-        end);
-    end);
-end;
-
 procedure TfrmMain.SettingsClick(Sender: TObject);
 var
   LForm: TfrmSettings;
+  LBefore: TChatSettings;
 begin
+  if FBusyUi then Exit;
+  LBefore := FStore.Load;
   LForm := TfrmSettings.Create(Self);
-  LForm.Settings := FStore.Load;
+  LForm.Settings := LBefore;
   ShowModalAndFree(LForm,
     procedure(AResult: TModalResult)
     begin
       if AResult = mrOk then
       begin
-        FStore.Save(LForm.Settings);
+        if (LBefore.BaseUrl <> LForm.Settings.BaseUrl) or (LBefore.Password <> LForm.Settings.Password) or
+          (LBefore.UserName <> LForm.Settings.UserName) then
+        begin
+          NewClick(nil);
+          FStore.Save(LForm.Settings);
+          FService.SetSharedRepository(TSharedChatRepository.Create(FStore));
+        end
+        else
+          FStore.Save(LForm.Settings);
         UpdateModelCaption;
       end;
     end);

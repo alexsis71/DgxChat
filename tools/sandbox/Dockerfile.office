@@ -1,0 +1,11 @@
+# Upgrade an existing sandbox without reinstalling or changing its Python packages.
+ARG BASE=dgx-sandbox:latest
+FROM ${BASE}
+RUN mkdir -p /work/.tmp && chmod 1777 /work/.tmp
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        libreoffice-writer libreoffice-calc libreoffice-impress \
+    && rm -rf /var/lib/apt/lists/*
+COPY worker/entrypoint.sh /opt/sandbox/entrypoint.sh
+RUN chmod 755 /opt/sandbox/entrypoint.sh && rm -rf /tmp \
+    && mkdir -p /work/.tmp && ln -s /work/.tmp /tmp
+ENTRYPOINT ["/opt/sandbox/entrypoint.sh"]

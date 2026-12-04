@@ -17,13 +17,35 @@
 
     приложение --POST {BaseUrl}/sandbox/run--> Caddy (Bearer-ключ чата) --> sandbox_server.py :8020 (токен песочницы) --> docker run ...
 
-Контейнер на каждый запуск (по умолчанию): `--network none`, `--read-only`, tmpfs 192 МБ в `/work`, 1 ГБ памяти
+Контейнер на каждый запуск (по умолчанию): `--network none`, `--read-only`, tmpfs 512 МБ в `/work`, 1 ГБ памяти
 без swap, 1 CPU, `--pids-limit 64`, `--cap-drop ALL`, `no-new-privileges`, пользователь `nobody`.
 Таймаут 20 с по умолчанию, по просьбе модели до 60 с (затем `docker kill`), вывод обрезается до 16 КБ, код до 64 КБ, не более 2 запусков
 одновременно (остальные получают 429). Python: stdlib, numpy, pandas, sympy, scipy, matplotlib, requests, beautifulsoup4, lxml,
 openpyxl, xlsxwriter, xlrd (старые `.xls`), python-docx, pillow, pypdf, reportlab. Команды: bash, jq, ripgrep (`rg`), sqlite3, zip и
 unzip, ffmpeg, pandoc, qpdf, poppler (`pdftoppm`), tesseract (русский и английский), patch, curl (нужна сеть), file, bc; Chromium нужен
-воркеру снимков страниц.
+воркеру снимков страниц. Установлены LibreOffice Writer, Calc и Impress для headless-конвертации документов.
+Для интерактивных публичных страниц есть отдельный инструмент [browser_playwright](PLAYWRIGHT.md):
+JS, клики, поля, выбор значений, ожидания, снимок и скачивание файлов; те же разрешения сети и сроки 20–60 с.
+
+`/tmp` внутри Docker ссылается на `/work/.tmp`; entrypoint создаёт этот каталог перед запуском.
+Это тот же tmpfs 512 МБ, а не второй независимый диск. Python и bash получают записываемый `TMPDIR`;
+временные файлы скрытой `.tmp` не возвращаются в чат. Tmpfs учитывается в общем лимите памяти 1 ГБ.
+Установщик pip также использует `/work` 512 МБ.
+
+Для DOCX/XLSX/PPTX → PDF вызывайте LibreOffice из `run_python` через `subprocess.run`, например
+`['libreoffice', '--headless', '--convert-to', 'pdf', '--outdir', os.getcwd(), 'report.pptx']`.
+GUI не запускается. Контейнер имеет обычный изолированный `/proc`.
+Хостовый `run_bash` использует другую среду: `ProcSubset=pid` намеренно скрывает `/proc/meminfo`;
+это не означает отсутствия `/proc`. Для LibreOffice выбирайте контейнерный `run_python`.
+
+Обновление 2026-11-08: LibreOffice добавлен отдельным слоем `Dockerfile.office` поверх прежнего образа
+без изменения `/usr/local` с Python и пакетами (содержимое проверено хешированием).
+Контекст сборки — `tools/sandbox`, например `docker build -f tools/sandbox/Dockerfile.office --build-arg BASE=dgx-sandbox:latest -t dgx-sandbox:office tools/sandbox`.
+Оба существующих pip-окружения проверены с новым образом: те же версии, импорты, создание PPTX/PDF и графа networkx.
+После проверки изменён только image ID в их `current.json`, поколения и пакеты сохранены; будущие установки по-прежнему требуют согласования.
+Резервная копия: `~/dgx-sandbox-before-office-20261108-151404/`, старый образ — `dgx-sandbox:before-office-20261108`.
+Проверены живые `/run`: запись 300 МБ в tmpfs, DOCX/XLSX → PDF и хостовый `/work` 512 МБ.
+Модельный контейнер при обновлении не перезапускался.
 
 ## Установка на DGX
 
@@ -288,6 +310,14 @@ JSON и обычный текст; до 30 000 символов. До 3 стра
 
 * `tests/ApprovalTicketTests.dpr` (запуск из IDE) — согласие на интернет: первое решение окончательно, таймаут и отмена закрывают билет,
   поздний выбор «на диалог» ничего не сохраняет, гонка согласия с таймаутом, закрытие окна.
+
+* `tests/SandboxResultTests.dpr` (запуск из IDE) — ответы HTTP 200 с полем `error` (включая запрет сети в host bash)
+  отклоняются с исходным текстом ошибки. Отсутствующий/неизвестный статус не превращается в пустой успешный результат;
+  корректные `ok`, `runtime_error`, `timeout`, `resource_limit` принимаются.
+
+* `tests/ToolReasoningTests.dpr` — собрать в IDE, затем выполнить `python tests/run_tool_reasoning_test.py <путь-к-exe>`.
+  Локальный SSE-сервер проверяет передачу текста и reasoning в двух последовательных tool-циклах, связь `tool_call_id`
+  и сброс reasoning между шагами. DGX/GPU для этого теста не нужны.
 
 * `python3 tests/check_sandbox_server.py` — HTTP-контракт, ошибка скрипта, таймаут, обрезка вывода,
   валидация, файлы на входе и выходе (безопасные имена, лимиты, поддельный маркер), отказы `/fetch` и `/screenshot`, кэш файлов

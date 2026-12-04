@@ -1,0 +1,32 @@
+{
+    admin off
+    auto_https off
+}
+
+http://:8033 {
+    bind 127.0.0.1 10.8.0.10
+
+    @catalog {
+        remote_ip 127.0.0.1 10.8.0.1
+        method GET
+        path /v1/models
+    }
+    handle @catalog {
+        header Content-Type application/json
+        respond `{"object":"list","data":[{"id":"qwen3.8-flash-next","object":"model","owned_by":"dgx","max_model_len":262144},{"id":"mistral-small-4","object":"model","owned_by":"dgx","max_model_len":262144}]}` 200
+    }
+
+    @inference {
+        remote_ip 127.0.0.1 10.8.0.1
+        method POST
+        path /v1/chat/completions /v1/completions
+    }
+    handle @inference {
+        reverse_proxy 127.0.0.1:8032 {
+            flush_interval -1
+        }
+    }
+    handle {
+        respond "Not found" 404
+    }
+}

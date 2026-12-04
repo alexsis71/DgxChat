@@ -28,7 +28,7 @@ type
   end;
 
   /// <summary>Выполнение Python на сервере: POST {BaseUrl}/sandbox/run. Изоляция — на стороне сервера (Docker, без сети).</summary>
-  TSandboxClient = class(TInterfacedObject, ICodeSandbox, IPipInstaller)
+  TSandboxClient = class(TInterfacedObject, ICodeSandbox, IPipInstaller, IBrowserSandbox, IAudioSandbox)
   private
     FSettings: TChatSettings;
     FCancelFlag: Integer;
@@ -44,7 +44,9 @@ type
       var AAbort: Boolean);
     procedure HandleReceiveData(const Sender: TObject; AContentLength, AReadCount: Int64;
       var AAbort: Boolean);
-    function PostRun(const ABody: string; const APath: string = '/run'; AIgnoreCancel: Boolean = False): TPostReply;
+    function PostRun(const ABody: string; const APath: string = '/run'; AIgnoreCancel: Boolean = False;
+      AGet: Boolean = False): TPostReply;
+    function DecodeReply(const AText: string; ANetwork: Boolean): TSandboxResult;
     function PipRequest(const AAction, AId: string; const APackages: TArray<string>;
       ARemember: Boolean = False; AIgnoreCancel: Boolean = False): TPipPlan;
     procedure PutFile(const AHash: string; const AData: TBytes);
@@ -54,13 +56,15 @@ type
     constructor Create(const ASettings: TChatSettings);
     destructor Destroy; override;
     function Run(const ACode: string; ANetwork: Boolean; const AFiles: TArray<TSandboxFile>): TSandboxResult;
+    function Browse(const AArguments: string; ANetwork: Boolean): TSandboxResult;
     procedure SetStatusHandler(const AHandler: TProc<string>);
     procedure SetSession(const AKey: string);
     procedure SetSkills(const ANames: TArray<string>);
     procedure SetShell(AEnabled: Boolean);
     procedure SetTimeout(ASeconds: Integer);
     procedure Cancel;
-    function ImageService(const AAction: string): TPostReply;
+    function ImageService(const AAction: string; const AProfile: string = ''): TPostReply;
+    function Transcribe(const AFile: TSandboxFile; const ALanguage: string): string;
     function DgxStatus: TPostReply;
     function PreparePackages(const APackages: TArray<string>): TPipPlan;
     function PollPackages(const AId: string): TPipPlan;
@@ -69,6 +73,7 @@ type
   end;
 
 /// <summary>Достаёт код из аргументов вызова run_python ({"code": "..."}).</summary>
+function IsAudioAttachment(const AName: string): Boolean;
 function ExtractSandboxCode(const AArguments: string): string;
 function ExtractPipPackages(const AArguments: string): TArray<string>;
 /// <summary>Просит ли модель интернет для кода ({"code": "...", "network": true}).</summary>
@@ -77,6 +82,8 @@ function ExtractSandboxNetwork(const AArguments: string): Boolean;
 function ExtractSandboxTimeout(const AArguments: string): Integer;
 /// <summary>Текст результата для модели (stdout, stderr, код возврата).</summary>
 function FormatSandboxResult(const AResult: TSandboxResult): string;
+/// <summary>HTTP 200 может содержать отказ сервера; его нельзя принимать за успешный запуск без вывода.</summary>
+procedure ValidateSandboxReply(AJson: TJSONValue);
 /// <summary>Блок для чата: исполненный код и его вывод в markdown.</summary>
 function FormatSandboxBlock(const ACode: string; const AResult: TSandboxResult;
   const ALang: string = 'python'): string;
@@ -84,7 +91,7 @@ function FormatSandboxBlock(const ACode: string; const AResult: TSandboxResult;
 implementation
 
 uses
-  uChatAuth;
+  System.Diagnostics, uChatAuth;
 
 const
   // Таймаут сервера до 60 с (по просьбе модели) плюс запас на запуск контейнера и ответ
@@ -94,6 +101,31 @@ const
   // Мелкие файлы не сжимаем: выигрыш меньше накладных расходов
   COMPRESS_MIN_BYTES = 8192;
   RUNNING_STATUS = 'Выполняю код…';
+
+procedure ValidateSandboxReply(AJson: TJSONValue);
+var
+  LObject: TJSONObject;
+  LError, LStatus: TJSONValue;
+  LText: string;
+begin
+  if not (AJson is TJSONObject) then
+    raise EChatNetworkException.Create('Песочница вернула некорректный JSON.');
+  LObject := AJson as TJSONObject;
+  LError := LObject.GetValue('error');
+  if (LError <> nil) and not (LError is TJSONNull) then
+  begin
+    if LError is TJSONString then
+      LText := LError.Value
+    else
+      LText := LError.ToJSON;
+    raise EChatNetworkException.Create('Песочница отклонила запуск: ' + LText);
+  end;
+  LStatus := LObject.GetValue('status');
+  if not (LStatus is TJSONString) then
+    raise EChatNetworkException.Create('Песочница не вернула статус выполнения кода.');
+  if not MatchText(LStatus.Value, ['ok', 'runtime_error', 'timeout', 'resource_limit']) then
+    raise EChatNetworkException.Create('Неизвестный статус песочницы: ' + LStatus.Value);
+end;
 
 function ExtractSandboxCode(const AArguments: string): string;
 var
@@ -240,7 +272,7 @@ begin
   AAbort := IsCancelled;
 end;
 
-function TSandboxClient.PostRun(const ABody: string; const APath: string; AIgnoreCancel: Boolean): TPostReply;
+function TSandboxClient.PostRun(const ABody: string; const APath: string; AIgnoreCancel, AGet: Boolean): TPostReply;
 var
   LHttp: THTTPClient;
   LResponse: IHTTPResponse;
@@ -263,7 +295,7 @@ begin
   try
     LHttp.ConnectionTimeout := 5000;
     LHttp.ResponseTimeout := RUN_TIMEOUT_MS;
-    if APath.StartsWith('/shared/pip/') then
+    if APath.StartsWith('/shared/pip/') or APath.StartsWith('/shared/asr/') then
       LHttp.ResponseTimeout := 15000;
     LHttp.HandleRedirects := False;
     if not AIgnoreCancel then
@@ -273,7 +305,10 @@ begin
     end;
     try
       // /run не повторяем автоматически: повтор выполнил бы код второй раз
-      LResponse := LHttp.Post(Trim(FSettings.BaseUrl).TrimRight(['/']) + '/sandbox' + APath, LRequestBody, nil, LHeaders);
+      if AGet then
+        LResponse := LHttp.Get(Trim(FSettings.BaseUrl).TrimRight(['/']) + '/sandbox' + APath, nil, LHeaders)
+      else
+        LResponse := LHttp.Post(Trim(FSettings.BaseUrl).TrimRight(['/']) + '/sandbox' + APath, LRequestBody, nil, LHeaders);
     except
       on E: Exception do
         if IsCancelled and not AIgnoreCancel then
@@ -410,11 +445,100 @@ begin
   Result := PostRun('{}', '/dgx/status');
 end;
 
-function TSandboxClient.ImageService(const AAction: string): TPostReply;
+function TSandboxClient.ImageService(const AAction, AProfile: string): TPostReply;
+var LBody: TJSONObject;
 begin
   if (AAction <> 'start') and (AAction <> 'stop') and (AAction <> 'status') then
     raise EArgumentException.Create('Unknown image service action');
-  Result := PostRun('{}', '/services/images/' + AAction);
+  LBody := TJSONObject.Create;
+  try
+    if AProfile <> '' then LBody.AddPair('image_backend', AProfile);
+    Result := PostRun(LBody.ToJSON, '/services/images/' + AAction);
+  finally
+    LBody.Free;
+  end;
+end;
+
+function IsAudioAttachment(const AName: string): Boolean;
+var Ext: string;
+begin
+  Ext := LowerCase(ExtractFileExt(AName));
+  Result := (Ext <> '') and (Pos(' ' + Ext + ' ',
+    ' .mp3 .m4a .mp4 .wav .ogg .oga .opus .flac .aac .webm .mkv .mov .wma .amr .3gp .aiff .aif ') > 0);
+end;
+
+function TSandboxClient.Transcribe(const AFile: TSandboxFile; const ALanguage: string): string;
+const
+  JOBS = '/shared/asr/jobs';
+var
+  Hash, Id, State: string;
+  Body, Json: TJSONValue;
+  Reply: TPostReply;
+  Watch: TStopwatch;
+begin
+  Result := '';
+  if not IsAudioAttachment(AFile.Name) or (Length(AFile.Data) = 0) then
+    raise EArgumentException.Create('Прикрепите аудиофайл или видео с аудиодорожкой.');
+  if Length(AFile.Data) > 16 * 1024 * 1024 then
+    raise EArgumentException.Create('Аудиофайл больше 16 МБ.');
+  if IsCancelled then Exit;
+  Report('Загружаю аудио…');
+  Hash := Sha256Hex(AFile.Data);
+  PutFile(Hash, AFile.Data);
+  if IsCancelled then Exit;
+  Body := TJSONObject.Create.AddPair('name', AFile.Name).AddPair('sha256', Hash)
+    .AddPair('size', TJSONNumber.Create(Length(AFile.Data))).AddPair('language', ALanguage);
+  try
+    Reply := PostRun(Body.ToJSON, JOBS);
+  finally
+    Body.Free;
+  end;
+  if Reply.Cancelled then Exit;
+  if Reply.StatusCode <> 202 then
+    raise EChatNetworkException.Create('Распознавание: ' + Reply.Text);
+  Json := TJSONObject.ParseJSONValue(Reply.Text);
+  try
+    if (Json = nil) or not Json.TryGetValue<string>('id', Id) or (Length(Id) <> 32) then
+      raise EChatNetworkException.Create('Сервер не вернул номер задачи распознавания.');
+    for var C in Id do
+      if not CharInSet(C, ['0'..'9', 'a'..'f']) then
+        raise EChatNetworkException.Create('Неверный номер задачи распознавания.');
+  finally
+    Json.Free;
+  end;
+  Report('Расшифровываю аудио…');
+  Watch := TStopwatch.StartNew;
+  while not IsCancelled and (Watch.ElapsedMilliseconds < 960000) do
+  begin
+    Reply := PostRun('', JOBS + '/' + Id, False, True);
+    if Reply.Cancelled then Exit;
+    if Reply.StatusCode <> 200 then
+      raise EChatNetworkException.Create('Распознавание: ' + Reply.Text);
+    Json := TJSONObject.ParseJSONValue(Reply.Text);
+    try
+      if (Json = nil) or not Json.TryGetValue<string>('status', State) then
+        raise EChatNetworkException.Create('Сервер вернул неверное состояние задачи.');
+      if State = 'completed' then
+      begin
+        Result := Trim(Json.GetValue<string>('text', ''));
+        if Result = '' then Result := 'Разборчивой речи не обнаружено.';
+        if Json.GetValue<Boolean>('truncated', False) then
+          Result := Result + sLineBreak + sLineBreak + '[Расшифровка обрезана по лимиту текста.]';
+        Exit;
+      end;
+      if State = 'failed' then
+        raise EChatNetworkException.Create(Json.GetValue<string>('error', 'Ошибка распознавания.'));
+    finally
+      Json.Free;
+    end;
+    for var Tick := 1 to 10 do
+    begin
+      if IsCancelled then Exit;
+      TThread.Sleep(100);
+    end;
+  end;
+  if not IsCancelled then
+    raise EChatNetworkException.Create('Истекло время ожидания распознавания.');
 end;
 
 procedure TSandboxClient.Report(const AStatus: string);
@@ -603,10 +727,6 @@ var
   LIndex: Integer;
   LItems: TJSONArray;
   LItem: TJSONValue;
-  LOut: TSandboxFile;
-  LName: string;
-  LBase64: string;
-  LSize: Int64;
   LBody: TJSONObject;
   LBodyText: string;
   LJson: TJSONValue;
@@ -700,10 +820,52 @@ begin
       Format('Песочница вернула ошибку %d', [LReply.StatusCode]));
   end;
 
-  LJson := TJSONObject.ParseJSONValue(LReply.Text);
+  Result := DecodeReply(LReply.Text, ANetwork);
+end;
+
+function TSandboxClient.Browse(const AArguments: string; ANetwork: Boolean): TSandboxResult;
+var
+  LArgs: TJSONValue;
+  LBody: TJSONObject;
+  LReply: TPostReply;
+begin
+  Result := Default(TSandboxResult);
+  Result.Cancelled := True;
+  if IsCancelled then Exit;
+  LArgs := TJSONObject.ParseJSONValue(AArguments);
+  if not (LArgs is TJSONObject) then
+  begin
+    LArgs.Free;
+    raise EChatNetworkException.Create('Некорректный запрос Playwright.');
+  end;
+  LBody := TJSONObject.Create;
   try
-    if not (LJson is TJSONObject) then
-      raise EChatNetworkException.Create('Песочница вернула некорректный JSON.');
+    LBody.AddPair('browser', LArgs);
+    LBody.AddPair('network', TJSONBool.Create(ANetwork));
+    LReply := PostRun(LBody.ToJSON);
+  finally
+    LBody.Free;
+  end;
+  if LReply.Cancelled then Exit;
+  if LReply.StatusCode <> 200 then
+    raise EChatHttpException.Create(LReply.StatusCode,
+      Format('Ошибка Playwright (HTTP %d): %s', [LReply.StatusCode, Copy(LReply.Text, 1, 1024)]));
+  Result := DecodeReply(LReply.Text, ANetwork);
+end;
+
+function TSandboxClient.DecodeReply(const AText: string; ANetwork: Boolean): TSandboxResult;
+var
+  LJson, LItem: TJSONValue;
+  LItems: TJSONArray;
+  LName, LBase64: string;
+  LSize: Int64;
+  LOut: TSandboxFile;
+begin
+  Result := Default(TSandboxResult);
+  Result.NetworkRequested := ANetwork;
+  LJson := TJSONObject.ParseJSONValue(AText);
+  try
+    ValidateSandboxReply(LJson);
     Result.Cancelled := False;
     LJson.TryGetValue<string>('status', Result.Status);
     LJson.TryGetValue<Boolean>('truncated', Result.Truncated);
@@ -713,10 +875,12 @@ begin
     LJson.TryGetValue<Boolean>('timed_out', Result.TimedOut);
     LJson.TryGetValue<Boolean>('network', Result.Network);
     LJson.TryGetValue<Integer>('duration_ms', Result.DurationMs);
+    LJson.TryGetValue<string>('vision_b64', Result.VisionBase64);
     if LJson.TryGetValue<TJSONArray>('files', LItems) then
       for LItem in LItems do
         if LItem.TryGetValue<string>('name', LName) and LItem.TryGetValue<string>('b64', LBase64) then
         begin
+          LOut := Default(TSandboxFile);
           LOut.Name := LName;
           LOut.Data := TNetEncoding.Base64String.DecodeStringToBytes(LBase64);
           Result.Files := Result.Files + [LOut];

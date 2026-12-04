@@ -24,6 +24,7 @@ import time
 import uuid
 from urllib.parse import urlsplit
 
+import audio_asr
 import orch_tools
 from shared_chats import ApiError, SKILL_NAME_RE
 
@@ -39,6 +40,7 @@ GC_INTERVAL_S = 30                                         # как часто �
 ABANDON_S = 600                                            # задача, которую никто не читает 10 минут, отменяется
 LLM_CONNECT_TIMEOUT = 10
 LLM_READ_TIMEOUT = 600
+MODEL_LOADING_PREAMBLE = "━━━━━\nllama-swap loading model: "
 SD_TIMEOUT = 10
 SD_LIMIT_S = 15 * 60
 
@@ -91,7 +93,9 @@ IMAGE_TOOL = {"type": "function", "function": {
         "prompt": {"type": "string"},
         "size": {"type": "string", "description": "Optional WIDTHxHEIGHT, multiples of 32; default 1024x1024, or reference "
                                                     "dimensions for editing"},
-        "transparent": {"type": "boolean", "description": "True for transparent PNG background"}},
+        "backend": {"type": "string", "enum": ["q8", "comfy"],
+                                    "description": "Set only if the user explicitly requests this image backend."},
+                        "transparent": {"type": "boolean", "description": "True for transparent PNG background"}},
         "required": ["prompt"]}}}
 
 SKILL_TOOL = {"type": "function", "function": {
@@ -222,9 +226,17 @@ def normalize_image_size(value):
 def parse_image_command(text):
     rest = re.sub(r"^\s*/image\s*", "", text, flags=re.I).strip()
     opts = {"png": False, "size": "", "prompt": ""}
-    if rest.startswith("--png "):
-        opts["png"] = True
-        rest = rest[6:].strip()
+    while rest.startswith("--"):
+        flag, _, rest = rest.partition(" ")
+        rest = rest.lstrip()
+        if flag == "--png":
+            opts["png"] = True
+        elif flag.startswith("--backend="):
+            opts["backend"] = image_lifecycle.image_profile(flag.partition("=")[2])
+            if not opts["backend"]:
+                raise ValueError("После --backend= укажите q8 или comfy.")
+        else:
+            raise ValueError("Неизвестный параметр /image: " + flag)
     first = rest.split(None, 1)[0] if rest else ""
     if re.match(r"^\d+\s*[x×х*]\s*\d+$", first, re.I):
         opts["size"] = re.sub(r"[×х*]", "x", first.lower())
@@ -253,7 +265,8 @@ class Job:
         self.first_text_at = 0.0        # когда пошёл первый текст ответа (для «до текста N с»)
         self.tool_s = 0.0               # сколько секунд ушло на инструменты и картинки: в скорость генерации не входит
         self.tokens = 0                 # токены ответа по usage модели (0, если модель usage не прислала)
-        self.image_size = ""            # размер картинки по умолчанию (настройка клиента): когда нет размера в команде и образца
+        self.image_size = ""  # размер по умолчанию при отсутствии размера в команде и образца
+        self.image_backend = ""
         self.base_seq = 0               # при продолжении — номер сохранённого сообщения, которое будет заменено
         self.truncated = False          # модель остановилась по лимиту токенов (finish_reason = length): ответ обрезан
         self.base = ""                  # при продолжении ответа — его уже сохранённое начало (с него начинается reply)
@@ -353,13 +366,15 @@ class Job:
 
 class Orchestrator:
     def __init__(self, store, llm_url, sd_url="", llm_key="", system_prompt="", model="", toolbox=None,
-                 image_service=None, status_provider=None):
+                 image_service=None, status_provider=None, transcriber=None, account=""):
         self.store = store
         self.toolbox = toolbox
         self.llm = Upstream(llm_url, llm_key)
         self.sd = Upstream(sd_url) if sd_url else None
         self.image_service = image_service
         self.status_provider = status_provider
+        self.transcriber = transcriber
+        self.account = account
         self.system_prompt = system_prompt
         self.store.initialize_system_prompt(system_prompt)
         self.model = model
@@ -437,6 +452,7 @@ class Orchestrator:
             default_size = normalize_image_size(data.get("image_size"))
         except ValueError:
             raise ApiError(400, "bad image_size")
+        image_backend = image_lifecycle.image_profile(data.get("image_backend"))
         tools = data.get("tools")
         if tools is not None and (not isinstance(tools, list) or any(t not in orch_tools.GROUPS for t in tools)):
             raise ApiError(400, "bad tools")
@@ -450,6 +466,7 @@ class Orchestrator:
                 raise ApiError(409, "chat is busy")
             job = Job(uuid.uuid4().hex[:16], chat_id)
             job.image_size = default_size
+            job.image_backend = image_backend
             self.jobs[job.id] = job
             self.by_chat[chat_id] = job.id
         request = {"text": text.strip(), "images": images, "retry": retry, "thinking": thinking,
@@ -514,7 +531,8 @@ class Orchestrator:
             job.finish(state)
         # название чата по смыслу: после ответа и вне задачи, чтобы клиент не ждал лишнюю модель; новое название видно в списке чатов
         if request["auto_title"] and state == "complete" and seq and known is None:
-            threading.Thread(target=self._auto_title, args=(job.chat_id,), daemon=True, name="title-" + job.id).start()
+            threading.Thread(target=self._auto_title, args=(job.chat_id, request["model"]),
+                             daemon=True, name="title-" + job.id).start()
 
     def _save_answer(self, job):
         tools = job.tools
@@ -590,6 +608,10 @@ class Orchestrator:
         rows = self.store.messages(chat_id)["messages"]
         last_user = rows[-1]
         text = last_user["content"]
+        if re.match(r"^\s*/transcribe(\s|$)", text, re.I):
+            language = text.strip().split(maxsplit=1)[1:] or [""]
+            self.say(job, self._transcribe(job, last_user.get("files", []), "", language[0].strip().lower()))
+            return "complete"
         command = None
         if re.match(r"^\s*/image(\s|$)", text, re.I):
             try:
@@ -608,7 +630,7 @@ class Orchestrator:
         """Первый PDF или текстовый файл вопроса становится документом сообщения (как в приложении: один на сообщение);
         остальные файлы доступны коду в рабочем каталоге. Возвращает (имя, текст) или None."""
         for file_id in file_ids:
-            name, data = self.store.read_file(file_id)
+            name, data = self.store.read_file(file_id, job.chat_id)
             lower = name.lower()
             if lower.endswith(".pdf") and data.startswith(b"%PDF-") and self.toolbox is not None:
                 if len(data) > MAX_DOC_PDF_BYTES:
@@ -634,6 +656,25 @@ class Orchestrator:
                     return name, text
         return None
 
+    def _transcribe(self, job, files, name="", language=""):
+        if self.transcriber is None:
+            raise ApiError(503, "Распознавание аудио не настроено")
+        matches = [item for item in files if audio_asr.is_audio(item["name"])
+                   and (not name or item["name"] == name)]
+        if len(matches) != 1:
+            raise ApiError(400, "Прикрепите один аудиофайл или укажите его точное имя.")
+        if job.cancelled:
+            raise Cancelled()
+        filename, data = self.store.read_file(matches[0]["id"], job.chat_id)
+        job.emit("status", text="Расшифровываю аудио…")
+        result = self.transcriber.run(filename, data, language)
+        if job.cancelled:
+            raise Cancelled()
+        text = result["text"].strip() or "Разборчивой речи не обнаружено."
+        if result["truncated"]:
+            text += "\n\n[Расшифровка обрезана по лимиту текста.]"
+        return text
+
     # ------------------------------------------------------------------------------------------------ продолжение ответа
     def _continue(self, job, request):
         """Дописывает последний ответ ассистента с того места, где он оборвался (vLLM continue_final_message)."""
@@ -652,7 +693,7 @@ class Orchestrator:
         return "complete"
 
     # ------------------------------------------------------------------------------------------------ название чата
-    def _auto_title(self, chat_id):
+    def _auto_title(self, chat_id, model):
         try:
             rows = self.store.messages(chat_id)["messages"]
             users = [r["content"] for r in rows if r["role"] == ROLE_USER]
@@ -673,7 +714,7 @@ class Orchestrator:
                 prompt += "\n\nПоследний вопрос: " + users[-1][:TITLE_SOURCE_CHARS]
             prompt += "\n\nПоследний ответ: " + answers[-1][:TITLE_SOURCE_CHARS]
             reply = self.llm.json("POST", "/v1/chat/completions", {
-                "model": self._resolve_model({"model": ""}), "stream": False, "max_tokens": 60,
+                "model": self._resolve_model({"model": model}), "stream": False, "max_tokens": 60,
                 "chat_template_kwargs": {"enable_thinking": False}, "messages": [{"role": "user", "content": prompt}]}, timeout=60)
             title = clean_model_title(((reply.get("choices") or [{}])[0].get("message") or {}).get("content") or "")
             if not title:
@@ -789,6 +830,9 @@ class Orchestrator:
             if note:
                 messages[0]["content"] += "\n\n" + note
         user_images = (rows[-1].get("image_base64") or "").split("\n")[0]
+        audio_files = rows[-1].get("files", [])
+        can_transcribe = self.transcriber is not None and any(audio_asr.is_audio(f["name"]) for f in audio_files)
+        audio_attempted = False
         image_done = False
         skill_tries = 0
         skill_saved = False
@@ -804,6 +848,8 @@ class Orchestrator:
                     tools.extend(image_lifecycle.TOOLS)
                 if self.status_provider is not None:
                     tools.append(dgx_status.TOOL)
+                if can_transcribe and not audio_attempted:
+                    tools.append(audio_asr.TOOL)
                 if not skill_saved:
                     tools.append(SKILL_TOOL)
             result = self._stream(job, messages, tools, request)
@@ -812,8 +858,11 @@ class Orchestrator:
             if last:
                 job.limit_reached = True
                 return "complete"
-            messages.append({"role": "assistant", "content": result["text"] or None, "tool_calls": [
-                {"id": c["id"], "type": "function", "function": {"name": c["name"], "arguments": c["args"]}} for c in result["calls"]]})
+            assistant = {"role": "assistant", "content": result["text"] or None, "tool_calls": [
+                {"id": c["id"], "type": "function", "function": {"name": c["name"], "arguments": c["args"]}} for c in result["calls"]]}
+            if result.get("reasoning"):
+                assistant["reasoning_content"] = result["reasoning"]
+            messages.append(assistant)
             for call in result["calls"]:
                 if job.cancelled:
                     raise Cancelled()
@@ -833,6 +882,17 @@ class Orchestrator:
                         tool_text = "Изображение уже создано в этом запросе. Не вызывай инструмент повторно."
                     else:
                         tool_text, image_done = self._tool_image(job, call, user_images)
+                elif call["name"] == "transcribe_audio" and can_transcribe and not audio_attempted:
+                    audio_attempted = True
+                    try:
+                        opts = json.loads(call["args"] or "{}")
+                        if not isinstance(opts, dict):
+                            raise ValueError("Invalid tool arguments")
+                        transcript = self._transcribe(job, audio_files, opts.get("name", ""), opts.get("language", ""))
+                        self.say(job, transcript + "\n\n")
+                        tool_text = transcript[:20000]
+                    except (ApiError, ValueError) as error:
+                        tool_text = "Ошибка распознавания: " + str(getattr(error, "message", error))
                 elif call["name"] == "save_skill":
                     if skill_saved:
                         tool_text = "Скилл уже сохранён в этом запросе. Не вызывай инструмент повторно."
@@ -862,7 +922,8 @@ class Orchestrator:
             prompt = str(args.get("prompt") or "").strip()
             if not prompt:
                 raise ValueError("Нужно описание изображения.")
-            opts = {"png": bool(args.get("transparent")), "size": normalize_image_size(args.get("size")), "prompt": prompt}
+            opts = {"png": bool(args.get("transparent")), "size": normalize_image_size(args.get("size")), "prompt": prompt,
+                    "backend": image_lifecycle.image_profile(args.get("backend"))}
             if opts["png"]:
                 opts["prompt"] = "This is an RGBA image with transparency. " + prompt + " The background is transparent."
             job.emit("status", text="Изображение: подключаюсь к серверу…")
@@ -908,7 +969,8 @@ class Orchestrator:
             body["add_generation_prompt"] = False
         conn = self.llm.connect(LLM_CONNECT_TIMEOUT)
         job.set_conn(conn)
-        out = {"text": "", "calls": [], "finish": "", "done": False}
+        out = {"text": "", "reasoning": "", "calls": [], "finish": "", "done": False,
+               "model": body["model"], "loading_prefix": ""}
         try:
             try:
                 conn.request("POST", self.llm.prefix + "/v1/chat/completions", body=json.dumps(body).encode("utf-8"),
@@ -949,6 +1011,32 @@ class Orchestrator:
         return out
 
     @staticmethod
+    def _model_reasoning(job, data, delta, out):
+        think = delta.get("reasoning") or delta.get("reasoning_content") or ""
+        if "loading_prefix" not in out:
+            return think
+        # llama-swap sends its loading notice in pieces, before the upstream's SSE frames.
+        loading_frame = bool(think) and data == {"choices": [{"delta": {"reasoning_content": think}}]}
+        if out.get("model_loading"):
+            if loading_frame:
+                return ""
+            out.pop("model_loading")
+            out.pop("loading_prefix")
+            job.emit("status", text="Модель «%s» готова. Жду ответ…" % out["model"])
+            return think
+        text = out.pop("loading_prefix") + think
+        if loading_frame:
+            if text.startswith(MODEL_LOADING_PREAMBLE):
+                out["loading_prefix"] = ""
+                out["model_loading"] = True
+                job.emit("status", text="Загружается модель «%s»…" % out["model"])
+                return ""
+            if MODEL_LOADING_PREAMBLE.startswith(text):
+                out["loading_prefix"] = text
+                return ""
+        return text
+
+    @staticmethod
     def _handle_line(job, line, out):
         if not line.startswith("data:"):
             return
@@ -972,8 +1060,9 @@ class Orchestrator:
             return
         choice = choices[0]
         delta = choice.get("delta") or {}
-        think = delta.get("reasoning") or delta.get("reasoning_content")
+        think = Orchestrator._model_reasoning(job, data, delta, out)
         if think:
+            out["reasoning"] = out.get("reasoning", "") + think
             job.text("think", think)
         if delta.get("content"):
             out["text"] += delta["content"]
@@ -998,6 +1087,8 @@ class Orchestrator:
     # ------------------------------------------------------------------------------------------------ картинки
     def _sd_request(self, method, path, body=None):
         if self.image_service is not None:
+            if self.account:
+                return self.image_service.api(method, path, body, owner=self.account)
             return self.image_service.api(method, path, body)
         return self.sd.json(method, path, body)
 
@@ -1006,12 +1097,16 @@ class Orchestrator:
             explicit_size = normalize_image_size(opts.get("size"))
         except ValueError as error:
             raise LlmError(str(error)) from error
+        profile = opts.get("backend") or job.image_backend
         if self.image_service is not None:
-            with self.image_service.generation(job):
-                return self._generate_image_ready(job, opts, reference, explicit_size)
+            lease = self.image_service.generation(job, profile) if profile else self.image_service.generation(job)
+            with lease:
+                return self._generate_image_ready(job, opts, reference, explicit_size, profile)
+        if profile:
+            raise LlmError("На DGX не настроено переключение профилей изображений.")
         return self._generate_image_ready(job, opts, reference, explicit_size)
 
-    def _generate_image_ready(self, job, opts, reference, explicit_size):
+    def _generate_image_ready(self, job, opts, reference, explicit_size, profile=""):
         if self.sd is None:
             raise LlmError("Генерация изображений не настроена на сервере.")
         caps = self._sd_request("GET", "/sdcpp/v1/capabilities")
@@ -1040,6 +1135,8 @@ class Orchestrator:
                 "preview_interval": 1}
         if reference:
             body["ref_images"] = [reference]
+        if profile:
+            body["image_backend"] = profile
         if job.cancelled:
             raise Cancelled()
         sd_job = self._sd_request("POST", "/sdcpp/v1/img_gen", body)             # отправку не повторяем

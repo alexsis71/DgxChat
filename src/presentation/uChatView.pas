@@ -43,6 +43,7 @@ type
     ImageBase64: string;
     /// <summary>Кнопка файла, созданного ассистентом (PDF).</summary>
     FileButton: TRectangle;
+    FilesArea: TLayout;
     /// <summary>Кнопка «[Код] code.py — открыть»: длинный код из текста ответа отдаётся файлом.</summary>
     CodeButtons: TArray<TRectangle>;
     /// <summary>Имена файлов кнопок через «|»: по ним понимаем, что набор кнопок изменился.</summary>
@@ -239,6 +240,7 @@ var
   LBubbleW: Single;
   LBubbleH: Single;
   LExtraH: Single;
+  LFilesH: Single;
   LRowH: Single;
 begin
   LAvailable := FScroll.Width - 2 * BUBBLE_MARGIN_H;
@@ -252,34 +254,40 @@ begin
   ABubble.Txt.Measure(LBubbleMax - 2 * BUBBLE_PADDING - ABubble.TextLeftExtra, LTextW, LTextH);
   LBubbleW := Min(LBubbleMax, LTextW + 2 * BUBBLE_PADDING + ABubble.TextLeftExtra + 2);
   LBubbleH := LTextH + 2 * BUBBLE_PADDING + 2;
+  LFilesH := 0;
   if ABubble.Photo <> nil then
   begin
     LBubbleW := Min(LBubbleMax, Max(LBubbleW, 240));
     LBubbleH := LBubbleH + ABubble.Photo.Height + EXTRA_GAP;
+    LFilesH := LFilesH + ABubble.Photo.Height + EXTRA_GAP;
   end;
 
   if ABubble.FileButton <> nil then
   begin
     LBubbleW := Min(LBubbleMax, Max(LBubbleW, 240));
     LBubbleH := LBubbleH + FILE_BUTTON_HEIGHT + EXTRA_GAP;
+    LFilesH := LFilesH + FILE_BUTTON_HEIGHT + EXTRA_GAP;
   end;
 
   if Length(ABubble.CodeButtons) > 0 then
   begin
     LBubbleW := Min(LBubbleMax, Max(LBubbleW, 240));
     LBubbleH := LBubbleH + Length(ABubble.CodeButtons) * (FILE_BUTTON_HEIGHT + EXTRA_GAP);
+    LFilesH := LFilesH + Length(ABubble.CodeButtons) * (FILE_BUTTON_HEIGHT + EXTRA_GAP);
   end;
 
   if Length(ABubble.AttachButtons) > 0 then
   begin
     LBubbleW := Min(LBubbleMax, Max(LBubbleW, 240));
     LBubbleH := LBubbleH + Length(ABubble.AttachButtons) * (FILE_BUTTON_HEIGHT + EXTRA_GAP);
+    LFilesH := LFilesH + Length(ABubble.AttachButtons) * (FILE_BUTTON_HEIGHT + EXTRA_GAP);
   end;
 
   if Length(ABubble.AttachImages) > 0 then
   begin
     LBubbleW := Min(LBubbleMax, Max(LBubbleW, 240));
     LBubbleH := LBubbleH + Length(ABubble.AttachImages) * (FILE_IMAGE_HEIGHT + EXTRA_GAP);
+    LFilesH := LFilesH + Length(ABubble.AttachImages) * (FILE_IMAGE_HEIGHT + EXTRA_GAP);
   end;
 
   if (ABubble.Progress <> nil) and ABubble.Progress.Visible then
@@ -288,10 +296,20 @@ begin
   LExtraH := ABubble.LinkCount * LINK_HEIGHT;
   if ABubble.Foot.Text <> '' then
     LExtraH := LExtraH + FOOT_HEIGHT;
-  ABubble.Extra.Visible := LExtraH > 0;
-  if LExtraH > 0 then
+  ABubble.FilesArea.Height := LFilesH;
+  ABubble.FilesArea.Visible := LFilesH > 0;
+  ABubble.Extra.BeginUpdate;
+  try
+    ABubble.FilesArea.Position.Y := 0;
+    ABubble.LinkBox.Position.Y := 100000;
+    ABubble.Foot.Position.Y := 200000;
+  finally
+    ABubble.Extra.EndUpdate;
+  end;
+  ABubble.Extra.Visible := LExtraH + LFilesH > 0;
+  if LExtraH + LFilesH > 0 then
   begin
-    ABubble.Extra.Height := LExtraH;
+    ABubble.Extra.Height := LExtraH + LFilesH;
     LBubbleH := LBubbleH + LExtraH + EXTRA_GAP;
     // подпись и ссылки читаются лучше в полную ширину
     if (ABubble.LinkCount > 0) or (LBubbleW < 240) then
@@ -452,16 +470,25 @@ begin
   Result.Extra.HitTest := False;
   Result.Extra.Margins.Rect := TRectF.Create(BUBBLE_PADDING, 0, BUBBLE_PADDING, EXTRA_GAP);
 
+  // Результаты и кнопки скачивания — после текста, перед источниками и подписью.
+  Result.FilesArea := TLayout.Create(Result.Extra);
+  Result.FilesArea.Parent := Result.Extra;
+  Result.FilesArea.Align := TAlignLayout.Top;
+  Result.FilesArea.Position.Y := 0;
+  Result.FilesArea.Height := 0;
+  Result.FilesArea.Visible := False;
+  Result.FilesArea.HitTest := False;
+
   Result.LinkBox := TLayout.Create(Result.Extra);
   Result.LinkBox.Parent := Result.Extra;
   Result.LinkBox.Align := TAlignLayout.Top;
-  Result.LinkBox.Position.Y := 0;
+  Result.LinkBox.Position.Y := 100000;
   Result.LinkBox.Height := 0;
   Result.LinkBox.HitTest := False;
 
   Result.Foot := CreateText(Result.Extra, '', 11, clrMuted, TTextAlign.Leading);
   Result.Foot.Align := TAlignLayout.Top;
-  Result.Foot.Position.Y := 100000;
+  Result.Foot.Position.Y := 200000;
   Result.Foot.Height := FOOT_HEIGHT;
   Result.Foot.Trimming := TTextTrimming.Character;
   Result.Foot.Visible := False;
@@ -522,11 +549,11 @@ begin
   ABubble.CodeButtons := nil;
   for LIndex := 0 to High(LNames) do
   begin
-    LButton := CreateButton(ABubble.Box, '', clrPanel2, clrAccent2, CodeClick);
+    LButton := CreateButton(ABubble.FilesArea, '', clrPanel2, clrAccent2, CodeClick);
     LButton.Align := TAlignLayout.Top;
     LButton.Height := FILE_BUTTON_HEIGHT;
     LButton.Position.Y := CODE_BUTTON_Y + LIndex;
-    LButton.Margins.Rect := TRectF.Create(BUBBLE_PADDING, EXTRA_GAP, BUBBLE_PADDING, 0);
+    LButton.Margins.Rect := TRectF.Create(0, EXTRA_GAP, 0, 0);
     LButton.HitTest := True;
     LButton.TagObject := ABubble;
     LButton.TagString := IntToStr(LIndex);
@@ -583,11 +610,11 @@ begin
         LThumbnail := LBitmap.CreateThumbnail(640, 360);
         try
           Result := TImage.Create(ABubble.Box);
-          Result.Parent := ABubble.Box;
+          Result.Parent := ABubble.FilesArea;
           Result.Align := TAlignLayout.Top;
           Result.Height := FILE_IMAGE_HEIGHT;
           Result.Position.Y := ATTACH_Y + AIndex;
-          Result.Margins.Rect := TRectF.Create(BUBBLE_PADDING, EXTRA_GAP, BUBBLE_PADDING, 0);
+          Result.Margins.Rect := TRectF.Create(0, EXTRA_GAP, 0, 0);
           Result.WrapMode := TImageWrapMode.Fit;
           Result.HitTest := True;
           Result.TagObject := ABubble;
@@ -656,11 +683,11 @@ begin
       ABubble.AttachImages := ABubble.AttachImages + [LImage];
       Continue;
     end;
-    LButton := CreateButton(ABubble.Box, '', clrPanel2, clrAccent2, AttachClick);
+    LButton := CreateButton(ABubble.FilesArea, '', clrPanel2, clrAccent2, AttachClick);
     LButton.Align := TAlignLayout.Top;
     LButton.Height := FILE_BUTTON_HEIGHT;
     LButton.Position.Y := ATTACH_Y + LIndex;
-    LButton.Margins.Rect := TRectF.Create(BUBBLE_PADDING, EXTRA_GAP, BUBBLE_PADDING, 0);
+    LButton.Margins.Rect := TRectF.Create(0, EXTRA_GAP, 0, 0);
     LButton.HitTest := True;
     LButton.TagObject := ABubble;
     LButton.TagString := IntToStr(LIndex);
@@ -702,10 +729,11 @@ begin
   ABubble.FileBase64 := ABase64;
   if ABubble.FileButton = nil then
   begin
-    ABubble.FileButton := CreateButton(ABubble.Box, '', clrPanel2, clrAccent2, FileClick);
+    ABubble.FileButton := CreateButton(ABubble.FilesArea, '', clrPanel2, clrAccent2, FileClick);
     ABubble.FileButton.Align := TAlignLayout.Top;
     ABubble.FileButton.Height := FILE_BUTTON_HEIGHT;
-    ABubble.FileButton.Margins.Rect := TRectF.Create(BUBBLE_PADDING, EXTRA_GAP, BUBBLE_PADDING, 0);
+    ABubble.FileButton.Position.Y := 1000;
+    ABubble.FileButton.Margins.Rect := TRectF.Create(0, EXTRA_GAP, 0, 0);
     ABubble.FileButton.HitTest := True;
     ABubble.FileButton.TagObject := ABubble;
   end;
@@ -791,10 +819,10 @@ begin
           if ABubble.Photo = nil then
           begin
             ABubble.Photo := TImage.Create(ABubble.Box);
-            ABubble.Photo.Parent := ABubble.Box;
+            ABubble.Photo.Parent := ABubble.FilesArea;
             ABubble.Photo.Align := TAlignLayout.Top;
             ABubble.Photo.Height := 180;
-            ABubble.Photo.Margins.Rect := TRectF.Create(BUBBLE_PADDING, EXTRA_GAP, BUBBLE_PADDING, 0);
+            ABubble.Photo.Margins.Rect := TRectF.Create(0, EXTRA_GAP, 0, 0);
             ABubble.Photo.WrapMode := TImageWrapMode.Fit;
             ABubble.Photo.HitTest := True;
             ABubble.Photo.TagObject := ABubble;

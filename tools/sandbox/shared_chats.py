@@ -388,9 +388,11 @@ class SharedStore:
                                      (chat_id, name, len(data), sha, self._now()))
         return {"id": cursor.lastrowid, "name": name, "size": len(data), "sha256": sha}
 
-    def read_file(self, file_id):
+    def read_file(self, file_id, chat_id=None):
         with self.lock:
-            row = self.db.execute("SELECT name, sha256 FROM files WHERE id = ?", (file_id,)).fetchone()
+            sql = "SELECT name, sha256 FROM files WHERE id = ?"
+            row = (self.db.execute(sql, (file_id,)) if chat_id is None else
+                   self.db.execute(sql + " AND chat_id = ?", (file_id, chat_id))).fetchone()
         if row is None:
             raise ApiError(404, "file not found")
         try:

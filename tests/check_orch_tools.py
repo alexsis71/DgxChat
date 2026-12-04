@@ -69,7 +69,12 @@ class ScriptedLlm(BaseHTTPRequestHandler):
             turn = ("calls", [("web_search", {"query": "again %d" % len(STATE["requests"])})]) if request.get("tools") else ("text", "end")
         else:
             turn = script.pop(0) if script else ("text", "ok")
-        if turn[0] == "calls":
+        if turn[0] == "reasoning_calls":
+            thought = turn[2]
+            sse(self, {"choices": [{"delta": {"reasoning": thought[:3]}}]})
+            sse(self, {"choices": [{"delta": {"reasoning_content": thought[3:]}}]})
+            sse(self, {"choices": [{"delta": {"content": "I will use a tool."}}]})
+        if turn[0] in ("calls", "reasoning_calls"):
             for index, (name, args) in enumerate(turn[1]):
                 sse(self, {"choices": [{"index": 0, "delta": {"tool_calls": [
                     {"index": index, "id": "c%d" % index, "function": {"name": name, "arguments": json.dumps(args)}}]},
@@ -198,6 +203,19 @@ def main():
         orch.status_provider = None
 
         # --- состав инструментов и подсказки в системном сообщении
+        events, requests = ask("reasoning round-trip", [
+            ("reasoning_calls", [("run_python", {"code": "print(42)"})], "first thought"),
+            ("reasoning_calls", [("run_python", {"code": "print(43)"})], "second thought"),
+            ("text", "finished")], tools=["code"], thinking="low")
+        assert events[-1]["state"] == "complete"
+        turns = [m for m in requests[-1]["messages"] if m["role"] == "assistant" and m.get("tool_calls")]
+        assert [m.get("reasoning_content") for m in turns] == ["first thought", "second thought"], turns
+        assert [m["content"] for m in turns] == ["I will use a tool.", "I will use a tool."]
+        assert len([m for m in requests[-1]["messages"] if m["role"] == "tool"]) == 2
+        assert requests[-1]["messages"][-1]["tool_call_id"] == turns[-1]["tool_calls"][0]["id"]
+        events, requests = ask("next question", [("text", "ok")])
+        assert not any(m.get("reasoning_content") for m in requests[0]["messages"]), "reasoning stays in the current tool cycle"
+
         events, requests = ask("hi", [("text", "привет")])
         names = [t["function"]["name"] for t in requests[0]["tools"]]
         for name in ("web_search", "fetch_url", "show_image", "screenshot_url", "run_python", "run_bash", "create_pdf", "save_skill"):
@@ -453,13 +471,17 @@ def main():
         chat4 = store.create_chat(question4[:40] + "…")["id"]
         STATE["title"] = "Погода в Москве"
         STATE["script"] = [("text", "Тепло.")]
-        job = orch.get(orch.start({"chat_id": chat4, "text": question4, "auto_title": True})["job_id"])
+        title_requests_start = len(STATE["requests"])
+        job = orch.get(orch.start({"chat_id": chat4, "text": question4, "auto_title": True,
+                                   "model": "model-selected-in-web"})["job_id"])
         collect(job)
         for _ in range(100):
             if store.is_auto_title(chat4):
                 break
             time.sleep(0.05)
         assert store.chat_info(chat4)["title"] == "Погода в Москве" and store.is_auto_title(chat4)
+        title_requests = [request for request in STATE["requests"][title_requests_start:] if not request["stream"]]
+        assert [request["model"] for request in title_requests] == ["model-selected-in-web"]
         orch2 = orchestrator.Orchestrator(store, llm_url, system_prompt="SYS", toolbox=orch_tools.ToolBox(store, backend, searx))
         STATE["title"] = "Погода завтра"
         STATE["script"] = [("text", "Дождь.")]

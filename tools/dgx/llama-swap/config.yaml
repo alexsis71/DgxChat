@@ -1,0 +1,24 @@
+healthCheckTimeout: 1200
+unloadTimeout: 75
+globalTTL: 0
+sendLoadingState: true
+captureBuffer: 0
+helpagent:
+  disable: true
+models:
+  qwen3.8-flash-next:
+    cmd: /usr/bin/python3 /home/alex/model-switch/llama-swap-v273/lifecycle.py start qwen
+    cmdStop: /usr/bin/python3 /home/alex/model-switch/llama-swap-v273/lifecycle.py stop qwen
+    proxy: http://127.0.0.1:8002
+  mistral-small-4:
+    cmd: /usr/bin/python3 /home/alex/model-switch/llama-swap-v273/lifecycle.py start mistral
+    cmdStop: /usr/bin/python3 /home/alex/model-switch/llama-swap-v273/lifecycle.py stop mistral
+    proxy: http://127.0.0.1:18003
+groups:
+  text:
+    swap: true
+    exclusive: true
+    members: [qwen3.8-flash-next, mistral-small-4]
+hooks:
+  on_startup:
+    preload: [qwen3.8-flash-next]

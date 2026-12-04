@@ -14,7 +14,7 @@
   const SOURCES_MARK = '\n\nИсточники:\n';
 
   // ----------------------------------------------------------------------------------------------- settings
-  const DEFAULTS = { base: '/llm', key: '', model: '', system: '', thinking: 'medium', imageSize: '' };
+  const DEFAULTS = { base: '/llm', key: '', model: '', system: '', thinking: 'medium', imageSize: '', imageBackend: '' };
   let settings = Object.assign({}, DEFAULTS);
   try {
     Object.assign(settings, JSON.parse(localStorage.getItem('dgxchat.settings') || '{}'));
@@ -60,8 +60,11 @@
   const blobUrls = new Map();
   async function fileUrl(id) {
     if (blobUrls.has(id)) return blobUrls.get(id);
-    const res = await request('GET', '/shared/files/' + id);
-    const url = URL.createObjectURL(await res.blob());
+    const target = settings;
+    const res = await request('GET', '/shared/files/' + id, undefined, undefined, true, target);
+    const blob = await res.blob();
+    if (!sameTarget(settings, target)) throw new DOMException('Account changed', 'AbortError');
+    const url = URL.createObjectURL(blob);
     blobUrls.set(id, url);
     return url;
   }
@@ -262,15 +265,18 @@
     el.className = 'msg ' + role;
     const body = document.createElement('div');
     el.appendChild(body);
+    const attachments = document.createElement('div');
+    attachments.className = 'attachments';
+    el.appendChild(attachments);
     elMessages.appendChild(el);
-    return { el, body, pic: null, think: null, thinkBody: null, prog: null, err: null };
+    return { el, body, attachments, pic: null, think: null, thinkBody: null, prog: null, err: null };
   }
   function setPicture(b, url, preview) {
     if (!b.pic) {
       b.pic = document.createElement('img');
       b.pic.className = 'pic';
       b.pic.addEventListener('click', () => openViewer(b.pic.src));
-      b.el.insertBefore(b.pic, b.body);
+      b.attachments.appendChild(b.pic);
     }
     b.pic.src = url;
     b.pic.classList.toggle('preview', !!preview);
@@ -286,7 +292,7 @@
     const box = document.createElement('div');
     box.className = 'pics';
     urls.forEach((u) => box.appendChild(makePic(u)));
-    b.el.insertBefore(box, b.body);
+    b.attachments.appendChild(box);
   }
   function fileChip(name, size, onClick) {
     const btn = document.createElement('button');
@@ -315,7 +321,7 @@
     if (msg.pdfName && msg.pdfB64) {
       box.appendChild(fileChip(msg.pdfName, 0, () => saveUrl(URL.createObjectURL(b64Blob(msg.pdfB64, 'application/pdf')), msg.pdfName)));
     }
-    if (box.childNodes.length) b.el.appendChild(box);
+    if (box.childNodes.length) b.attachments.appendChild(box);
   }
   function renderMessage(msg) {
     const b = makeBubble(msg.role);
@@ -326,7 +332,7 @@
     if (msg.role === 'user' && msg.docName) {
       const d = document.createElement('div');
       d.className = 'doc'; d.textContent = '📄 ' + msg.docName;
-      b.el.insertBefore(d, b.body);
+      b.attachments.appendChild(d);
     }
     if (msg.role === 'assistant') {
       const parts = splitSources(msg.content);
@@ -721,6 +727,7 @@
       const body = Object.assign({ chat_id: chatId, thinking: settings.thinking, auto_title: true }, extra);
       if (settings.model) body.model = settings.model;
       if (settings.imageSize) body.image_size = settings.imageSize;
+      if (settings.imageBackend) body.image_backend = settings.imageBackend;
       let created;
       try {
         created = await api('POST', '/shared/jobs', body, ctl.signal);
@@ -828,7 +835,10 @@
   }
   async function refreshList() {
     let items = [];
-    try { items = (await api('GET', '/shared/chats')).chats; } catch (e) { setStatus(e.message); }
+    const target = settings;
+    try { items = (await (await request('GET', '/shared/chats', undefined, undefined, false, target)).json()).chats || []; }
+    catch (e) { if (sameTarget(settings, target)) setStatus(e.message); }
+    if (!sameTarget(settings, target)) return;
     const ul = $('convList');
     ul.textContent = '';
     $('convEmpty').hidden = items.length > 0;
@@ -934,7 +944,14 @@
   }
   function openSettings() {
     $('setBase').value = settings.base; $('setKey').value = settings.key;
-    $('setModel').value = settings.model; $('setImageSize').value = settings.imageSize; $('setSystem').value = settings.system;
+    const model = $('setModel');
+    model.value = settings.model;
+    const custom = model.selectedIndex < 0 || model.value === '@custom';
+    if (custom) model.value = '@custom';
+    $('setModelId').value = custom ? settings.model : '';
+    $('setModelIdRow').hidden = !custom;
+    $('setImageSize').value = settings.imageSize; $('setSystem').value = settings.system;
+    $('setImageBackend').value = settings.imageBackend;
     $('settings').showModal();
     loadPromptIntoForm();
   }
@@ -950,12 +967,27 @@
       return;
     }
     const generation = promptGeneration;
-    const model = $('setModel').value.trim();
+    const model = $('setModel').value === '@custom' ? $('setModelId').value.trim() : $('setModel').value;
+    const imageBackend = $('setImageBackend').value;
     $('setSave').disabled = true;
     try {
       const value = await promptRequest(target, { text: $('setSystem').value, expected_revision: promptVersion });
       if (generation !== promptGeneration || !$('settings').open) return;
-      settings = { ...settings, ...target, model, imageSize: size, system: value.text };
+      const changedAccount = !sameTarget(settings, target);
+      settings = { ...settings, ...target, model, imageSize: size, imageBackend, system: value.text };
+      if (changedAccount) {
+        elInput.value = '';
+        if ($('viewer').open) $('viewer').close();
+        viewerImage = '';
+        $('viewerImg').removeAttribute('src');
+        for (const url of blobUrls.values()) URL.revokeObjectURL(url);
+        blobUrls.clear();
+        lastStats = null;
+        interrupted = 0;
+        newChat();
+        $('convList').textContent = '';
+        $('convEmpty').hidden = false;
+      }
       saveSettings();
       $('settings').close('saved');
       refreshList();
@@ -964,6 +996,7 @@
     } finally { if (generation === promptGeneration) $('setSave').disabled = false; }
   }
   $('settingsForm').addEventListener('submit', saveSettingsForm);
+  $('setModel').addEventListener('change', () => { $('setModelIdRow').hidden = $('setModel').value !== '@custom'; });
   $('setCancel').addEventListener('click', () => $('settings').close('cancel'));
   $('setPromptReload').addEventListener('click', () => {
     if (window.confirm('Заменить текст в поле серверной версией?')) loadPromptIntoForm();

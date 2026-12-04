@@ -15,6 +15,8 @@ type
   TChatMessage = record
     Role: TChatRole;
     Content: string;
+    /// <summary>Размышления текущего шага: возвращаются модели вместе с tool_calls, в базу истории не записываются.</summary>
+    ReasoningContent: string;
     /// <summary>Для сообщения ассистента с вызовами инструментов: JSON-массив tool_calls.</summary>
     ToolCallsJson: string;
     /// <summary>Для сообщения роли tool: id вызова, на который это ответ.</summary>
@@ -49,6 +51,7 @@ type
     ImageBaseUrl: string;
     /// <summary>Размер картинки по умолчанию WIDTHxHEIGHT; пусто = 1024x1024. Для правки фото берётся размер фото.</summary>
     ImageSize: string;
+    ImageBackend: string;
     UserName: string;
     Password: string;
     ModelName: string;
@@ -230,6 +233,7 @@ class function TChatMessage.Create(ARole: TChatRole; const AContent: string): TC
 begin
   Result.Role := ARole;
   Result.Content := AContent;
+  Result.ReasoningContent := '';
   Result.ToolCallsJson := '';
   Result.ToolCallId := '';
   Result.ImageBase64 := '';
