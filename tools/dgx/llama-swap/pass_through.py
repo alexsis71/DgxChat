@@ -11,10 +11,13 @@ llama-swap знает только модели из своего конфига
 import argparse
 import http.client
 import json
+import subprocess
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
+
+from model_control import ALIASES, CONTROL_PATH, ModelControl, SwitchError
 
 HOP_HEADERS = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
                "te", "trailer", "transfer-encoding", "upgrade"}
@@ -71,11 +74,22 @@ class PassThrough(BaseHTTPRequestHandler):
     llama_swap = "http://127.0.0.1:8032"
     main_url = "http://127.0.0.1:8002"
     thinking_map = {}
+    control = None
 
     def log_message(self, fmt, *args):
         pass
 
     def do_GET(self):
+        if self.control and self.path in (CONTROL_PATH, '/v1/models'):
+            state = self.control.snapshot()
+            if self.path == CONTROL_PATH:
+                self.send_json(200, state)
+            else:
+                models = sorted(state['models'], key=lambda row: row['id'] != state['active_model'])
+                self.send_json(200, {'object': 'list', 'data': [
+                    {'id': row['id'], 'object': 'model', 'owned_by': 'dgx', 'max_model_len': 262144}
+                    for row in models]})
+            return
         self.forward(self.llama_swap)
 
     def do_HEAD(self):
@@ -88,7 +102,13 @@ class PassThrough(BaseHTTPRequestHandler):
         self.forward(self.llama_swap)
 
     def do_POST(self):
+        if self.control and self.path == CONTROL_PATH:
+            self.select_model()
+            return
         body = self.read_body()
+        if self.control and self.path in INFERENCE_PATHS:
+            self.forward_managed(body)
+            return
         target = self.llama_swap
         if self.path in INFERENCE_PATHS:
             model = self.model_name(body)
@@ -106,6 +126,42 @@ class PassThrough(BaseHTTPRequestHandler):
         if target == self.main_url and model == "hy4-flash" and self.thinking_map:
             body = self.normalize_thinking(body)
         self.forward(target, body)
+
+    def select_model(self):
+        try:
+            length = int(self.headers.get('Content-Length', '0'))
+            if self.headers.get('Transfer-Encoding') or not 1 <= length <= 2048:
+                self.close_connection = True
+                raise ValueError('invalid length')
+            payload = json.loads(self.rfile.read(length))
+            if not isinstance(payload, dict) or set(payload) != {'model'}:
+                raise ValueError('invalid body')
+            status, state = self.control.select(payload['model'])
+            self.send_json(status, state)
+        except ValueError:
+            self.send_error_json(400, 'Ожидается JSON с полем model.')
+        except SwitchError as error:
+            self.send_error_json(error.status, str(error))
+        except (OSError, subprocess.SubprocessError) as error:
+            log(f'model-switch: {error}')
+            self.send_error_json(503, 'Сервис переключения моделей недоступен.')
+
+    def forward_managed(self, body):
+        model = self.model_name(body)
+        if model in ALIASES:
+            data = json.loads(body)
+            model = data['model'] = ALIASES[model]
+            body = json.dumps(data, ensure_ascii=False).encode()
+        if model == 'hy4-flash' and self.thinking_map:
+            body = self.normalize_thinking(body)
+        try:
+            with self.control.inference(model) as target:
+                self.forward(target, body)
+        except SwitchError as error:
+            self.send_error_json(error.status, str(error))
+        except (OSError, subprocess.SubprocessError) as error:
+            log(f'model-switch inference: {error}')
+            self.send_error_json(503, 'Сервис моделей DGX недоступен.')
 
     def normalize_thinking(self, body):
         """Уровни размышлений DgxChat (off/low/medium/xhigh) → уровни модели основного адреса.
@@ -199,10 +255,14 @@ class PassThrough(BaseHTTPRequestHandler):
             conn.close()
 
     def send_error_json(self, status, message):
-        payload = json.dumps({"error": {"message": message}}).encode()
+        self.send_json(status, {"error": {"message": message}})
+
+    def send_json(self, status, data):
+        payload = json.dumps(data, ensure_ascii=False).encode()
         try:
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
+            self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(payload)))
             self.end_headers()
             self.wfile.write(payload)
@@ -210,10 +270,11 @@ class PassThrough(BaseHTTPRequestHandler):
             pass
 
 
-def serve(listen, llama_swap, main_url, thinking_map=None):
+def serve(listen, llama_swap, main_url, thinking_map=None, managed=False):
     host, port = listen.rsplit(":", 1)
     handler = type("Handler", (PassThrough,), {"llama_swap": llama_swap, "main_url": main_url,
-                                               "thinking_map": thinking_map or {}})
+                                               "thinking_map": thinking_map or {},
+                                               "control": ModelControl(llama_swap, log) if managed else None})
     server = ThreadingHTTPServer((host, int(port)), handler)
     log("pass-through listening on %s (llama-swap %s, main %s, thinking map %s)"
         % (listen, llama_swap, main_url, thinking_map or {}))
@@ -226,10 +287,11 @@ def main():
     parser.add_argument("--listen", default="127.0.0.1:8034")
     parser.add_argument("--llama-swap", default="http://127.0.0.1:8032")
     parser.add_argument("--main", default="http://127.0.0.1:8002")
+    parser.add_argument("--managed", action="store_true", help="enable explicit DGX model selection")
     parser.add_argument("--thinking-map", default="",
                         help="уровни DgxChat → уровни модели основного адреса, напр. off=no_think,medium=high,xhigh=max")
     args = parser.parse_args()
-    server = serve(args.listen, args.llama_swap, args.main, parse_thinking_map(args.thinking_map))
+    server = serve(args.listen, args.llama_swap, args.main, parse_thinking_map(args.thinking_map), args.managed)
     try:
         threading.Event().wait()
     except KeyboardInterrupt:

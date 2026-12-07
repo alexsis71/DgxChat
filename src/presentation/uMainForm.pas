@@ -86,6 +86,8 @@ type
     FToast: TRectangle;
     FToastTimer: TTimer;
     FRenderTimer: TTimer;
+    FModelTimer: TTimer;
+    FModelQueryPending: Boolean;
     FRenderDirty: Boolean;
     FCurrentBubble: TChatBubble;
     FReply: string;
@@ -112,6 +114,7 @@ type
     procedure RenderTick(Sender: TObject);
     procedure RenderStreaming(AFlush: Boolean = False);
     procedure UpdateModelCaption;
+    procedure RefreshModelCaption(Sender: TObject);
     procedure SetBusyUi(ABusy: Boolean);
     procedure UpdateSendCaption;
     procedure InputChanged(Sender: TObject);
@@ -167,6 +170,7 @@ uses
   uImageHeader,
   uPdfClient,
   uSettingsForm,
+  uOpenAiChatClient,
   uListForm;
 
 const
@@ -488,6 +492,10 @@ begin
   FLibraryAction.OnDidCancelTaking := PhotoCancelled;
 
   FRenderTimer := TTimer.Create(Self);
+  FModelTimer := TTimer.Create(Self);
+  FModelTimer.Interval := 8000;
+  FModelTimer.OnTimer := RefreshModelCaption;
+  FModelTimer.Enabled := True;
   FRenderTimer.Enabled := False;
   FRenderTimer.Interval := RENDER_INTERVAL_MS;
   FRenderTimer.OnTimer := RenderTick;
@@ -545,6 +553,36 @@ begin
   ButtonText(FBtnModel).WordWrap := False;
   ButtonText(FBtnModel).Trimming := TTextTrimming.Character;
   ButtonText(FBtnModel).Text := LModel;
+  RefreshModelCaption(nil);
+end;
+
+procedure TfrmMain.RefreshModelCaption(Sender: TObject);
+var
+  LTarget: TChatSettings;
+  LLife: ILifetime;
+begin
+  if FModelQueryPending then Exit;
+  LTarget := FStore.Load;
+  if Trim(LTarget.BaseUrl) = '' then Exit;
+  FModelQueryPending := True;
+  LLife := FLife;
+  TOpenAiChatClient.QueryModelStateAsync(LTarget, '',
+    procedure(AState: TModelSwitchState; AError: string)
+    var
+      LCurrent: TChatSettings;
+    begin
+      if not LLife.Alive then Exit;
+      FModelQueryPending := False;
+      LCurrent := FStore.Load;
+      if (LCurrent.BaseUrl <> LTarget.BaseUrl) or (LCurrent.UserName <> LTarget.UserName) or
+        (LCurrent.Password <> LTarget.Password) then Exit;
+      if AState.ActiveModel <> '' then
+        ButtonText(FBtnModel).Text := AState.ActiveModel
+      else if AState.Supported then
+        ButtonText(FBtnModel).Text := AState.Caption
+      else if AError <> '' then
+        ButtonText(FBtnModel).Text := 'Модель DGX недоступна';
+    end);
 end;
 
 function ThinkLevelCaption(const ALevel: string): string;

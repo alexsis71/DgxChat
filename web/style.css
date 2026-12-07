@@ -96,6 +96,8 @@ dialog h3 { margin: 0 0 8px; }
 dialog label { display: block; margin: 10px 0 0; font-size: 14px; color: var(--muted); }
 dialog input, dialog textarea, dialog select { display: block; width: 100%; margin-top: 4px; background: var(--bg); border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px; }
 dialog select { color: var(--text); }
+.models-page > :not(#settings), .models-page [data-chat-setting] { display: none; }
+#modelSwitchStatus { min-height: 1.4em; }
 #viewer { width: min(96vw, 900px); }
 #viewerImg { display: block; max-width: 100%; max-height: 70vh; margin: 0 auto; border-radius: 10px; }
 

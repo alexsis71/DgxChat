@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import sys
 import time
+import urllib.error
 import urllib.request
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'qwen-b12x-20261113'))
@@ -11,6 +12,28 @@ from compare import NAME, IMAGE_SERVER, api, ensure_idle, restore_image, running
 INGRESS = 'http://127.0.0.1:8033'
 MODELS = [('mistral-small-4', 'mistral-small4-llama-swap', 18003),
           ('qwen3.8-flash-next', NAME, 8002)]
+
+
+def activate(model):
+    path = '/v1/model-switch'
+    try:
+        state = api(path, base=INGRESS)
+    except urllib.error.HTTPError as error:
+        if error.code == 404:
+            return  # The old ingress switches at the first inference request.
+        raise
+    if state['active_model'] == model:
+        return
+    api(path, {'model': model}, base=INGRESS)
+    deadline = time.monotonic() + 2500  # Cold start plus a possible rollback.
+    while time.monotonic() < deadline:
+        state = api(path, base=INGRESS)
+        if state['active_model'] == model:
+            return
+        if state['status'] != 'switching':
+            raise RuntimeError(state['error'] or str(state))
+        time.sleep(2)
+    raise TimeoutError('Model switch did not finish: ' + model)
 
 
 def generate(model):
@@ -40,6 +63,7 @@ def generate(model):
 
 def check(model, name, port):
     print('Requesting ' + model, flush=True)
+    activate(model)
     report = generate(model)
     current = api('/v1/models', base=f'http://127.0.0.1:{port}')
     assert any(row['id'] == model and row['max_model_len'] == 262144 for row in current['data'])

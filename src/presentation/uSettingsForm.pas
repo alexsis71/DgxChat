@@ -20,6 +20,8 @@ uses
   FMX.Memo.Types,
   FMX.ScrollBox,
   uChatModels,
+  uLifetime,
+  uOpenAiChatClient,
   uSharedChatRepository;
 
 type
@@ -35,6 +37,13 @@ type
     FUser: TEdit;
     FPassword: TEdit;
     FModel: TComboEdit;
+    FModelButton: TRectangle;
+    FModelStatus: TText;
+    FModelTimer: TTimer;
+    FModelState: TModelSwitchState;
+    FModelPending: Boolean;
+    FModelLegacy: Boolean;
+    FLife: ILifetime;
     FSystemPrompt: TMemo;
     FSearchToggle: TRectangle;
     FCodeToggle: TRectangle;
@@ -47,6 +56,9 @@ type
     FPromptTarget: TChatSettings;
     FPromptRevision: Int64;
     procedure ReloadPromptClick(Sender: TObject);
+    procedure RefreshModel(Sender: TObject);
+    procedure SwitchModelClick(Sender: TObject);
+    procedure LoadModelState(const ASelect: string);
     procedure BackClick(Sender: TObject);
     procedure SaveClick(Sender: TObject);
     procedure FormResized(Sender: TObject);
@@ -60,6 +72,7 @@ type
     procedure SetSettings(const AValue: TChatSettings);
   public
     constructor Create(AOwner: TComponent); override;
+    destructor Destroy; override;
     property Settings: TChatSettings read GetSettings write SetSettings;
   end;
 
@@ -101,6 +114,7 @@ var
 {$ENDIF}
 begin
   inherited Create(AOwner);
+  FLife := TLifetime.Create;
   Caption := SCaption;
   ApplyDarkForm(Self);
   TKeyboardAvoider.Create(Self);
@@ -130,8 +144,23 @@ begin
   FModel.Height := 44;
   FModel.Margins.Rect := TRectF.Create(12, 12, 12, 0);
   FModel.TextPrompt := SModelHint;
-  FModel.Items.Add('qwen3.8-flash-next');
-  FModel.Items.Add('mistral-small-4');
+  FModel.Enabled := False;
+  FModelStatus := TText.Create(Self);
+  FModelStatus.Parent := FScroll;
+  FModelStatus.Align := TAlignLayout.Top;
+  Inc(FFieldCount);
+  FModelStatus.Position.Y := 100 + FFieldCount;
+  FModelStatus.Margins.Rect := TRectF.Create(12, 4, 12, 0);
+  FModelStatus.Height := 50;
+  FModelStatus.WordWrap := True;
+  FModelStatus.Color := clrText;
+  FModelButton := AddToggle(SwitchModelClick);
+  ButtonText(FModelButton).Text := 'Переключить модель DGX';
+  FModelButton.Enabled := False;
+  FModelTimer := TTimer.Create(Self);
+  FModelTimer.Interval := 2500;
+  FModelTimer.OnTimer := RefreshModel;
+  FModelTimer.Enabled := True;
   FImageBackend := TComboBox.Create(Self);
   FImageBackend.Parent := FScroll;
   FImageBackend.Align := TAlignLayout.Top;
@@ -172,6 +201,99 @@ begin
   FSave.Height := 48;
   FSave.Position.Y := 1000;
   FSave.Margins.Rect := TRectF.Create(12, 24, 12, 24);
+end;
+
+destructor TfrmSettings.Destroy;
+begin
+  if FLife <> nil then FLife.Kill;
+  inherited;
+end;
+
+procedure TfrmSettings.RefreshModel(Sender: TObject);
+begin
+  LoadModelState('');
+end;
+
+procedure TfrmSettings.SwitchModelClick(Sender: TObject);
+begin
+  if FModel.Items.IndexOf(FModel.Text) < 0 then
+  begin
+    ShowMessage('Выберите модель из списка DGX.');
+    Exit;
+  end;
+  if FModel.Text <> FModelState.ActiveModel then
+    LoadModelState(FModel.Text);
+end;
+
+procedure TfrmSettings.LoadModelState(const ASelect: string);
+var
+  LLife: ILifetime;
+  LIsSwitch: Boolean;
+begin
+  if FModelPending or FModelLegacy then Exit;
+  if (Trim(FUrl.Text) <> FOriginal.BaseUrl) or (Trim(FUser.Text) <> FOriginal.UserName) or
+    (FPassword.Text <> FOriginal.Password) then
+  begin
+    FModelButton.Enabled := False;
+    FModelStatus.Text := 'Сохраните адрес и ключ, затем откройте настройки модели.';
+    Exit;
+  end;
+  FModelPending := True;
+  if ASelect <> '' then
+  begin
+    FModelButton.Enabled := False;
+    FModelStatus.Text := 'Отправляю запрос на переключение…';
+  end;
+  LLife := FLife;
+  LIsSwitch := ASelect <> '';
+  TOpenAiChatClient.QueryModelStateAsync(FOriginal, ASelect,
+    procedure(AState: TModelSwitchState; AError: string)
+    var
+      LModel, LSelection: string;
+      LModelsChanged: Boolean;
+    begin
+      if not LLife.Alive then Exit;
+      FModelPending := False;
+      if (Trim(FUrl.Text) <> FOriginal.BaseUrl) or (Trim(FUser.Text) <> FOriginal.UserName) or
+        (FPassword.Text <> FOriginal.Password) then Exit;
+      if AError <> '' then
+      begin
+        FModelStatus.Text := AError;
+        FModelButton.Enabled := LIsSwitch and FModel.Enabled;
+        Exit;
+      end;
+      if not AState.Supported then
+      begin
+        FModelLegacy := True;
+        FModelStatus.Text := 'Сервер не поддерживает общее переключение моделей.';
+        FModel.Enabled := True;
+        Exit;
+      end;
+      LSelection := FModel.Text;
+      if (LSelection = '') or (LSelection = FModelState.ActiveModel) or
+        (FModelState.Status = 'switching') then
+        LSelection := AState.ActiveModel;
+      if AState.TargetModel <> '' then LSelection := AState.TargetModel;
+      FModelState := AState;
+      LModelsChanged := FModel.Items.Count <> Length(AState.Models);
+      for LModel in AState.Models do
+        if FModel.Items.IndexOf(LModel) < 0 then LModelsChanged := True;
+      if LModelsChanged then
+      begin
+        FModel.Items.BeginUpdate;
+        try
+          FModel.Items.Clear;
+          for LModel in AState.Models do FModel.Items.Add(LModel);
+        finally
+          FModel.Items.EndUpdate;
+        end;
+      end;
+      if LSelection <> FModel.Text then FModel.Text := LSelection;
+      FModelStatus.Text := AState.Caption;
+      FModel.Enabled := (AState.Status <> 'switching') and (AState.Status <> 'loading') and
+        (AState.Status <> 'unavailable');
+      FModelButton.Enabled := FModel.Enabled;
+    end);
 end;
 
 function TfrmSettings.AddToggle(AOnClick: TNotifyEvent): TRectangle;
@@ -310,7 +432,10 @@ begin
   TryNormalizeImageSize(FImageSize.Text, Result.ImageSize);
   Result.UserName := Trim(FUser.Text);
   Result.Password := FPassword.Text;
-  Result.ModelName := Trim(FModel.Text);
+  if FModelState.Supported then
+    Result.ModelName := ''
+  else if FModelLegacy then
+    Result.ModelName := Trim(FModel.Text);
   Result.ImageBackend := '';
   case FImageBackend.ItemIndex of
     1: Result.ImageBackend := 'q8';
@@ -338,6 +463,7 @@ begin
   FSearchOn := AValue.SearchEnabled;
   FCodeOn := AValue.CodeEnabled;
   UpdateToggles;
+  RefreshModel(nil);
   ReloadPromptClick(nil);
 end;
 

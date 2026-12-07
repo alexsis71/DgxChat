@@ -37,7 +37,7 @@ def reload_service():
 
 
 catalog = read('http://127.0.0.1:8033', '/v1/models')
-assert [model['id'] for model in catalog['data']] == ['qwen3.8-flash-next', 'mistral-small-4']
+assert {'qwen3.8-flash-next', 'mistral-small-4'} <= {model['id'] for model in catalog['data']}
 for chat in read(service_url, '/shared/chats', token)['chats']:
     if read(service_url, f"/shared/chats/{chat['id']}/job", token).get('job_id'):
         raise RuntimeError('A Web job is still running')

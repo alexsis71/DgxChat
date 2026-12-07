@@ -6,6 +6,7 @@
   'use strict';
 
   const $ = (id) => document.getElementById(id);
+  const modelsPage = new URLSearchParams(location.search).has('models');
   const MAX_IMAGE_SIDE = 1280;
   const TITLE_MAX = 40;
   const MAX_IMAGES = 6;
@@ -14,15 +15,16 @@
   const SOURCES_MARK = '\n\nИсточники:\n';
 
   // ----------------------------------------------------------------------------------------------- settings
-  const DEFAULTS = { base: '/llm', key: '', model: '', system: '', thinking: 'medium', imageSize: '', imageBackend: '' };
+  const DEFAULTS = { base: '/llm', key: '', system: '', thinking: 'medium', imageSize: '', imageBackend: '' };
   let settings = Object.assign({}, DEFAULTS);
   try {
     Object.assign(settings, JSON.parse(localStorage.getItem('dgxchat.settings') || '{}'));
   } catch (e) { /* без хранилища работаем с настройками по умолчанию */ }
+  delete settings.model;
   function saveSettings() {
     try { localStorage.setItem('dgxchat.settings', JSON.stringify(settings)); } catch (e) { /* не страшно */ }
   }
-  const sandboxBase = (target = settings) => (target.base || '/llm').replace(/\/+$/, '') + '/sandbox';
+  const serverBase = (target) => (target.base || '/llm').replace(/\/+$/, '');
   function authHeaders(json, target = settings) {
     const h = {};
     if (json) h['Content-Type'] = 'application/json';
@@ -34,18 +36,21 @@
   class ApiError extends Error {
     constructor(status, message) { super(message); this.status = status; }
   }
-  async function request(method, path, body, signal, raw, target = settings) {
+  async function request(method, path, body, signal, raw, target = settings, prefix = '/sandbox') {
     const opts = { method, headers: authHeaders(body !== undefined && !raw, target), signal };
     if (body !== undefined) opts.body = raw ? body : JSON.stringify(body);
     let res;
-    try { res = await fetch(sandboxBase(target) + path, opts); } catch (e) {
+    try { res = await fetch(serverBase(target) + prefix + path, opts); } catch (e) {
       if (e.name === 'AbortError') throw e;
       throw new ApiError(0, 'Нет связи с сервером: ' + e.message);
     }
     if (res.status === 401) throw new ApiError(401, 'Сервер отклонил ключ (401). Укажите ключ в настройках.');
     if (!res.ok) {
       let msg = '';
-      try { msg = (await res.json()).error || ''; } catch (e) { /* не JSON */ }
+      try {
+        const error = (await res.json()).error;
+        msg = typeof error === 'string' ? error : error?.message || '';
+      } catch (e) { /* не JSON */ }
       throw new ApiError(res.status, msg || ('Ошибка сервера ' + res.status));
     }
     return res;
@@ -496,7 +501,10 @@
     preparing = true;
     setBusy(true);
     const ids = [];
+    let model;
     try {
+      model = await chatModel(text, ctl.signal);
+      if (!current()) return;
       const target = await ensureConv(text, chat, ctl.signal);
       if (!current()) return;
       conv = target;
@@ -529,7 +537,7 @@
     notice = '';
     renderAll();
     preparing = false;
-    await runJob(body, '');
+    await runJob(body, '', model);
   }
 
   async function retryLast() {
@@ -714,7 +722,7 @@
     }
   }
 
-  async function runJob(extra, base) {
+  async function runJob(extra, base, resolvedModel) {
     const chatId = conv.id;
     const view = leaveView(), ctl = new AbortController();
     controller = ctl;
@@ -725,11 +733,12 @@
     scrollDown(true);
     try {
       const body = Object.assign({ chat_id: chatId, thinking: settings.thinking, auto_title: true }, extra);
-      if (settings.model) body.model = settings.model;
       if (settings.imageSize) body.image_size = settings.imageSize;
       if (settings.imageBackend) body.image_backend = settings.imageBackend;
       let created;
       try {
+        const model = resolvedModel ?? await chatModel(messages.findLast(m => m.role === 'user')?.content, ctl.signal);
+        if (model) body.model = model;
         created = await api('POST', '/shared/jobs', body, ctl.signal);
       } catch (e) {
         if (e.name === 'AbortError') return;
@@ -944,19 +953,15 @@
   }
   function openSettings() {
     $('setBase').value = settings.base; $('setKey').value = settings.key;
-    const model = $('setModel');
-    model.value = settings.model;
-    const custom = model.selectedIndex < 0 || model.value === '@custom';
-    if (custom) model.value = '@custom';
-    $('setModelId').value = custom ? settings.model : '';
-    $('setModelIdRow').hidden = !custom;
     $('setImageSize').value = settings.imageSize; $('setSystem').value = settings.system;
     $('setImageBackend').value = settings.imageBackend;
     $('settings').showModal();
-    loadPromptIntoForm();
+    resetModelForm();
+    if (!modelsPage) loadPromptIntoForm();
   }
   async function saveSettingsForm(e) {
     e.preventDefault();
+    if (modelsPage) { resetModelForm(); return; }
     if ($('setSave').disabled) return;
     const size = normalizeImageSize($('setImageSize').value);
     if (size === null) { $('setPromptStatus').textContent = 'Размер картинки: кратно 32, от 64 до 4096, например 1024x768.'; return; }
@@ -967,14 +972,13 @@
       return;
     }
     const generation = promptGeneration;
-    const model = $('setModel').value === '@custom' ? $('setModelId').value.trim() : $('setModel').value;
     const imageBackend = $('setImageBackend').value;
     $('setSave').disabled = true;
     try {
       const value = await promptRequest(target, { text: $('setSystem').value, expected_revision: promptVersion });
       if (generation !== promptGeneration || !$('settings').open) return;
       const changedAccount = !sameTarget(settings, target);
-      settings = { ...settings, ...target, model, imageSize: size, imageBackend, system: value.text };
+      settings = { ...settings, ...target, imageSize: size, imageBackend, system: value.text };
       if (changedAccount) {
         elInput.value = '';
         if ($('viewer').open) $('viewer').close();
@@ -991,12 +995,12 @@
       saveSettings();
       $('settings').close('saved');
       refreshList();
+      refreshModel();
     } catch (error) {
       if (generation === promptGeneration) $('setPromptStatus').textContent = error.message;
     } finally { if (generation === promptGeneration) $('setSave').disabled = false; }
   }
   $('settingsForm').addEventListener('submit', saveSettingsForm);
-  $('setModel').addEventListener('change', () => { $('setModelIdRow').hidden = $('setModel').value !== '@custom'; });
   $('setCancel').addEventListener('click', () => $('settings').close('cancel'));
   $('setPromptReload').addEventListener('click', () => {
     if (window.confirm('Заменить текст в поле серверной версией?')) loadPromptIntoForm();
@@ -1009,6 +1013,115 @@
       if (sameTarget(target, settings)) { settings.system = value.text; saveSettings(); }
     } catch (e) { /* при открытии настроек покажем ошибку; модель использует серверный промпт */ }
   }
+
+  // The text model is shared across clients, independently of local settings.
+  let modelState = null, modelGeneration = 0, modelTimer = 0, modelSubmitting = false;
+  const modelSelect = $('setModel'), modelStatus = $('modelSwitchStatus'), switchButton = $('switchModel');
+  async function modelRequest(target, model, signal = AbortSignal.timeout(10000)) {
+    const body = model === undefined ? undefined : { model };
+    return (await request(body ? 'POST' : 'GET', '/v1/model-switch', body,
+      signal, false, target, '')).json();
+  }
+  async function chatModel(text, signal) {
+    if (/^\s*\/(image|transcribe)(\s|$)/i.test(text || '')) return '';
+    const target = settings;
+    try {
+      const state = await modelRequest(target, undefined, AbortSignal.any([signal, AbortSignal.timeout(10000)]));
+      if (target !== settings) throw new DOMException('Account changed', 'AbortError');
+      $('activeModel').textContent = modelMessage(state);
+      if (!state.active_model) throw new Error(modelMessage(state));
+      return state.active_model;
+    } catch (error) {
+      if (error.status === 404) return '';
+      throw error;
+    }
+  }
+  function modelLabel(state, id) { return state.models.find((m) => m.id === id)?.name || id; }
+  function modelMessage(state) {
+    if (state.status === 'switching') {
+      if (state.phase === 'rollback') return 'Восстанавливается прежняя модель…';
+      if (state.phase === 'stopping') return 'Останавливается текущая модель…';
+      return 'Загружается ' + modelLabel(state, state.target_model) + '…';
+    }
+    if (state.error) return state.error;
+    if (state.active_model) return 'Активна ' + modelLabel(state, state.active_model);
+    if (state.status === 'loading') return 'Модель загружается…';
+    return 'Активной модели нет.';
+  }
+  function updateSwitchButton() {
+    switchButton.disabled = modelSelect.disabled || !modelSelect.value || modelSelect.value === modelState?.active_model;
+  }
+  function renderModelForm(state) {
+    const changed = modelSelect.value && modelSelect.value !== modelState?.active_model;
+    const selection = state.target_model || (changed ? modelSelect.value : state.active_model);
+    if (!modelState || state.models.length !== modelState.models.length ||
+        state.models.some((m, i) => m.id !== modelState.models[i].id || m.name !== modelState.models[i].name)) {
+      modelSelect.replaceChildren(new Option('Выберите модель', ''),
+        ...state.models.map(m => new Option(m.name, m.id)));
+    }
+    modelState = state;
+    if (modelSelect.value !== (selection || '')) modelSelect.value = selection || '';
+    const message = modelMessage(state);
+    if (modelStatus.textContent !== message) modelStatus.textContent = message;
+    modelSelect.disabled = modelSubmitting || ['switching', 'loading', 'unavailable'].includes(state.status);
+    updateSwitchButton();
+  }
+  async function refreshModel() {
+    const open = $('settings').open, target = open ? formTarget() : settings;
+    const generation = ++modelGeneration;
+    clearTimeout(modelTimer);
+    try {
+      const state = await modelRequest(target);
+      if (generation !== modelGeneration) return;
+      if (sameTarget(target, settings)) $('activeModel').textContent = modelMessage(state);
+      if (open && $('settings').open && sameTarget(target, formTarget())) renderModelForm(state);
+    } catch (error) {
+      if (generation !== modelGeneration) return;
+      if (sameTarget(target, settings)) $('activeModel').textContent = '';
+      if (open && $('settings').open) {
+        modelSelect.disabled = true;
+        updateSwitchButton();
+        modelStatus.textContent = error.status === 404 ? 'На сервере нет API переключения моделей.' : error.message;
+      }
+    } finally {
+      if (generation === modelGeneration) {
+        modelTimer = setTimeout(() => { if (!document.hidden && !modelSubmitting) refreshModel(); }, open ? 2000 : 10000);
+      }
+    }
+  }
+  function resetModelForm() {
+    modelState = null;
+    modelSelect.replaceChildren();
+    modelSelect.disabled = true;
+    switchButton.disabled = true;
+    modelStatus.textContent = 'Проверяю состояние DGX…';
+    refreshModel();
+  }
+  modelSelect.addEventListener('change', updateSwitchButton);
+  switchButton.addEventListener('click', async () => {
+    const target = formTarget(), model = modelSelect.value;
+    modelSubmitting = true;
+    ++modelGeneration;
+    modelSelect.disabled = switchButton.disabled = true;
+    modelStatus.textContent = 'Отправляю запрос на переключение…';
+    try {
+      const state = await modelRequest(target, model);
+      if ($('settings').open && sameTarget(target, formTarget())) renderModelForm(state);
+    } catch (error) {
+      if ($('settings').open && sameTarget(target, formTarget())) modelStatus.textContent = error.message;
+    } finally {
+      modelSubmitting = false;
+      if ($('settings').open && sameTarget(target, formTarget())) {
+        modelSelect.disabled = !modelState || ['switching', 'loading', 'unavailable'].includes(modelState.status);
+        updateSwitchButton();
+      }
+      clearTimeout(modelTimer);
+      modelTimer = setTimeout(refreshModel, 3500);
+    }
+  });
+  for (const id of ['setBase', 'setKey']) $(id).addEventListener('change', resetModelForm);
+  $('settings').addEventListener('close', refreshModel);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden && !modelSubmitting) refreshModel(); });
 
   // ----------------------------------------------------------------------------------------------- wiring
   elSend.addEventListener('click', send);
@@ -1041,8 +1154,17 @@
   $('thinking').addEventListener('change', () => { settings.thinking = $('thinking').value; saveSettings(); });
 
   async function init() {
+    if (modelsPage) {
+      document.title = $('settingsTitle').textContent = 'Модели DGX';
+      document.body.classList.add('models-page');
+      $('backToChat').hidden = false;
+      $('setSave').textContent = 'Обновить статус';
+      $('settings').addEventListener('cancel', (event) => event.preventDefault());
+      openSettings();
+      return;
+    }
     newChat();
-    await Promise.all([refreshList(), refreshPromptCache()]);
+    await Promise.all([refreshList(), refreshPromptCache(), refreshModel()]);
   }
   init();
 })();

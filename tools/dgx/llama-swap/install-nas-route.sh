@@ -13,7 +13,7 @@ work=$(mktemp -d)
 trap 'rm -f "$work/candidate"; rmdir "$work"' EXIT
 umask 077
 curl -fsS --connect-timeout 4 --max-time 8 http://10.8.0.10:8033/v1/models |
-    python3 -c 'import json,sys; assert [m["id"] for m in json.load(sys.stdin)["data"]] == ["qwen3.8-flash-next", "mistral-small-4"]'
+    python3 -c 'import json,sys; assert {"qwen3.8-flash-next", "mistral-small-4"} <= {m["id"] for m in json.load(sys.stdin)["data"]}'
 python3 - "$conf" "$work/candidate" <<'PY'
 from pathlib import Path
 import re

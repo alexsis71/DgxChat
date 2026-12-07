@@ -36,6 +36,7 @@
         <option value="xhigh">Высокий</option>
       </select>
     </label>
+    <span id="activeModel" class="muted"></span>
     <span id="status" class="muted"></span>
   </div>
   <div class="row">
@@ -48,27 +49,24 @@
 
 <dialog id="settings">
   <form id="settingsForm" method="dialog">
-    <h3>Настройки</h3>
+    <h3 id="settingsTitle">Настройки</h3>
     <label>Адрес сервера<input id="setBase" autocomplete="off" placeholder="/llm"></label>
     <label>Ключ API (Bearer)<input id="setKey" type="password" autocomplete="off"></label>
-    <label>Модель чата<select id="setModel">
-      <option value="">Первая с сервера</option>
-      <option value="qwen3.8-flash-next">Qwen 3.8 Flash Next</option>
-      <option value="mistral-small-4">Mistral Small 4</option>
-      <option value="@custom">Указать идентификатор…</option>
-    </select></label>
-    <label id="setModelIdRow" hidden>Идентификатор модели<input id="setModelId" autocomplete="off"></label>
-    <label>Генератор изображений<select id="setImageBackend">
+    <label>Модель DGX<select id="setModel" disabled></select></label>
+    <p id="modelSwitchStatus" role="status"></p>
+    <button id="switchModel" type="button" disabled>Переключить модель для всех клиентов</button>
+    <label data-chat-setting>Генератор изображений<select id="setImageBackend">
       <option value="">Текущий профиль DGX</option>
       <option value="q8">Стандартный (Q8_0)</option>
       <option value="comfy">ComfyUI</option>
     </select></label>
-    <label>Размер картинки по умолчанию, например 1024x768 (пусто — 1024x1024)<input id="setImageSize" autocomplete="off" placeholder="1024x1024"></label>
-    <label>Общий системный промпт (на сервере)<textarea id="setSystem" rows="8"></textarea></label>
-    <p id="setPromptStatus" role="status"></p>
-    <button id="setPromptReload" type="button">Загрузить с сервера (заменить текст)</button>
+    <label data-chat-setting>Размер картинки по умолчанию, например 1024x768 (пусто — 1024x1024)<input id="setImageSize" autocomplete="off" placeholder="1024x1024"></label>
+    <label data-chat-setting>Общий системный промпт (на сервере)<textarea id="setSystem" rows="8"></textarea></label>
+    <p data-chat-setting id="setPromptStatus" role="status"></p>
+    <button data-chat-setting id="setPromptReload" type="button">Загрузить с сервера (заменить текст)</button>
     <div class="row end">
-      <button id="setCancel" type="button">Отмена</button>
+      <a id="backToChat" href="./" hidden>Открыть чат</a>
+      <button data-chat-setting id="setCancel" type="button">Отмена</button>
       <button id="setSave" type="submit" class="primary">Сохранить</button>
     </div>
   </form>

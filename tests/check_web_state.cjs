@@ -18,20 +18,23 @@ function element() {
     addEventListener(name, fn) { this.listeners[name] = fn; },
     appendChild(child) { this.children.push(child); return child; },
     append(...children) { this.children.push(...children); },
+    replaceChildren(...children) { this.children = children; this.value = children[0]?.value || ''; },
     focus() {}, setAttribute() {},
     showModal() { this.open = true; },
     close(value) { this.open = false; this.returnValue = value; if (this.listeners.close) this.listeners.close(); },
   };
 }
-function app(route = () => ({})) {
-  const nodes = new Map(), calls = [], timers = new Set();
+function app(route = () => ({}), modelRoute) {
+  const nodes = new Map(), calls = [], modelCalls = [], timers = new Set();
   const el = (id) => {
     if (!nodes.has(id)) nodes.set(id, element());
     return nodes.get(id);
   };
   let timerId = 0;
   const context = {
-    AbortController, DOMException, URL, Blob, console,
+    AbortController, AbortSignal, DOMException, URL, URLSearchParams, Blob, console,
+    location: { search: '' },
+    Option: function(text, value) { this.text = text; this.value = value; },
     localStorage: { getItem: () => null, setItem() {} },
     document: { getElementById: el, createElement: element, querySelectorAll: () => [], addEventListener() {} },
     window: { innerHeight: 800, matchMedia: () => ({ matches: false }), confirm: () => true },
@@ -40,6 +43,11 @@ function app(route = () => ({})) {
     clearTimeout: (id) => timers.delete(id), clearInterval: (id) => timers.delete(id),
     fetch: async (url, options) => {
       const call = { url, ...options };
+      if (url.endsWith('/v1/model-switch')) {
+        modelCalls.push(call);
+        if (!modelRoute) return { status: 404, ok: false, json: async () => ({}) };
+        return { status: 200, ok: true, json: async () => modelRoute(call) };
+      }
       calls.push(call);
       return { status: 200, ok: true, json: async () => route(call) };
     },
@@ -68,10 +76,39 @@ function app(route = () => ({})) {
     };
   })();`);
   vm.runInNewContext(source, context, { filename });
-  return { api: context.appTest, el, calls, timers };
+  return { api: context.appTest, el, calls, modelCalls, timers };
 }
 const row = (text) => ({ seq: 1, role: 1, content: text });
 const flush = () => new Promise((resolve) => setImmediate(resolve));
+
+test('model settings read the shared state and apply one explicit switch', async () => {
+  const models = [{ id: 'flash', name: 'Flash' }, { id: 'hy4', name: 'Hy4' }];
+  const a = app(() => ({ text: '', revision: 1 }), (call) => call.method === 'POST'
+    ? { models, status: 'switching', active_model: null, target_model: 'hy4', phase: 'starting' }
+    : { models, status: 'ready', active_model: 'flash' });
+  a.api.openSettings(); await flush();
+  assert.equal(a.el('setModel').value, 'flash');
+  assert.equal(a.el('switchModel').disabled, true);
+  a.el('setModel').value = 'hy4';
+  a.el('setModel').listeners.change();
+  assert.equal(a.el('switchModel').disabled, false);
+  await a.el('switchModel').listeners.click();
+  assert.deepEqual(JSON.parse(a.modelCalls.find(c => c.method === 'POST').body), { model: 'hy4' });
+  assert.match(a.el('modelSwitchStatus').textContent, /Hy4/);
+  assert.equal(a.el('setModel').disabled, true);
+  assert.equal(a.api.settings().model, undefined);
+});
+
+test('text draft stays in the composer while the active model switches', async () => {
+  const a = app(undefined, () => ({
+    models: [{ id: 'hy4', name: 'Hy4' }], status: 'switching', target_model: 'hy4', phase: 'starting',
+  }));
+  a.el('input').value = 'Draft';
+  await a.api.send();
+  assert.equal(a.el('input').value, 'Draft');
+  assert.equal(a.calls.some(c => c.method === 'POST'), false);
+  assert.match(a.el('status').textContent, /Hy4/);
+});
 
 test('settings loads server prompt, saves revision and keeps blank chat', async () => {
   let prompt = { text: 'SERVER', revision: 4 };
@@ -209,6 +246,7 @@ test('New during chat creation cancels preparation without starting a job', asyn
   a.el('input').value = 'first question';
   const sending = a.api.send();
   assert.equal(a.api.state().busy, true);
+  await flush();
   a.api.newChat();
   created.resolve({ id: 99, title: 'late creation' });
   await sending;
@@ -223,6 +261,7 @@ test('second click during preparation stops it instead of creating another chat'
   const a = app(() => created.promise);
   a.el('input').value = 'first question';
   const sending = a.api.send();
+  await flush();
   await a.api.send();
   created.resolve({ id: 99, title: 'late creation' });
   await sending;

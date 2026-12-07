@@ -6,23 +6,22 @@
 http://:8033 {
     bind 127.0.0.1 10.8.0.10
 
-    @catalog {
+    @model_reads {
         remote_ip 127.0.0.1 10.8.0.1
         method GET
-        path /v1/models
+        path /v1/models /v1/model-switch
     }
-    handle @catalog {
-        header Content-Type application/json
-        respond `{"object":"list","data":[{"id":"qwen3.8-flash-next","object":"model","owned_by":"dgx","max_model_len":262144},{"id":"mistral-small-4","object":"model","owned_by":"dgx","max_model_len":262144}]}` 200
+    handle @model_reads {
+        reverse_proxy 127.0.0.1:8034
     }
 
     @inference {
         remote_ip 127.0.0.1 10.8.0.1
         method POST
-        path /v1/chat/completions /v1/completions
+        path /v1/chat/completions /v1/completions /v1/model-switch
     }
     handle @inference {
-        reverse_proxy 127.0.0.1:8032 {
+        reverse_proxy 127.0.0.1:8034 {
             flush_interval -1
         }
     }

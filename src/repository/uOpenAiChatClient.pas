@@ -18,6 +18,17 @@ uses
   uHttpRetry;
 
 type
+  TModelSwitchState = record
+    Supported: Boolean;
+    Status: string;
+    ActiveModel: string;
+    TargetModel: string;
+    Phase: string;
+    Error: string;
+    Models: TArray<string>;
+    function Caption: string;
+  end;
+
   /// <summary>Приёмник тела ответа: режет поток на строки SSE по мере поступления байт.</summary>
   TSseLineStream = class(TStream)
   private
@@ -42,6 +53,7 @@ type
   private
     FAudioAvailable: Boolean;
     FSettings: TChatSettings;
+    FResolvedModel: string;
     FCancelFlag: Integer;
     FDoneSeen: Boolean;
     FFinishSeen: Boolean;
@@ -72,6 +84,10 @@ type
     procedure HandleSseLine(const ALine, AModel: string; const ADelta, AReasoning, AStatus: TChatDeltaProc);
   public
     constructor Create(const ASettings: TChatSettings);
+    class function QueryModelState(const ASettings: TChatSettings;
+      const ASelect: string = ''): TModelSwitchState; static;
+    class procedure QueryModelStateAsync(const ASettings: TChatSettings; const ASelect: string;
+      const AComplete: TProc<TModelSwitchState, string>); static;
     function StreamChat(const AMessages: TArray<TChatMessage>; const ADelta, AReasoning: TChatDeltaProc;
       AAllowTools: Boolean; out AToolCalls: TArray<TToolCall>; const AStatus: TChatDeltaProc = nil): TChatFinish;
     function ListModels: TArray<string>;
@@ -86,6 +102,20 @@ type
   end;
 
 implementation
+
+function TModelSwitchState.Caption: string;
+begin
+  if Status = 'switching' then
+  begin
+    if Phase = 'rollback' then Exit('Восстанавливается прежняя модель…');
+    if Phase = 'stopping' then Exit('Останавливается текущая модель…');
+    Exit('Загружается ' + TargetModel + '…');
+  end;
+  if Error <> '' then Exit(Error);
+  if ActiveModel <> '' then Exit('Активна ' + ActiveModel);
+  if Status = 'loading' then Exit('Модель загружается…');
+  Result := 'Активной модели DGX нет.';
+end;
 
 const
   RAW_LIMIT = 4096;
@@ -421,10 +451,126 @@ begin
   end;
 end;
 
+class function TOpenAiChatClient.QueryModelState(const ASettings: TChatSettings;
+  const ASelect: string): TModelSwitchState;
+var
+  LHttp: THTTPClient;
+  LResponse: IHTTPResponse;
+  LHeaders: TNetHeaders;
+  LAuth, LUrl, LMessage, LId: string;
+  LJson, LEntry: TJSONValue;
+  LObj, LBody: TJSONObject;
+  LModels: TJSONArray;
+  LStream: TStringStream;
+begin
+  Result := Default(TModelSwitchState);
+  if Trim(ASettings.BaseUrl) = '' then Exit;
+  LUrl := Trim(ASettings.BaseUrl).TrimRight(['/']) + '/v1/model-switch';
+  LAuth := uChatAuth.BuildAuthHeader(ASettings);
+  LHeaders := [TNetHeader.Create('Accept', 'application/json')];
+  if LAuth <> '' then
+    LHeaders := LHeaders + [TNetHeader.Create('Authorization', LAuth)];
+  LHttp := THTTPClient.Create;
+  try
+    LHttp.ConnectionTimeout := 4000;
+    LHttp.ResponseTimeout := 10000;
+    LHttp.HandleRedirects := False;
+    if ASelect = '' then
+      LResponse := LHttp.Get(LUrl, nil, LHeaders)
+    else
+    begin
+      LHeaders := LHeaders + [TNetHeader.Create('Content-Type', 'application/json')];
+      LBody := TJSONObject.Create;
+      try
+        LBody.AddPair('model', ASelect);
+        LStream := TStringStream.Create(LBody.ToJSON, TEncoding.UTF8);
+        try
+          LResponse := LHttp.Post(LUrl, LStream, nil, LHeaders);
+        finally
+          LStream.Free;
+        end;
+      finally
+        LBody.Free;
+      end;
+    end;
+    if (LResponse.StatusCode = 404) and (ASelect = '') then Exit;
+    LJson := TJSONObject.ParseJSONValue(LResponse.ContentAsString(TEncoding.UTF8));
+    try
+      if not (LResponse.StatusCode in [200, 202]) then
+      begin
+        LMessage := '';
+        if LJson <> nil then
+          LJson.TryGetValue<string>('error.message', LMessage);
+        if LMessage = '' then
+          LMessage := Format('Ошибка выбора модели DGX (HTTP %d).', [LResponse.StatusCode]);
+        raise EChatHttpException.Create(LResponse.StatusCode, LMessage);
+      end;
+      if not (LJson is TJSONObject) then
+        raise EChatException.Create('Некорректный ответ API выбора модели DGX.');
+      LObj := TJSONObject(LJson);
+      if not LObj.TryGetValue<string>('status', Result.Status) or
+         not LObj.TryGetValue<TJSONArray>('models', LModels) then
+        raise EChatException.Create('Нет состояния или каталога моделей DGX.');
+      if LObj.GetValue('active_model') is TJSONString then
+        Result.ActiveModel := LObj.GetValue('active_model').Value;
+      if LObj.GetValue('target_model') is TJSONString then
+        Result.TargetModel := LObj.GetValue('target_model').Value;
+      LObj.TryGetValue<string>('phase', Result.Phase);
+      LObj.TryGetValue<string>('error', Result.Error);
+      for LEntry in LModels do
+        if LEntry.TryGetValue<string>('id', LId) then
+          Result.Models := Result.Models + [LId];
+      Result.Supported := True;
+    finally
+      LJson.Free;
+    end;
+  finally
+    LHttp.Free;
+  end;
+end;
+
+class procedure TOpenAiChatClient.QueryModelStateAsync(const ASettings: TChatSettings; const ASelect: string;
+  const AComplete: TProc<TModelSwitchState, string>);
+var
+  LSettings: TChatSettings;
+  LSelect: string;
+  LComplete: TProc<TModelSwitchState, string>;
+  LState: TModelSwitchState;
+  LError: string;
+begin
+  LSettings := ASettings;
+  LSelect := ASelect;
+  LComplete := AComplete;
+  TThread.CreateAnonymousThread(
+    procedure
+    begin
+      try
+        LState := QueryModelState(LSettings, LSelect);
+      except
+        on E: Exception do LError := E.Message;
+      end;
+      TThread.ForceQueue(nil,
+        procedure
+        begin
+          LComplete(LState, LError);
+        end);
+    end).Start;
+end;
+
 function TOpenAiChatClient.ResolveModel: string;
 var
   LModels: TArray<string>;
+  LState: TModelSwitchState;
 begin
+  if FResolvedModel <> '' then Exit(FResolvedModel);
+  LState := QueryModelState(FSettings);
+  if LState.Supported then
+  begin
+    if LState.ActiveModel = '' then
+      raise EChatNetworkException.Create(LState.Caption);
+    FResolvedModel := LState.ActiveModel;
+    Exit(FResolvedModel);
+  end;
   if FSettings.ModelName <> '' then
     Exit(FSettings.ModelName);
 
