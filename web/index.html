@@ -4,81 +4,189 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; base-uri 'none'; form-action 'none'">
-<meta name="theme-color" content="#0a1210">
+<meta name="theme-color" content="#16191a">
 <title>DgxChat</title>
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
-<header id="bar">
-  <button id="btnMenu" class="icon" aria-label="История">☰</button>
-  <div id="title">DgxChat</div>
-  <button id="btnNew" class="icon" aria-label="Новый чат">＋</button>
-  <button id="btnSettings" class="icon" aria-label="Настройки">⚙</button>
-</header>
+<svg hidden aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+  <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></symbol>
+  <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+  <symbol id="i-collapse" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6"/><path d="m16 16 4 4"/></symbol>
+  <symbol id="i-settings" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v3m0 14v3M2 12h3m14 0h3M5 5l2 2m10 10 2 2M5 19l2-2M17 7l2-2"/><circle cx="12" cy="12" r="7"/></symbol>
+  <symbol id="i-server" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="7" rx="2"/><rect x="4" y="13" width="16" height="7" rx="2"/><path d="M8 7.5h.01M8 16.5h.01M12 7.5h4m-4 9h4"/></symbol>
+  <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+  <symbol id="i-clip" viewBox="0 0 24 24"><path d="m21 11-9 9a5 5 0 0 1-7-7L15 3a3 3 0 0 1 4 4l-10 10a1 1 0 0 1-2-2l9-9"/></symbol>
+  <symbol id="i-send" viewBox="0 0 24 24"><path d="M12 19V5m-6 6 6-6 6 6"/></symbol>
+  <symbol id="i-stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor"/></symbol>
+  <symbol id="i-tools" viewBox="0 0 24 24"><path d="M4 7h16M4 17h16"/><circle cx="9" cy="7" r="2" fill="var(--surface)"/><circle cx="15" cy="17" r="2" fill="var(--surface)"/></symbol>
+  <symbol id="i-code" viewBox="0 0 24 24"><path d="m8 6-6 6 6 6m8-12 6 6-6 6m-2-15-4 18"/></symbol>
+  <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/></symbol>
+  <symbol id="i-chart" viewBox="0 0 24 24"><path d="M4 4v16h16M9 15v-3m5 3V8m5 7V5"/></symbol>
+  <symbol id="i-image" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="9" r="1"/><path d="m3 17 5-4 4 3 4-5 5 6"/></symbol>
+  <symbol id="i-file" viewBox="0 0 24 24"><path d="M6 3h7l5 5v13H6zM13 3v6h5M9 13h6m-6 4h6"/></symbol>
+  <symbol id="i-audio" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="12" rx="3"/><path d="M6 11v1a6 6 0 0 0 12 0v-1m-6 7v3m-3 0h6"/></symbol>
+  <symbol id="i-more" viewBox="0 0 24 24"><path d="M5 12h.01M12 12h.01M19 12h.01" stroke-width="3"/></symbol>
+  <symbol id="i-chat" viewBox="0 0 24 24"><path d="M20 17H9l-5 4V5h16z"/></symbol>
+  <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3m3 0-1 13H7L6 7m4 4v5m4-5v5"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M15 4H4v11"/></symbol>
+  <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></symbol>
+  <symbol id="i-retry" viewBox="0 0 24 24"><path d="M4 10a8 8 0 1 1 1 8m-1-8V4m0 6h6"/></symbol>
+  <symbol id="i-continue" viewBox="0 0 24 24"><path d="M5 5v5a4 4 0 0 0 4 4h10m-5-5 5 5-5 5"/></symbol>
+</svg>
 
-<div id="scrim" hidden></div>
-<aside id="drawer" hidden>
-  <div class="drawer-head"><b>История</b><button id="btnCloseDrawer" class="icon" aria-label="Закрыть">✕</button></div>
-  <ul id="convList"></ul>
-  <p id="convEmpty" class="muted" hidden>Пока пусто</p>
-</aside>
+<div id="workspace">
+  <button id="scrim" tabindex="-1" aria-hidden="true" hidden></button>
+  <aside id="drawer" aria-label="История чатов" hidden>
+    <div class="drawer-head">
+      <div class="brand"><span class="brand-mark" aria-hidden="true">D</span>DgxChat</div>
+      <button id="btnCloseDrawer" class="icon" type="button" aria-label="Свернуть историю" title="Свернуть историю"><svg class="glyph" aria-hidden="true"><use href="#i-collapse"></use></svg></button>
+    </div>
+    <button id="btnNew" class="primary" type="button"><svg class="glyph" aria-hidden="true"><use href="#i-plus"></use></svg> Новый чат</button>
+    <label class="search"><svg class="glyph" aria-hidden="true"><use href="#i-search"></use></svg><input type="search" id="chatSearch" placeholder="Поиск по чатам" aria-label="Поиск по чатам"><kbd title="Ctrl или Cmd">K</kbd></label>
+    <nav aria-label="Рабочее пространство">
+      <button id="btnModels" class="nav-button" type="button"><svg class="glyph" aria-hidden="true"><use href="#i-server"></use></svg> Модели DGX</button>
+    </nav>
+    <div class="history-scroll">
+      <ul id="convList" aria-label="Чаты"></ul>
+      <p id="convEmpty" class="muted" hidden>История пока пуста</p>
+    </div>
+    <div class="drawer-foot">
+      <div id="connection" class="connection muted" role="status" data-state="pending">Проверка подключения…</div>
+      <button id="btnSettings" class="nav-button" type="button"><svg class="glyph" aria-hidden="true"><use href="#i-settings"></use></svg> Настройки</button>
+    </div>
+  </aside>
 
-<main id="messages" aria-live="polite"></main>
+  <div id="chatWorkspace">
+    <header id="bar">
+      <button id="btnMenu" class="icon" type="button" aria-controls="drawer" aria-expanded="false" aria-label="Открыть историю" title="Открыть историю"><svg class="glyph" aria-hidden="true"><use href="#i-menu"></use></svg></button>
+      <button id="btnActiveModel" type="button" aria-haspopup="dialog">
+        <span><strong id="activeModel">Модель DGX</strong><small id="activeModelDetail" class="muted">Локальная модель</small></span><svg class="glyph" aria-hidden="true"><use href="#i-chevron"></use></svg>
+      </button>
+      <span id="title" class="muted" hidden></span>
+      <button id="btnHeaderNew" class="icon" type="button" aria-label="Новый чат" title="Новый чат"><svg class="glyph" aria-hidden="true"><use href="#i-plus"></use></svg></button>
+    </header>
 
-<footer id="composer">
-  <div id="attach" hidden></div>
-  <div class="row chips">
-    <label class="chip">Думать:
-      <select id="thinking">
-        <option value="off">Выкл</option>
-        <option value="low">Низкий</option>
-        <option value="medium">Средний</option>
-        <option value="xhigh">Высокий</option>
-      </select>
-    </label>
-    <span id="activeModel" class="muted"></span>
-    <span id="status" class="muted"></span>
+    <section id="welcome" aria-labelledby="welcomeTitle" hidden>
+      <div class="welcome-content">
+        <h1 id="welcomeTitle">Над чем будем работать?</h1>
+        <p>Ваш локальный ИИ-ассистент</p>
+        <div class="scenarios">
+          <button type="button" data-scenario="code"><svg class="glyph" aria-hidden="true"><use href="#i-code"></use></svg><strong>Разработка</strong><span>Код, SQL, архитектура</span></button>
+          <button type="button" data-scenario="globe"><svg class="glyph" aria-hidden="true"><use href="#i-globe"></use></svg><strong>Исследование</strong><span>Веб-поиск и анализ источников</span></button>
+          <button type="button" data-scenario="chart"><svg class="glyph" aria-hidden="true"><use href="#i-chart"></use></svg><strong>Анализ данных</strong><span>Python, Excel, графики</span></button>
+          <button type="button" data-scenario="image"><svg class="glyph" aria-hidden="true"><use href="#i-image"></use></svg><strong>Изображения</strong><span>Генерация и редактирование</span></button>
+          <button type="button" data-scenario="file"><svg class="glyph" aria-hidden="true"><use href="#i-file"></use></svg><strong>Документы</strong><span>Работа с PDF и файлами</span></button>
+          <button type="button" data-scenario="audio"><svg class="glyph" aria-hidden="true"><use href="#i-audio"></use></svg><strong>Транскрибация</strong><span>Преобразование аудио в текст</span></button>
+        </div>
+      </div>
+    </section>
+    <main id="messages" aria-label="Диалог" tabindex="0"></main>
+    <div id="jumpWrap"><button id="jumpLatest" type="button" hidden><svg class="glyph" aria-hidden="true"><use href="#i-chevron"></use></svg> К последнему сообщению</button></div>
+
+    <footer id="composer">
+      <p id="status" role="status" hidden></p>
+      <div id="composerCard">
+        <div id="attach" hidden></div>
+        <textarea id="input" rows="1" placeholder="Сообщение для DgxChat…" aria-label="Сообщение для DgxChat"></textarea>
+        <div class="composer-controls">
+          <button id="btnAttach" class="icon" type="button" aria-label="Прикрепить изображения и файлы" title="Прикрепить изображения и файлы"><svg class="glyph" aria-hidden="true"><use href="#i-clip"></use></svg></button>
+          <input id="file" type="file" multiple hidden>
+          <details id="toolsMenu" class="popover">
+            <summary title="Инструменты"><svg class="glyph" aria-hidden="true"><use href="#i-tools"></use></svg> <span>Инструменты</span><svg class="glyph" aria-hidden="true"><use href="#i-chevron"></use></svg></summary>
+            <div class="menu-panel">
+              <button type="button" data-scenario="attach"><svg class="glyph" aria-hidden="true"><use href="#i-clip"></use></svg> Прикрепить файл</button>
+              <button type="button" data-scenario="globe"><svg class="glyph" aria-hidden="true"><use href="#i-globe"></use></svg> Поиск в интернете</button>
+              <button type="button" data-scenario="image"><svg class="glyph" aria-hidden="true"><use href="#i-image"></use></svg> Создать изображение</button>
+              <button type="button" data-scenario="edit"><svg class="glyph" aria-hidden="true"><use href="#i-image"></use></svg> Редактировать изображение</button>
+              <button type="button" data-scenario="chart"><svg class="glyph" aria-hidden="true"><use href="#i-chart"></use></svg> Анализ данных</button>
+              <button type="button" data-scenario="audio"><svg class="glyph" aria-hidden="true"><use href="#i-audio"></use></svg> Транскрибация</button>
+              <button type="button" data-scenario="skill"><svg class="glyph" aria-hidden="true"><use href="#i-code"></use></svg> Skills</button>
+            </div>
+          </details>
+          <label class="thinking-control"><span>Thinking</span>
+            <select id="thinking" aria-label="Режим Thinking" title="Режим Thinking">
+              <option value="off">Выключен</option>
+              <option value="low">Низкий</option>
+              <option value="medium">Средний</option>
+              <option value="xhigh">Высокий</option>
+            </select>
+          </label>
+          <button id="btnSend" class="primary icon" type="button" aria-label="Отправить" title="Отправить"><svg class="glyph" aria-hidden="true"><use href="#i-send"></use></svg></button>
+        </div>
+      </div>
+    </footer>
   </div>
-  <div class="row">
-    <button id="btnAttach" class="icon" aria-label="Прикрепить изображения и файлы">📎</button>
-    <input id="file" type="file" multiple hidden>
-    <textarea id="input" rows="1" placeholder="Сообщение · /image — картинка · /transcribe — аудио · /имя — скилл"></textarea>
-    <button id="btnSend" class="primary">Отправить</button>
-  </div>
-</footer>
+</div>
 
-<dialog id="settings">
+<dialog id="settings" aria-labelledby="settingsTitle">
   <form id="settingsForm" method="dialog">
-    <h3 id="settingsTitle">Настройки</h3>
-    <label>Адрес сервера<input id="setBase" autocomplete="off" placeholder="/llm"></label>
-    <label>Ключ API (Bearer)<input id="setKey" type="password" autocomplete="off"></label>
-    <label>Модель DGX<select id="setModel" disabled></select></label>
-    <p id="modelSwitchStatus" role="status"></p>
-    <button id="switchModel" type="button" disabled>Переключить модель для всех клиентов</button>
-    <label data-chat-setting>Генератор изображений<select id="setImageBackend">
-      <option value="">Текущий профиль DGX</option>
-      <option value="q8">Стандартный (Q8_0)</option>
-      <option value="comfy">ComfyUI</option>
-    </select></label>
-    <label data-chat-setting>Размер картинки по умолчанию, например 1024x768 (пусто — 1024x1024)<input id="setImageSize" autocomplete="off" placeholder="1024x1024"></label>
-    <label data-chat-setting>Общий системный промпт (на сервере)<textarea id="setSystem" rows="8"></textarea></label>
-    <p data-chat-setting id="setPromptStatus" role="status"></p>
-    <button data-chat-setting id="setPromptReload" type="button">Загрузить с сервера (заменить текст)</button>
+    <div class="dialog-head">
+      <h2 id="settingsTitle">Настройки</h2>
+      <button id="closeSettings" class="icon" type="button" aria-label="Закрыть" title="Закрыть"><svg class="glyph" aria-hidden="true"><use href="#i-close"></use></svg></button>
+    </div>
+    <div id="settingsTabs" class="settings-tabs" role="group" aria-label="Категории настроек">
+      <button type="button" data-category="interface">Интерфейс</button>
+      <button type="button" data-category="connection">Подключение</button>
+      <button type="button" data-category="models">Модели</button>
+      <button type="button" data-category="assistant">Ассистент</button>
+      <button type="button" data-category="tools">Инструменты</button>
+    </div>
+    <section data-settings-panel="interface" data-chat-setting>
+      <h3>Локальные настройки браузера</h3>
+      <label>Тема<select id="setTheme"><option value="dark">Тёмная</option><option value="light">Светлая</option><option value="system">Системная</option></select></label>
+      <label>Размер текста<select id="setFont"><option value="small">Компактный</option><option value="normal">Обычный</option><option value="large">Крупный</option></select></label>
+      <label>Ширина диалога<select id="setWidth"><option value="narrow">Узкая</option><option value="normal">Стандартная</option><option value="wide">Широкая</option></select></label>
+    </section>
+    <section data-settings-panel="connection" hidden>
+      <h3>Подключение этого браузера</h3>
+      <label>Адрес сервера<input id="setBase" autocomplete="off" placeholder="/llm"></label>
+      <label>Ключ API (Bearer)<input id="setKey" type="password" autocomplete="off"></label>
+      <button id="setCheck" type="button">Проверить подключение</button>
+      <p id="setConnectionStatus" role="status" hidden></p>
+    </section>
+    <section data-settings-panel="models" id="modelPanel" hidden>
+      <p class="global-note">Переключение модели изменит активную модель DGX для всех подключённых клиентов.</p>
+      <p id="modelSwitchStatus" role="status"></p>
+      <fieldset id="setModel" aria-label="Доступные модели DGX" disabled></fieldset>
+      <div class="row end"><button id="switchModel" class="primary" type="button" disabled>Переключить модель</button></div>
+    </section>
+    <section data-settings-panel="assistant" data-chat-setting hidden>
+      <h3>Локальные настройки браузера</h3>
+      <label>Режим Thinking<select id="setThinking"><option value="off">Выключен</option><option value="low">Низкий</option><option value="medium">Средний</option><option value="xhigh">Высокий</option></select></label>
+      <h3>Глобальная настройка DGX</h3>
+      <label>Общий системный промпт<textarea id="setSystem" rows="6"></textarea></label>
+      <p id="setPromptStatus" role="status"></p>
+      <button id="setPromptReload" type="button">Загрузить с сервера (заменить текст)</button>
+    </section>
+    <section data-settings-panel="tools" data-chat-setting hidden>
+      <h3>Локальные настройки браузера</h3>
+      <label>Генератор изображений<select id="setImageBackend">
+        <option value="">Текущий профиль DGX</option>
+        <option value="q8">Стандартный (Q8_0)</option>
+        <option value="comfy">ComfyUI</option>
+      </select></label>
+      <label>Размер изображения по умолчанию<input id="setImageSize" autocomplete="off" placeholder="1024x1024"></label>
+    </section>
+    <p id="settingsError" class="form-error" role="alert" hidden></p>
     <div class="row end">
       <a id="backToChat" href="./" hidden>Открыть чат</a>
-      <button data-chat-setting id="setCancel" type="button">Отмена</button>
+      <button id="setCancel" data-chat-setting type="button">Отмена</button>
       <button id="setSave" type="submit" class="primary">Сохранить</button>
     </div>
   </form>
 </dialog>
 
-<dialog id="viewer">
-  <img id="viewerImg" alt="">
+<dialog id="viewer" aria-label="Просмотр изображения">
+  <div id="viewerStage"><img id="viewerImg" alt="Изображение"></div>
   <div class="row end">
-    <button id="viewerUse">В сообщение</button>
-    <button id="viewerEdit">Изменить</button>
-    <button id="viewerSave">Сохранить</button>
-    <button id="viewerClose" class="primary">Закрыть</button>
+    <button id="viewerZoom" type="button" aria-pressed="false">Увеличить</button>
+    <button id="viewerUse" type="button">В сообщение</button>
+    <button id="viewerEdit" type="button">Изменить</button>
+    <button id="viewerSave" type="button">Сохранить</button>
+    <button id="viewerClose" type="button" class="primary">Закрыть</button>
   </div>
 </dialog>
 

@@ -1,4 +1,4 @@
-/* DgxChat web pilot: a thin client of the server orchestrator on the DGX (tools/sandbox/orchestrator.py).
+/* DgxChat Web UI: a thin client of the server orchestrator on the DGX (tools/sandbox/orchestrator.py).
    History lives in shared chats on the server; an answer is a job whose events are read with resumable long polling,
    so a dropped connection, a locked phone or a closed tab does not interrupt it. No dependencies and no innerHTML:
    model output is rendered through DOM nodes only. */
@@ -7,6 +7,28 @@
 
   const $ = (id) => document.getElementById(id);
   const modelsPage = new URLSearchParams(location.search).has('models');
+  const mobileLayout = window.matchMedia('(max-width: 840px), (max-height: 500px) and (pointer: coarse)');
+  const SVG_NS = 'http://www.w3.org/2000/svg';
+
+  function icon(name) {
+    const svg = document.createElementNS(SVG_NS, 'svg');
+    svg.setAttribute('class', 'glyph');
+    svg.setAttribute('aria-hidden', 'true');
+    const use = document.createElementNS(SVG_NS, 'use');
+    use.setAttribute('href', '#i-' + name);
+    svg.appendChild(use);
+    return svg;
+  }
+  function actionButton(label, glyph, action, showLabel = true) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.title = label;
+    button.setAttribute('aria-label', label);
+    button.appendChild(icon(glyph));
+    if (showLabel) button.appendChild(document.createTextNode(label));
+    button.addEventListener('click', action);
+    return button;
+  }
   const MAX_IMAGE_SIDE = 1280;
   const TITLE_MAX = 40;
   const MAX_IMAGES = 6;
@@ -15,7 +37,7 @@
   const SOURCES_MARK = '\n\nИсточники:\n';
 
   // ----------------------------------------------------------------------------------------------- settings
-  const DEFAULTS = { base: '/llm', key: '', system: '', thinking: 'medium', imageSize: '', imageBackend: '' };
+  const DEFAULTS = { base: '/llm', key: '', system: '', thinking: 'medium', imageSize: '', imageBackend: '', theme: 'dark', font: 'normal', width: 'normal', sidebarCollapsed: false };
   let settings = Object.assign({}, DEFAULTS);
   try {
     Object.assign(settings, JSON.parse(localStorage.getItem('dgxchat.settings') || '{}'));
@@ -23,6 +45,10 @@
   delete settings.model;
   function saveSettings() {
     try { localStorage.setItem('dgxchat.settings', JSON.stringify(settings)); } catch (e) { /* не страшно */ }
+  }
+  function applyAppearance() {
+    const root = document.documentElement;
+    for (const key of ['theme', 'font', 'width']) root.dataset[key] = settings[key];
   }
   const serverBase = (target) => (target.base || '/llm').replace(/\/+$/, '');
   function authHeaders(json, target = settings) {
@@ -85,6 +111,20 @@
     document.body.appendChild(a); a.click(); a.remove();
   }
 
+  async function copyText(text) {
+    try {
+      await navigator.clipboard.writeText(text);
+      setStatus('Скопировано в буфер обмена.');
+    } catch (e) {
+      setStatus('Браузер не разрешил доступ к буферу обмена.');
+    }
+  }
+  function saveMarkdown(text) {
+    const url = URL.createObjectURL(new Blob([text], { type: 'text/markdown;charset=utf-8' }));
+    saveUrl(url, 'dgxchat-answer.md');
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
   // ----------------------------------------------------------------------------------------------- markdown (DOM only)
   function inline(parent, text) {
     const re = /(`[^`\n]+`)|(\*\*[^*\n]+\*\*)|(\*[^*\s][^*\n]*\*)|(\[[^\]\n]+\]\((https?:\/\/[^\s)]+)\))/g;
@@ -106,7 +146,7 @@
     if (last < text.length) parent.appendChild(document.createTextNode(text.slice(last)));
   }
 
-  function renderMarkdown(el, src) {
+  function renderMarkdown(el, src, interactive = true) {
     el.textContent = '';
     const lines = String(src || '').replace(/\r\n/g, '\n').split('\n');
     const isList = (l) => /^\s*([-*+]|\d+[.)])\s+/.test(l);
@@ -123,7 +163,11 @@
         i++;
         const pre = document.createElement('pre'), c = document.createElement('code');
         c.textContent = code.join('\n');
-        pre.appendChild(c); el.appendChild(pre);
+        if (interactive) pre.tabIndex = 0;
+        pre.setAttribute('aria-label', 'Блок кода');
+        pre.appendChild(c);
+        const language = line.slice(3).trim().split(/\s/)[0] || 'Текст';
+        el.appendChild(markdownBlock('code-block', language, 'Копировать код', () => c.textContent, pre, interactive));
         continue;
       }
       if (/^\s*$/.test(line)) { i++; continue; }
@@ -153,16 +197,26 @@
       }
       if (line.includes('|') && isTableSep(lines[i + 1])) {
         const cells = (l) => l.trim().replace(/^\||\|$/g, '').split('|').map((s) => s.trim());
-        const table = document.createElement('table'), head = document.createElement('tr');
-        cells(line).forEach((t) => { const th = document.createElement('th'); inline(th, t); head.appendChild(th); });
-        table.appendChild(head);
+        const table = document.createElement('table'), head = table.createTHead().insertRow();
+        cells(line).forEach((t) => {
+          const th = document.createElement('th');
+          th.scope = 'col';
+          inline(th, t);
+          head.appendChild(th);
+        });
+        const tbody = table.createTBody();
         i += 2;
-        while (i < lines.length && lines[i].includes('|') && !/^\s*$/.test(lines[i])) {
-          const tr = document.createElement('tr');
-          cells(lines[i]).forEach((t) => { const td = document.createElement('td'); inline(td, t); tr.appendChild(td); });
-          table.appendChild(tr); i++;
+        while (i < lines.length && lines[i].includes('|') && !/^\s*$/.test(lines[i]) && !/^\s*(```|#|>)/.test(lines[i])) {
+          const tr = tbody.insertRow();
+          cells(lines[i]).forEach((t) => inline(tr.insertCell(), t));
+          i++;
         }
-        el.appendChild(table);
+        const scroller = document.createElement('div');
+        scroller.className = 'table-scroll';
+        if (interactive) scroller.tabIndex = 0;
+        scroller.setAttribute('aria-label', 'Таблица');
+        scroller.appendChild(table);
+        el.appendChild(markdownBlock('table-block', 'Таблица', 'Копировать TSV', () => tableText(table), scroller, interactive));
         continue;
       }
       const para = [];
@@ -173,6 +227,30 @@
       para.forEach((t, k) => { if (k) p.appendChild(document.createElement('br')); inline(p, t); });
       el.appendChild(p);
     }
+  }
+
+  function tableText(table) {
+    return Array.from(table.rows, row => Array.from(row.cells, cell => cell.textContent).join('\t')).join('\n');
+  }
+  function markdownBlock(className, label, action, text, body, interactive) {
+    const block = document.createElement('div'), bar = document.createElement('div');
+    block.className = className;
+    bar.className = 'block-bar';
+    const title = document.createElement('span');
+    title.textContent = label;
+    bar.appendChild(title);
+    if (interactive) bar.appendChild(actionButton(action, 'copy', () => copyText(text())));
+    block.append(bar, body);
+    return block;
+  }
+  function renderedText(body, sources) {
+    return Array.from(body.children, node => {
+      if (node.matches('.code-block')) return node.querySelector('code').textContent;
+      if (node.matches('.table-block')) return tableText(node.querySelector('table'));
+      if (node.matches('ol, ul')) return Array.from(node.children, (li, i) =>
+        (node.matches('ol') ? (i + 1) + '. ' : '• ') + li.innerText).join('\n');
+      return node.innerText;
+    }).concat(sources.map(source => source.title + ' — ' + source.url)).join('\n\n');
   }
 
   // Сохранённый ответ может оканчиваться блоком «Источники:» (его добавляет сервер): тело и список ссылок показываются отдельно
@@ -248,9 +326,22 @@
 
   const elMessages = $('messages'), elInput = $('input'), elSend = $('btnSend');
 
-  function setStatus(t) { $('status').textContent = t || ''; }
+  function setStatus(text) {
+    const status = $('status');
+    status.textContent = text || '';
+    status.hidden = !text;
+  }
   function nearBottom() { return elMessages.scrollHeight - elMessages.scrollTop - elMessages.clientHeight < 80; }
-  function scrollDown(force) { if (force || nearBottom()) elMessages.scrollTop = elMessages.scrollHeight; }
+  function updateJump() { $('jumpLatest').hidden = elMessages.hidden || nearBottom(); }
+  function scrollDown(followTail) {
+    if (followTail) elMessages.scrollTop = elMessages.scrollHeight;
+    updateJump();
+  }
+  function showWelcome(show) {
+    $('welcome').hidden = !show;
+    elMessages.hidden = show;
+    updateJump();
+  }
 
   function fromRow(r) {
     return {
@@ -268,19 +359,29 @@
   function makeBubble(role) {
     const el = document.createElement('div');
     el.className = 'msg ' + role;
+    const card = role === 'user' ? document.createElement('div') : el;
+    if (card !== el) {
+      card.className = 'user-card';
+      el.appendChild(card);
+    } else {
+      const label = document.createElement('div'), mark = document.createElement('span');
+      label.className = 'assistant-label';
+      mark.className = 'brand-mark';
+      mark.setAttribute('aria-hidden', 'true');
+      mark.textContent = 'D';
+      label.append(mark, document.createTextNode('DgxChat'));
+      el.appendChild(label);
+    }
     const body = document.createElement('div');
-    el.appendChild(body);
     const attachments = document.createElement('div');
     attachments.className = 'attachments';
-    el.appendChild(attachments);
+    card.append(body, attachments);
     elMessages.appendChild(el);
-    return { el, body, attachments, pic: null, think: null, thinkBody: null, prog: null, err: null };
+    return { el, card, body, attachments, pic: null, think: null, thinkBody: null, prog: null, err: null };
   }
   function setPicture(b, url, preview) {
     if (!b.pic) {
-      b.pic = document.createElement('img');
-      b.pic.className = 'pic';
-      b.pic.addEventListener('click', () => openViewer(b.pic.src));
+      b.pic = makePic();
       b.attachments.appendChild(b.pic);
     }
     b.pic.src = url;
@@ -289,8 +390,15 @@
   function makePic(url) {
     const img = document.createElement('img');
     img.className = 'pic';
-    img.src = url;
-    img.addEventListener('click', () => openViewer(url));
+    img.alt = 'Открыть изображение';
+    img.tabIndex = 0;
+    img.setAttribute('role', 'button');
+    if (url) img.src = url;
+    const show = () => { if (img.getAttribute('src')) openViewer(img.src); };
+    img.addEventListener('click', show);
+    img.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); show(); }
+    });
     return img;
   }
   function addUserPics(b, urls) {
@@ -302,8 +410,17 @@
   function fileChip(name, size, onClick) {
     const btn = document.createElement('button');
     btn.className = 'fchip';
-    btn.textContent = '📎 ' + name + (size ? ' · ' + formatSize(size) : '');
-    btn.addEventListener('click', onClick);
+    btn.type = 'button';
+    btn.title = 'Скачать ' + name;
+    const labels = document.createElement('span'), title = document.createElement('strong'), detail = document.createElement('small');
+    title.textContent = name;
+    const ext = name.includes('.') ? name.slice(name.lastIndexOf('.') + 1).toUpperCase() : 'Файл';
+    detail.textContent = ext + (Number.isFinite(size) ? ' · ' + formatSize(size) : '');
+    labels.append(title, detail);
+    btn.append(icon('download'), labels);
+    btn.addEventListener('click', async () => {
+      try { await onClick(); } catch (e) { setStatus(e.message); }
+    });
     return btn;
   }
   // Файлы сообщения: картинки показываются превью, остальное — кнопки «скачать»
@@ -314,17 +431,21 @@
       if (IMAGE_NAME.test(f.name)) {
         const img = makePic('');
         img.removeAttribute('src');
-        img.alt = f.name;
+        img.alt = 'Открыть ' + f.name;
         box.appendChild(img);
-        fileUrl(f.id).then((url) => { img.src = url; img.onclick = () => openViewer(url); }).catch(() => {
+        fileUrl(f.id).then((url) => { img.src = url; }).catch(() => {
           img.replaceWith(fileChip(f.name, f.size, async () => saveUrl(await fileUrl(f.id), f.name)));
         });
       } else {
-        box.appendChild(fileChip(f.name, f.size, async () => { try { saveUrl(await fileUrl(f.id), f.name); } catch (e) { setStatus(e.message); } }));
+        box.appendChild(fileChip(f.name, f.size, async () => saveUrl(await fileUrl(f.id), f.name)));
       }
     });
     if (msg.pdfName && msg.pdfB64) {
-      box.appendChild(fileChip(msg.pdfName, 0, () => saveUrl(URL.createObjectURL(b64Blob(msg.pdfB64, 'application/pdf')), msg.pdfName)));
+      box.appendChild(fileChip(msg.pdfName, undefined, () => {
+        const url = URL.createObjectURL(b64Blob(msg.pdfB64, 'application/pdf'));
+        saveUrl(url, msg.pdfName);
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      }));
     }
     if (box.childNodes.length) b.attachments.appendChild(box);
   }
@@ -336,17 +457,33 @@
     }
     if (msg.role === 'user' && msg.docName) {
       const d = document.createElement('div');
-      d.className = 'doc'; d.textContent = '📄 ' + msg.docName;
+      d.className = 'doc'; d.append(icon('file'), document.createTextNode(' ' + msg.docName));
       b.attachments.appendChild(d);
     }
-    if (msg.role === 'assistant') {
-      const parts = splitSources(msg.content);
+    const parts = msg.role === 'assistant' ? splitSources(msg.content) : null;
+    if (parts) {
       renderMarkdown(b.body, parts.body);
       if (parts.sources.length) renderSources(b.el, parts.sources);
     } else {
       b.body.textContent = msg.content;
     }
     if (msg.files.length || msg.pdfName) addFiles(b, msg);
+    if (msg.content) {
+      const actions = document.createElement('div');
+      actions.className = 'message-actions';
+      const isAssistant = msg.role === 'assistant';
+      actions.appendChild(actionButton(isAssistant ? 'Копировать текст' : 'Копировать запрос', 'copy',
+        () => copyText(isAssistant ? renderedText(b.body, parts.sources) : msg.content)));
+      if (isAssistant) {
+        actions.append(
+          actionButton('Markdown', 'code', () => copyText(msg.content)),
+          actionButton('Сохранить .md', 'download', () => saveMarkdown(msg.content))
+        );
+        actions.children[1].title = 'Копировать исходный Markdown';
+        actions.children[1].setAttribute('aria-label', actions.children[1].title);
+      }
+      b.card.appendChild(actions);
+    }
     return b;
   }
   // Подпись под последним ответом: как в приложении («до текста X с · всего Y с»), плюс число токенов и скорость, если модель прислала usage
@@ -360,7 +497,9 @@
     if (st.tokens > 0 && gen > 500) parts.push('~' + Math.round(st.tokens * 1000 / gen) + ' ток/с');
     return parts.join(' · ');
   }
-  function renderAll() {
+  function renderAll(followTail = true) {
+    const scrollTop = elMessages.scrollTop;
+    showWelcome(!conv && !messages.length && !notice);
     elMessages.textContent = '';
     const bubbles = messages.map(renderMessage);
     const lastMsg = messages[messages.length - 1];
@@ -377,31 +516,36 @@
       elMessages.appendChild(n);
     }
     showActions();
-    $('title').textContent = conv ? conv.title : 'DgxChat';
-    scrollDown(true);
+    $('title').textContent = conv ? conv.title : '';
+    $('title').hidden = !conv;
+    if (!followTail) elMessages.scrollTop = scrollTop;
+    scrollDown(followTail);
   }
   // Кнопки под последним сообщением: «Повторить» и, если ответ оборван, «Дописать»
   function showActions() {
-    document.querySelectorAll('.retry').forEach((n) => n.remove());
+    document.querySelectorAll('.retry-row').forEach((n) => n.remove());
     if (busy || loading || !conv || !messages.length) return;
     const last = messages[messages.length - 1];
-    const add = (text, fn) => {
-      const btn = document.createElement('button');
-      btn.className = 'retry';
-      btn.textContent = text;
-      btn.addEventListener('click', fn);
-      elMessages.appendChild(btn);
-    };
-    add('↻ Повторить', retryLast);
+    const row = document.createElement('div');
+    row.className = 'retry-row';
+    const retry = actionButton('Повторить', 'retry', retryLast);
+    retry.className = 'retry';
+    row.appendChild(retry);
     if (last.role === 'assistant' && interrupted === conv.id && !last.files.length && !last.images.length && !last.pdfName) {
-      add('↪ Дописать', continueLast);
+      const more = actionButton('Дописать', 'continue', continueLast);
+      more.className = 'retry';
+      row.appendChild(more);
     }
+    elMessages.appendChild(row);
   }
   function setBusy(v) {
     busy = v;
-    elSend.textContent = v ? 'Стоп' : 'Отправить';
+    const label = v ? 'Остановить генерацию' : 'Отправить';
+    elSend.replaceChildren(icon(v ? 'stop' : 'send'));
+    elSend.title = label;
+    elSend.setAttribute('aria-label', label);
     $('btnAttach').disabled = v;
-    if (!v) { setStatus(''); showActions(); } else document.querySelectorAll('.retry').forEach((n) => n.remove());
+    if (!v) { setStatus(''); showActions(); } else document.querySelectorAll('.retry-row').forEach((n) => n.remove());
   }
   function stopLive(live) {
     if (!live) return;
@@ -432,12 +576,12 @@
     pendingImages.forEach((url, i) => {
       const t = document.createElement('div');
       t.className = 'thumb';
-      const img = document.createElement('img');
-      img.src = url; img.alt = 'Изображение ' + (i + 1);
-      img.addEventListener('click', () => openViewer(url));
-      const x = document.createElement('button');
-      x.textContent = '✕'; x.setAttribute('aria-label', 'Убрать изображение ' + (i + 1));
-      x.addEventListener('click', () => { pendingImages.splice(i, 1); renderAttach(); });
+      const img = makePic(url);
+      img.alt = 'Открыть изображение ' + (i + 1);
+      const x = actionButton('Убрать изображение ' + (i + 1), 'close', () => {
+        pendingImages.splice(i, 1); renderAttach(); elInput.focus();
+      }, false);
+      x.className = 'icon';
       t.appendChild(img); t.appendChild(x);
       box.appendChild(t);
     });
@@ -445,10 +589,11 @@
       const t = document.createElement('div');
       t.className = 'thumb file';
       const label = document.createElement('span');
-      label.textContent = '📎 ' + f.name + ' · ' + formatSize(f.size);
-      const x = document.createElement('button');
-      x.textContent = '✕'; x.setAttribute('aria-label', 'Убрать файл ' + f.name);
-      x.addEventListener('click', () => { pendingFiles.splice(i, 1); renderAttach(); });
+      label.textContent = f.name + ' · ' + formatSize(f.size);
+      const x = actionButton('Убрать файл ' + f.name, 'close', () => {
+        pendingFiles.splice(i, 1); renderAttach(); elInput.focus();
+      }, false);
+      x.className = 'icon';
       t.appendChild(label); t.appendChild(x);
       box.appendChild(t);
     });
@@ -500,6 +645,7 @@
     const current = () => view === viewToken && !ctl.signal.aborted;
     preparing = true;
     setBusy(true);
+    setStatus('Подготовка запроса…');
     const ids = [];
     let model;
     try {
@@ -508,6 +654,8 @@
       const target = await ensureConv(text, chat, ctl.signal);
       if (!current()) return;
       conv = target;
+      if (!chat) refreshList();
+      else markActiveChat();
       $('title').textContent = target.title;
       if (files.length) setStatus('Загружаю файлы…');
       for (const f of files) {
@@ -580,11 +728,12 @@
     b.el.insertBefore(b.head, b.body);
     live.updateHead = () => {
       const sec = Math.max(0, Math.floor((Date.now() - live.startedAt) / 1000));
-      const label = live.status || (live.content.length > live.baseLen ? 'Пишу' : live.thought ? 'Размышляю' : 'Жду ответ');
+      const label = live.reconnecting ? 'Восстанавливаю соединение' :
+        live.status || (live.content.length > live.baseLen ? 'Пишу' : live.thought ? 'Размышляю' : 'Жду ответ');
       let text = label + ' ' + Math.floor(sec / 60) + ':' + String(sec % 60).padStart(2, '0');
       // usage приходит в конце, на лету токены оцениваем по длине (размышления ~2,5 символа на токен, русский текст ~3,5) и округляем, чтобы число не мелькало
       let tokens = Math.round(live.thought.length / 2.5 + Math.max(0, live.content.length - live.baseLen) / 3.5);
-      if (!live.status && tokens > 0) {
+      if (!live.reconnecting && !live.status && tokens > 0) {
         tokens = tokens >= 1000 ? Math.round(tokens / 100) * 100 : Math.round(tokens / 10) * 10;
         text += ' · ~' + tokens.toLocaleString('ru-RU') + ' ток.';
       }
@@ -594,11 +743,12 @@
     live.tick = setInterval(live.updateHead, 1000);
     const paint = () => {
       live.timer = 0;
-      if (live.content) renderMarkdown(b.body, live.content);
+      const followTail = nearBottom();
+      if (live.content) renderMarkdown(b.body, live.content, false);
       else if (live.thought) b.body.textContent = '';
       if (b.thinkBody) b.thinkBody.textContent = live.thought;
       live.updateHead();
-      scrollDown(false);
+      scrollDown(followTail);
     };
     live.paint = paint;
     live.schedule = () => { if (!live.timer) live.timer = setTimeout(paint, 60); };
@@ -606,13 +756,20 @@
     live.progress = (status, step, total, preview) => {
       live.status = status;
       live.updateHead();
-      setStatus(status);
-      if (!b.prog) {
-        b.prog = document.createElement('div'); b.prog.className = 'prog'; b.prog.appendChild(document.createElement('i'));
-        b.el.appendChild(b.prog);
+      const followTail = nearBottom();
+      if (b.prog) b.prog.hidden = !(total > 0);
+      if (total > 0) {
+        if (!b.prog) {
+          b.prog = document.createElement('progress');
+          b.prog.className = 'prog';
+          b.prog.setAttribute('aria-label', 'Генерация изображения');
+          b.el.appendChild(b.prog);
+        }
+        b.prog.max = total;
+        b.prog.value = step;
       }
-      b.prog.firstChild.style.width = total ? Math.round((step / total) * 100) + '%' : '0';
       if (preview) setPicture(b, preview, true);
+      scrollDown(followTail);
     };
     live.think = (text) => {
       live.thought += text;
@@ -671,8 +828,9 @@
       buttons.forEach((button) => { button.disabled = true; });
       detail.textContent = 'Время подтверждения истекло.';
     }, Math.max(0, plan.expires * 1000 - Date.now()));
+    const followTail = nearBottom();
     live.b.el.appendChild(box);
-    scrollDown(false);
+    scrollDown(followTail);
   }
 
   function handleEvent(ev, live) {
@@ -681,13 +839,21 @@
       case 'think': live.think(ev.text); break;
       case 'delta': live.content += ev.text; live.status = ''; setStatus(''); live.schedule(); break;
       case 'preview': if (ev.b64) live.progress('Рисую: шаг ' + ev.step + ' из ' + ev.total, ev.step, ev.total, dataUrl(ev.b64)); break;
-      case 'image': live.image = dataUrl(ev.b64); setPicture(live.b, live.image, false); break;
+      case 'image': {
+        const followTail = nearBottom();
+        live.image = dataUrl(ev.b64);
+        setPicture(live.b, live.image, false);
+        scrollDown(followTail);
+        break;
+      }
       case 'file': setStatus('Файл: ' + ev.name); break;
-      case 'pip_approval': showPipApproval(ev.plan, live); break;
+      case 'pip_approval': live.status = 'Ожидаю подтверждения установки'; live.updateHead(); showPipApproval(ev.plan, live); break;
       case 'pip_state':
         if (live.pipId === ev.id && ev.state !== 'approval_required') {
           clearTimeout(live.pipTimer);
           live.pipButtons.forEach((button) => { button.disabled = true; });
+          live.status = ev.state === 'installing' ? 'Устанавливаю пакеты' : '';
+          live.updateHead();
         }
         break;
       case 'error': live.errors.push(ev.text); break;
@@ -704,13 +870,20 @@
       let r;
       try {
         r = await api('GET', '/shared/jobs/' + id + '/events?after=' + after + '&wait=20', undefined, signal);
+        if (fails) {
+          live.reconnecting = false;
+          live.updateHead();
+          setStatus('');
+        }
         fails = 0;
       } catch (e) {
         if (e.name === 'AbortError' || view !== viewToken) return false;
         if (e.status === 404) { live.errors.push('Задача потеряна: сервер перезапускался. Ответ мог не сохраниться.'); return true; }
         if (e.status === 401) { live.errors.push(e.message); return true; }
         fails++;
-        setStatus('Связь потеряна, восстанавливаю…');
+        live.reconnecting = true;
+        live.updateHead();
+        setStatus('Связь прервалась. Задача может продолжать работу на сервере.');
         try { await sleep(Math.min(1000 * fails, 5000), signal); } catch (x) { return false; }
         continue;
       }
@@ -784,6 +957,7 @@
       if (chatId) loaded = await loadMessages(chatId, controller && controller.signal);
     } catch (e) { error = error || e.message; }
     if (view !== viewToken || !conv || conv.id !== chatId) return;
+    const followTail = nearBottom();
     messages = loaded;
     notice = error;
     lastStats = done && done.stats ? { chatId, stats: done.stats } : null;
@@ -791,7 +965,8 @@
     jobId = ''; controller = null;
     setBusy(false);
     setStatus('');
-    renderAll();
+    if (!notice && done) setStatus(done.state === 'stopped' ? 'Генерация остановлена.' : 'Генерация завершена.');
+    renderAll(followTail);
     refreshList();
     // автоназвание сервер даёт отдельно после ответа
     [4000, 10000].forEach((ms) => setTimeout(() => refreshTitle(chatId), ms));
@@ -842,59 +1017,152 @@
     }
     if (current() && activeJob) await resume(activeJob);
   }
-  async function refreshList() {
-    let items = [];
-    const target = settings;
-    try { items = (await (await request('GET', '/shared/chats', undefined, undefined, false, target)).json()).chats || []; }
-    catch (e) { if (sameTarget(settings, target)) setStatus(e.message); }
-    if (!sameTarget(settings, target)) return;
-    const ul = $('convList');
-    ul.textContent = '';
-    $('convEmpty').hidden = items.length > 0;
-    items.forEach((c) => {
-      const li = document.createElement('li');
-      if (conv && conv.id === c.id) li.className = 'active';
-      const name = document.createElement('div');
-      name.className = 'name';
-      const b = document.createElement('b'); b.textContent = c.title;
-      const s = document.createElement('span'); s.textContent = new Date(c.updated_at * 1000).toLocaleString('ru-RU', { dateStyle: 'short', timeStyle: 'short' });
-      name.appendChild(b); name.appendChild(s);
-      const del = document.createElement('button');
-      del.className = 'del'; del.textContent = '✕'; del.setAttribute('aria-label', 'Удалить');
-      del.addEventListener('click', async (ev) => {
-        ev.stopPropagation();
-        if (del.dataset.armed !== '1') { del.dataset.armed = '1'; del.textContent = 'Удалить?'; return; }
-        try { await api('POST', '/shared/chats/' + c.id + '/delete', {}); } catch (e) { setStatus(e.message); return; }
-        if (conv && conv.id === c.id) newChat();
-        refreshList();
-      });
-      li.appendChild(name); li.appendChild(del);
-      li.addEventListener('click', async () => {
-        toggleDrawer(false);
-        await openChat(c);
-        refreshList();
-      });
-      ul.appendChild(li);
+  const historyGroups = ['Сегодня', 'Вчера', 'Предыдущие 7 дней', 'Предыдущие 30 дней', 'Более ранние'];
+  let history = [], listGeneration = 0, mobileDrawerOpen = false;
+  function historyGroup(timestamp, todayUtc) {
+    const date = new Date(timestamp * 1000);
+    const dateUtc = Date.UTC(date.getFullYear(), date.getMonth(), date.getDate());
+    const days = (todayUtc - dateUtc) / 86400000;
+    return days <= 0 ? 0 : days === 1 ? 1 : days <= 7 ? 2 : days <= 30 ? 3 : 4;
+  }
+  function markActiveChat() {
+    for (const button of document.querySelectorAll('.chat-name')) {
+      const active = String(conv?.id) === button.dataset.chatId;
+      button.parentElement.classList.toggle('active', active);
+      if (active) button.setAttribute('aria-current', 'true');
+      else button.removeAttribute('aria-current');
+    }
+  }
+  function closeChatMenus(except) {
+    for (const menu of document.querySelectorAll('.chat-menu:not([hidden])')) {
+      if (menu === except) continue;
+      menu.hidden = true;
+      menu.previousElementSibling.lastElementChild.setAttribute('aria-expanded', 'false');
+    }
+  }
+  function historyItem(chat) {
+    const li = document.createElement('li'), row = document.createElement('div'), label = document.createElement('span');
+    row.className = 'history-item';
+    label.textContent = chat.title;
+    const name = actionButton(chat.title, 'chat', () => {
+      closeChatMenus();
+      if (mobileLayout.matches) toggleDrawer(false);
+      openChat(chat);
+      markActiveChat();
+      if (mobileLayout.matches) $('btnMenu').focus();
+    }, false);
+    name.className = 'chat-name';
+    name.dataset.chatId = chat.id;
+    name.appendChild(label);
+    const menu = document.createElement('div');
+    menu.className = 'chat-menu';
+    menu.id = 'chat-menu-' + chat.id;
+    menu.hidden = true;
+    const more = actionButton('Действия чата «' + chat.title + '»', 'more', () => {
+      closeChatMenus(menu);
+      menu.hidden = !menu.hidden;
+      more.setAttribute('aria-expanded', String(!menu.hidden));
+      if (!menu.hidden) remove.focus();
+    }, false);
+    more.className = 'icon';
+    more.setAttribute('aria-expanded', 'false');
+    more.setAttribute('aria-controls', menu.id);
+    const remove = actionButton('Удалить чат', 'trash', async () => {
+      if (!window.confirm('Удалить чат «' + chat.title + '»?')) return;
+      remove.disabled = true;
+      const target = settings;
+      try {
+        await api('POST', '/shared/chats/' + chat.id + '/delete', {});
+        if (!sameTarget(settings, target)) return;
+        if (conv && conv.id === chat.id) newChat();
+        await refreshList();
+        if (document.activeElement === document.body && !$('drawer').hidden) $('chatSearch').focus();
+      } catch (e) {
+        if (sameTarget(settings, target)) setStatus(e.message);
+      } finally { remove.disabled = false; }
     });
+    row.append(name, more);
+    menu.appendChild(remove);
+    li.append(row, menu);
+    return li;
+  }
+  function renderHistory() {
+    const ul = $('convList'), empty = $('convEmpty');
+    const query = $('chatSearch').value.trim().toLocaleLowerCase('ru');
+    const items = history.filter(chat => chat.title.toLocaleLowerCase('ru').includes(query));
+    ul.textContent = '';
+    empty.hidden = items.length > 0;
+    empty.textContent = query ? 'Чаты не найдены' : 'История пока пуста';
+    const today = new Date();
+    const todayUtc = Date.UTC(today.getFullYear(), today.getMonth(), today.getDate());
+    const groups = historyGroups.map(() => []);
+    for (const chat of items) groups[Number.isFinite(chat.updated_at) ? historyGroup(chat.updated_at, todayUtc) : 4].push(chat);
+    groups.forEach((group, i) => {
+      if (!group.length) return;
+      const label = document.createElement('li');
+      label.className = 'history-heading';
+      label.textContent = historyGroups[i];
+      ul.appendChild(label);
+      for (const chat of group) ul.appendChild(historyItem(chat));
+    });
+    markActiveChat();
+  }
+  function setConnection(state, text) {
+    const connection = $('connection');
+    connection.dataset.state = state;
+    if (connection.textContent !== text) connection.textContent = text;
+  }
+  async function refreshList() {
+    const target = settings, generation = ++listGeneration;
+    try {
+      const response = await (await request('GET', '/shared/chats', undefined, AbortSignal.timeout(10000), false, target)).json();
+      if (generation !== listGeneration || !sameTarget(settings, target)) return;
+      history = response.chats || [];
+      renderHistory();
+      setConnection('online', 'DGX подключён');
+    } catch (e) {
+      if (generation !== listGeneration || !sameTarget(settings, target)) return;
+      setConnection('offline', e.status === 401 ? 'DGX требует ключ API' : 'История недоступна');
+      if (!busy && !loading) setStatus(e.message);
+    }
+  }
+  function renderDrawer() {
+    const open = mobileLayout.matches ? mobileDrawerOpen : !settings.sidebarCollapsed;
+    $('drawer').hidden = !open;
+    $('scrim').hidden = !(open && mobileLayout.matches);
+    $('chatWorkspace').inert = open && mobileLayout.matches;
+    $('btnMenu').setAttribute('aria-expanded', String(open));
   }
   function toggleDrawer(open) {
-    $('drawer').hidden = !open;
-    $('scrim').hidden = !open;
-    if (open) refreshList();
+    if (mobileLayout.matches) mobileDrawerOpen = open;
+    else {
+      settings.sidebarCollapsed = !open;
+      saveSettings();
+    }
+    renderDrawer();
   }
   function newChat() {
     // Ответ идёт на сервере и не пропадёт; прекращаем только подготовку и чтение событий на этом экране.
     leaveView();
     conv = null; messages = []; notice = ''; setStatus(''); renderAll(); setPending([]); pendingFiles = []; renderAttach();
-    elInput.focus();
+    markActiveChat();
   }
 
   // ----------------------------------------------------------------------------------------------- dialogs
   function openViewer(url) {
     viewerImage = url;
     $('viewerImg').src = url;
+    setViewerZoom(false);
     $('viewer').showModal();
   }
+  function setViewerZoom(zoom) {
+    const stage = $('viewerStage'), button = $('viewerZoom');
+    stage.classList.toggle('zoom', zoom);
+    stage.scrollTop = stage.scrollLeft = 0;
+    button.setAttribute('aria-pressed', String(zoom));
+    button.textContent = zoom ? 'По размеру окна' : 'Увеличить';
+  }
+  $('viewerZoom').addEventListener('click', () => setViewerZoom($('viewerZoom').getAttribute('aria-pressed') !== 'true'));
   $('viewerClose').addEventListener('click', () => $('viewer').close());
   $('viewerUse').addEventListener('click', () => {
     // blob-адрес (файл чата) в запрос не годится: изображение сначала превращается в маленький JPEG
@@ -915,7 +1183,12 @@
     $('viewer').close(); elInput.focus();
   });
   $('viewerSave').addEventListener('click', () => {
-    saveUrl(viewerImage, 'image' + (viewerImage.startsWith('data:image/png') ? '.png' : '.jpg'));
+    const image = viewerImage;
+    if (!image.startsWith('blob:')) { saveUrl(image, 'image' + (image.startsWith('data:image/png') ? '.png' : '.jpg')); return; }
+    fetch(image).then(response => response.blob()).then(blob => {
+      const extensions = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif', 'image/bmp': 'bmp' };
+      saveUrl(image, 'image.' + (extensions[blob.type] || 'bin'));
+    }).catch(error => setStatus(error.message));
   });
   const PROMPT_PATH = '/shared/settings/system-prompt';
   let promptVersion = null, promptTarget = null, promptGeneration = 0;
@@ -951,23 +1224,55 @@
       if (generation === promptGeneration) { $('setSystem').disabled = false; $('setSave').disabled = false; }
     }
   }
-  function openSettings() {
+  let modelsOnly = modelsPage;
+  function selectSettings(category) {
+    for (const panel of document.querySelectorAll('[data-settings-panel]')) {
+      const name = panel.dataset.settingsPanel;
+      panel.hidden = name !== category && !(modelsPage && name === 'connection');
+    }
+    for (const button of document.querySelectorAll('[data-category]')) {
+      button.setAttribute('aria-pressed', String(button.dataset.category === category));
+    }
+  }
+  function formError(text) {
+    $('settingsError').textContent = text;
+    $('settingsError').hidden = !text;
+  }
+  function openSettings(category = 'interface', quickModels = false) {
+    modelsOnly = modelsPage || quickModels;
+    $('settingsTitle').textContent = modelsOnly ? 'Модели DGX' : 'Настройки';
+    $('settingsTabs').hidden = modelsOnly;
+    $('setCancel').hidden = modelsOnly;
+    $('setSave').hidden = quickModels && !modelsPage;
+    $('setSave').disabled = false;
     $('setBase').value = settings.base; $('setKey').value = settings.key;
     $('setImageSize').value = settings.imageSize; $('setSystem').value = settings.system;
     $('setImageBackend').value = settings.imageBackend;
+    $('setTheme').value = settings.theme; $('setFont').value = settings.font; $('setWidth').value = settings.width;
+    $('setThinking').value = settings.thinking;
+    $('setConnectionStatus').hidden = true;
+    formError('');
+    selectSettings(category);
     $('settings').showModal();
     resetModelForm();
-    if (!modelsPage) loadPromptIntoForm();
+    if (!modelsOnly) loadPromptIntoForm();
   }
   async function saveSettingsForm(e) {
     e.preventDefault();
-    if (modelsPage) { resetModelForm(); return; }
+    if (modelsOnly) { if (modelsPage) resetModelForm(); return; }
     if ($('setSave').disabled) return;
+    formError('');
     const size = normalizeImageSize($('setImageSize').value);
-    if (size === null) { $('setPromptStatus').textContent = 'Размер картинки: кратно 32, от 64 до 4096, например 1024x768.'; return; }
+    if (size === null) {
+      selectSettings('tools');
+      formError('Размер картинки должен быть кратным 32, от 64 до 4096, например 1024x768.');
+      $('setImageSize').focus();
+      return;
+    }
     const target = formTarget();
     if (promptVersion === null || !sameTarget(target, promptTarget)) {
       await loadPromptIntoForm();
+      selectSettings('assistant');
       if (promptVersion !== null) $('setPromptStatus').textContent += '. Проверьте текст и нажмите «Сохранить» ещё раз.';
       return;
     }
@@ -978,7 +1283,11 @@
       const value = await promptRequest(target, { text: $('setSystem').value, expected_revision: promptVersion });
       if (generation !== promptGeneration || !$('settings').open) return;
       const changedAccount = !sameTarget(settings, target);
-      settings = { ...settings, ...target, imageSize: size, imageBackend, system: value.text };
+      settings = { ...settings, ...target, imageSize: size, imageBackend, system: value.text,
+        theme: $('setTheme').value || settings.theme, font: $('setFont').value || settings.font,
+        width: $('setWidth').value || settings.width, thinking: $('setThinking').value || settings.thinking };
+      $('thinking').value = settings.thinking;
+      applyAppearance();
       if (changedAccount) {
         elInput.value = '';
         if ($('viewer').open) $('viewer').close();
@@ -989,23 +1298,48 @@
         lastStats = null;
         interrupted = 0;
         newChat();
-        $('convList').textContent = '';
-        $('convEmpty').hidden = false;
+        history = [];
+        $('chatSearch').value = '';
+        renderHistory();
+        setConnection('pending', 'Проверка подключения…');
       }
       saveSettings();
       $('settings').close('saved');
       refreshList();
       refreshModel();
     } catch (error) {
-      if (generation === promptGeneration) $('setPromptStatus').textContent = error.message;
+      if (generation === promptGeneration) {
+        $('setPromptStatus').textContent = error.message;
+        formError(error.message);
+      }
     } finally { if (generation === promptGeneration) $('setSave').disabled = false; }
   }
   $('settingsForm').addEventListener('submit', saveSettingsForm);
   $('setCancel').addEventListener('click', () => $('settings').close('cancel'));
+  $('closeSettings').addEventListener('click', () => $('settings').close('cancel'));
+  $('settingsTabs').addEventListener('click', event => {
+    const button = event.target.closest('[data-category]');
+    if (button) selectSettings(button.dataset.category);
+  });
+  let checkGeneration = 0;
+  $('setCheck').addEventListener('click', async () => {
+    const target = formTarget(), generation = ++checkGeneration;
+    const status = $('setConnectionStatus');
+    status.hidden = false;
+    status.textContent = 'Проверяю подключение…';
+    try {
+      const response = await request('GET', '/shared/chats', undefined, AbortSignal.timeout(10000), false, target);
+      const data = await response.json();
+      if (!Array.isArray(data.chats)) throw new Error('Сервер не вернул историю DgxChat.');
+      if (generation === checkGeneration && sameTarget(target, formTarget())) status.textContent = 'DGX подключён. История доступна.';
+    } catch (error) {
+      if (generation === checkGeneration && sameTarget(target, formTarget())) status.textContent = error.message;
+    }
+  });
   $('setPromptReload').addEventListener('click', () => {
     if (window.confirm('Заменить текст в поле серверной версией?')) loadPromptIntoForm();
   });
-  $('settings').addEventListener('close', () => { ++promptGeneration; });
+  $('settings').addEventListener('close', () => { ++promptGeneration; ++checkGeneration; refreshModel(); });
   async function refreshPromptCache() {
     const target = { base: settings.base, key: settings.key };
     try {
@@ -1015,7 +1349,7 @@
   }
 
   // The text model is shared across clients, independently of local settings.
-  let modelState = null, modelGeneration = 0, modelTimer = 0, modelSubmitting = false;
+  let modelState = null, selectedModel = '', modelGeneration = 0, modelTimer = 0, modelSubmitting = false;
   const modelSelect = $('setModel'), modelStatus = $('modelSwitchStatus'), switchButton = $('switchModel');
   async function modelRequest(target, model, signal = AbortSignal.timeout(10000)) {
     const body = model === undefined ? undefined : { model };
@@ -1028,7 +1362,7 @@
     try {
       const state = await modelRequest(target, undefined, AbortSignal.any([signal, AbortSignal.timeout(10000)]));
       if (target !== settings) throw new DOMException('Account changed', 'AbortError');
-      $('activeModel').textContent = modelMessage(state);
+      renderActiveModel(state);
       if (!state.active_model) throw new Error(modelMessage(state));
       return state.active_model;
     } catch (error) {
@@ -1048,19 +1382,40 @@
     if (state.status === 'loading') return 'Модель загружается…';
     return 'Активной модели нет.';
   }
+  function renderActiveModel(state) {
+    $('activeModel').textContent = state.active_model ? modelLabel(state, state.active_model) : 'Модель DGX';
+    $('activeModelDetail').textContent = state.status === 'ready' ? 'Локальная модель' : modelMessage(state);
+  }
   function updateSwitchButton() {
-    switchButton.disabled = modelSelect.disabled || !modelSelect.value || modelSelect.value === modelState?.active_model;
+    switchButton.disabled = modelSelect.disabled || !selectedModel || selectedModel === modelState?.active_model;
   }
   function renderModelForm(state) {
-    const changed = modelSelect.value && modelSelect.value !== modelState?.active_model;
-    const selection = state.target_model || (changed ? modelSelect.value : state.active_model);
+    const changed = selectedModel && selectedModel !== modelState?.active_model && state.models.some(m => m.id === selectedModel);
+    selectedModel = state.target_model || (changed ? selectedModel : state.active_model) || '';
     if (!modelState || state.models.length !== modelState.models.length ||
         state.models.some((m, i) => m.id !== modelState.models[i].id || m.name !== modelState.models[i].name)) {
-      modelSelect.replaceChildren(new Option('Выберите модель', ''),
-        ...state.models.map(m => new Option(m.name, m.id)));
+      modelSelect.replaceChildren(...state.models.map(model => {
+        const card = document.createElement('label');
+        const input = document.createElement('input');
+        input.type = 'radio';
+        input.name = 'dgx-model';
+        input.value = model.id;
+        const name = document.createElement('strong');
+        name.textContent = model.name;
+        const status = document.createElement('span');
+        card.append(input, name, status);
+        return card;
+      }));
+    }
+    for (const card of modelSelect.children) {
+      const [input, , status] = card.children;
+      input.checked = input.value === selectedModel;
+      const active = input.value === state.active_model;
+      card.classList.toggle('model-active', active);
+      const label = active ? 'Активна' : input.value === state.target_model ? 'Переключение' : '';
+      if (status.textContent !== label) status.textContent = label;
     }
     modelState = state;
-    if (modelSelect.value !== (selection || '')) modelSelect.value = selection || '';
     const message = modelMessage(state);
     if (modelStatus.textContent !== message) modelStatus.textContent = message;
     modelSelect.disabled = modelSubmitting || ['switching', 'loading', 'unavailable'].includes(state.status);
@@ -1073,11 +1428,18 @@
     try {
       const state = await modelRequest(target);
       if (generation !== modelGeneration) return;
-      if (sameTarget(target, settings)) $('activeModel').textContent = modelMessage(state);
+      if (sameTarget(target, settings)) {
+        renderActiveModel(state);
+        if (!open && $('connection').dataset.state === 'offline') refreshList();
+      }
       if (open && $('settings').open && sameTarget(target, formTarget())) renderModelForm(state);
     } catch (error) {
       if (generation !== modelGeneration) return;
-      if (sameTarget(target, settings)) $('activeModel').textContent = '';
+      if (sameTarget(target, settings)) {
+        $('activeModel').textContent = 'Модель DGX';
+        $('activeModelDetail').textContent = error.status === 404 ? 'Статус модели недоступен' : error.message;
+        if (!open && !error.status) setConnection('offline', 'Нет связи с DGX');
+      }
       if (open && $('settings').open) {
         modelSelect.disabled = true;
         updateSwitchButton();
@@ -1091,21 +1453,27 @@
   }
   function resetModelForm() {
     modelState = null;
+    selectedModel = '';
     modelSelect.replaceChildren();
     modelSelect.disabled = true;
     switchButton.disabled = true;
     modelStatus.textContent = 'Проверяю состояние DGX…';
     refreshModel();
   }
-  modelSelect.addEventListener('change', updateSwitchButton);
+  modelSelect.addEventListener('change', event => {
+    selectedModel = event.target.value;
+    updateSwitchButton();
+  });
   switchButton.addEventListener('click', async () => {
-    const target = formTarget(), model = modelSelect.value;
+    const target = formTarget(), model = selectedModel;
+    if (switchButton.disabled) return;
     modelSubmitting = true;
     ++modelGeneration;
     modelSelect.disabled = switchButton.disabled = true;
     modelStatus.textContent = 'Отправляю запрос на переключение…';
     try {
       const state = await modelRequest(target, model);
+      if (sameTarget(target, settings)) renderActiveModel(state);
       if ($('settings').open && sameTarget(target, formTarget())) renderModelForm(state);
     } catch (error) {
       if ($('settings').open && sameTarget(target, formTarget())) modelStatus.textContent = error.message;
@@ -1119,13 +1487,24 @@
       modelTimer = setTimeout(refreshModel, 3500);
     }
   });
-  for (const id of ['setBase', 'setKey']) $(id).addEventListener('change', resetModelForm);
-  $('settings').addEventListener('close', refreshModel);
+  for (const id of ['setBase', 'setKey']) $(id).addEventListener('change', () => {
+    ++checkGeneration;
+    $('setConnectionStatus').hidden = true;
+    resetModelForm();
+  });
   document.addEventListener('visibilitychange', () => { if (!document.hidden && !modelSubmitting) refreshModel(); });
 
   // ----------------------------------------------------------------------------------------------- wiring
   elSend.addEventListener('click', send);
   elInput.addEventListener('input', autoGrow);
+  window.visualViewport?.addEventListener('resize', () => {
+    const viewport = window.visualViewport;
+    const workspace = $('workspace');
+    if (mobileLayout.matches && viewport.scale === 1 && viewport.height < window.innerHeight - 80) {
+      workspace.style.height = Math.round(viewport.height) + 'px';
+    } else workspace.style.height = '';
+    autoGrow();
+  });
   elInput.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && window.matchMedia('(pointer: fine)').matches) { e.preventDefault(); send(); }
   });
@@ -1145,22 +1524,108 @@
   });
   $('btnAttach').addEventListener('click', () => $('file').click());
   $('file').addEventListener('change', () => { attachFiles($('file').files); $('file').value = ''; });
-  $('btnMenu').addEventListener('click', () => toggleDrawer(true));
-  $('btnCloseDrawer').addEventListener('click', () => toggleDrawer(false));
-  $('scrim').addEventListener('click', () => toggleDrawer(false));
-  $('btnNew').addEventListener('click', () => newChat());
-  $('btnSettings').addEventListener('click', openSettings);
+  $('btnMenu').addEventListener('click', () => {
+    toggleDrawer(true);
+    $('btnCloseDrawer').focus();
+    refreshList();
+  });
+  function closeDrawer() {
+    closeChatMenus();
+    toggleDrawer(false);
+    $('btnMenu').focus();
+  }
+  $('btnCloseDrawer').addEventListener('click', closeDrawer);
+  $('scrim').addEventListener('click', closeDrawer);
+  mobileLayout.addEventListener('change', () => {
+    const wasOpen = mobileDrawerOpen;
+    mobileDrawerOpen = false;
+    const focusInside = $('drawer').contains(document.activeElement);
+    renderDrawer();
+    if ((wasOpen || focusInside) && $('drawer').hidden) $('btnMenu').focus();
+  });
+  $('chatSearch').addEventListener('input', renderHistory);
+  function startNewChat() {
+    if (mobileDrawerOpen) toggleDrawer(false);
+    newChat();
+    elInput.focus();
+  }
+  $('btnNew').addEventListener('click', startNewChat);
+  $('btnHeaderNew').addEventListener('click', startNewChat);
+  $('btnSettings').addEventListener('click', () => openSettings());
+  for (const id of ['btnModels', 'btnActiveModel']) $(id).addEventListener('click', () => openSettings('models', true));
+  elMessages.addEventListener('scroll', updateJump);
+  $('jumpLatest').addEventListener('click', () => {
+    scrollDown(true);
+    elMessages.focus({ preventScroll: true });
+  });
+
+  const draftTemplates = {
+    code: 'Помоги разобраться с кодом или архитектурой. Задача: ',
+    globe: 'Найди в интернете актуальные источники по теме и укажи ссылки. Тема: ',
+    chart: 'Проанализируй данные с помощью Python и покажи ключевые выводы. Задача: ',
+    image: '/image ',
+    edit: '/image ',
+    file: 'Прочитай приложенные документы и ',
+    audio: '/transcribe ',
+    skill: '/',
+  };
+  const toolsMenu = $('toolsMenu');
+  document.addEventListener('click', event => {
+    const button = event.target.closest('[data-scenario]');
+    if (!button) {
+      if (toolsMenu.open && !toolsMenu.contains(event.target)) toolsMenu.open = false;
+      const chatMenu = event.target.closest('.chat-menu, .history-item > .icon');
+      if (!chatMenu) closeChatMenus();
+      return;
+    }
+    const scenario = button.dataset.scenario;
+    toolsMenu.open = false;
+    if (!busy && ['attach', 'file', 'edit', 'audio'].includes(scenario)) $('file').click();
+    const draft = elInput.value;
+    if (scenario !== 'attach') {
+      const template = draftTemplates[scenario];
+      if (!draft.trim()) elInput.value = template;
+      else if (['image', 'edit', 'audio'].includes(scenario) && !/^\s*\//.test(draft)) elInput.value = template + draft;
+      autoGrow();
+    }
+    if (scenario === 'skill') setStatus('Введите имя скилла после «/» в начале сообщения.');
+    if (scenario === 'edit') setStatus('Приложите исходное изображение и опишите изменения.');
+    elInput.focus();
+    elInput.setSelectionRange(elInput.value.length, elInput.value.length);
+  });
+  document.addEventListener('keydown', event => {
+    if ($('settings').open || $('viewer').open) return;
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
+      event.preventDefault();
+      const wasHidden = $('drawer').hidden;
+      toggleDrawer(true);
+      $('chatSearch').focus();
+      if (wasHidden) refreshList();
+      return;
+    }
+    if (event.key !== 'Escape') return;
+    const menu = document.querySelector('.chat-menu:not([hidden])');
+    if (menu) {
+      closeChatMenus();
+      menu.previousElementSibling.lastElementChild.focus();
+    } else if (toolsMenu.open) {
+      toolsMenu.open = false;
+      toolsMenu.querySelector('summary').focus();
+    } else if (mobileDrawerOpen) closeDrawer();
+  });
   $('thinking').value = settings.thinking;
   $('thinking').addEventListener('change', () => { settings.thinking = $('thinking').value; saveSettings(); });
 
   async function init() {
+    applyAppearance();
+    renderDrawer();
     if (modelsPage) {
       document.title = $('settingsTitle').textContent = 'Модели DGX';
       document.body.classList.add('models-page');
       $('backToChat').hidden = false;
       $('setSave').textContent = 'Обновить статус';
       $('settings').addEventListener('cancel', (event) => event.preventDefault());
-      openSettings();
+      openSettings('models');
       return;
     }
     newChat();

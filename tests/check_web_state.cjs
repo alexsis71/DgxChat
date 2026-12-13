@@ -36,8 +36,11 @@ function app(route = () => ({}), modelRoute) {
     location: { search: '' },
     Option: function(text, value) { this.text = text; this.value = value; },
     localStorage: { getItem: () => null, setItem() {} },
-    document: { getElementById: el, createElement: element, querySelectorAll: () => [], addEventListener() {} },
-    window: { innerHeight: 800, matchMedia: () => ({ matches: false }), confirm: () => true },
+    document: {
+      documentElement: element(), getElementById: el, createElement: element, createElementNS: element,
+      createTextNode: (textContent) => ({ textContent }), querySelectorAll: () => [], addEventListener() {},
+    },
+    window: { innerHeight: 800, matchMedia: () => ({ matches: false, addEventListener() {} }), confirm: () => true },
     setTimeout: () => { timers.add(++timerId); return timerId; },
     setInterval: () => { timers.add(++timerId); return timerId; },
     clearTimeout: (id) => timers.delete(id), clearInterval: (id) => timers.delete(id),
@@ -59,7 +62,7 @@ function app(route = () => ({}), modelRoute) {
   source = source.replace(anchor, `
     renderAll = () => {};
     renderAttach = () => {};
-    liveBubble = () => ({ errors: [], done: null, paint() {},
+    liveBubble = () => ({ errors: [], done: null, paint() {}, updateHead() {},
       timer: setTimeout(() => {}, 60), tick: setInterval(() => {}, 1000) });
     globalThis.appTest = {
       init, openChat, newChat, send, finishJob, runJob, showPipApproval, stopLive,
@@ -87,10 +90,9 @@ test('model settings read the shared state and apply one explicit switch', async
     ? { models, status: 'switching', active_model: null, target_model: 'hy4', phase: 'starting' }
     : { models, status: 'ready', active_model: 'flash' });
   a.api.openSettings(); await flush();
-  assert.equal(a.el('setModel').value, 'flash');
+  assert.equal(a.el('setModel').children[0].children[0].checked, true);
   assert.equal(a.el('switchModel').disabled, true);
-  a.el('setModel').value = 'hy4';
-  a.el('setModel').listeners.change();
+  a.el('setModel').listeners.change({ target: a.el('setModel').children[1].children[0] });
   assert.equal(a.el('switchModel').disabled, false);
   await a.el('switchModel').listeners.click();
   assert.deepEqual(JSON.parse(a.modelCalls.find(c => c.method === 'POST').body), { model: 'hy4' });

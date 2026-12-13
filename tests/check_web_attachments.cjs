@@ -40,12 +40,14 @@ const { chromium } = require('playwright');
         const after = b => b.attachments.getBoundingClientRect().top >= b.body.getBoundingClientRect().bottom - 1;
         return { history: after(history), live: after(live.b),
           fileButtons: history.attachments.querySelectorAll('.fchip').length,
-          paperclip: document.getElementById('btnAttach').textContent.trim() };
+          paperclip: document.querySelector('#btnAttach use').getAttribute('href'),
+          attachLabel: document.getElementById('btnAttach').getAttribute('aria-label') };
       });
       assert.equal(result.history, true, 'history attachments must follow all text/code');
       assert.equal(result.live, true, 'live picture must follow reasoning and answer');
       assert.equal(result.fileButtons, 2);
-      assert.equal(result.paperclip, '📎');
+      assert.equal(result.paperclip, '#i-clip');
+      assert.match(result.attachLabel, /Прикрепить/);
       console.log(`PASS ${width}px: history, live, file buttons, paperclip`);
       await page.close();
     }

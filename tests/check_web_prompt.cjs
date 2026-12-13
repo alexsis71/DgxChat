@@ -9,8 +9,19 @@ const { chromium } = require('playwright');
   const root = path.join(__dirname, '..', 'web');
   let prompt = { text: 'Начальный серверный промпт\n', revision: 1 };
   let failSave = false;
+  const models = [{ id: 'flash', name: 'Qwen Flash Next' }, { id: 'mistral', name: 'Mistral Small' }];
+  let activeModel = 'flash';
+  const switches = [];
   const server = http.createServer(async (req, res) => {
     const respond = (status, value) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(value)); };
+    if (req.url === '/llm/v1/model-switch') {
+      if (req.method === 'POST') {
+        let raw = ''; for await (const chunk of req) raw += chunk;
+        activeModel = JSON.parse(raw).model;
+        switches.push(activeModel);
+      }
+      return respond(200, { models, status: 'ready', active_model: activeModel });
+    }
     if (req.url === '/llm/sandbox/shared/settings/system-prompt') {
       if (req.method === 'GET') return respond(200, prompt);
       if (failSave) return respond(503, { error: 'SERVER_UNAVAILABLE' });
@@ -34,14 +45,24 @@ const { chromium } = require('playwright');
     const pages = await Promise.all(contexts.map(c => c.newPage()));
     for (const page of pages) { page.on('pageerror', e => errors.push(e.message)); await page.goto(`http://127.0.0.1:${server.address().port}/`); }
     async function open(page, expected) {
+      if (await page.locator('#btnMenu').isVisible()) await page.locator('#btnMenu').click();
       await page.locator('#btnSettings').click();
+      await category(page, 'assistant');
       await page.waitForFunction(() => !document.getElementById('setSave').disabled);
       assert.equal(await page.locator('#setSystem').inputValue(), expected);
     }
+    const category = (page, name) => page.locator('[data-category="' + name + '"]').click();
     const [a, b] = pages;
     await open(a, prompt.text); await open(b, prompt.text);
     await a.locator('#setSystem').fill('Общий промпт 2');
-    await a.locator('#setModel').selectOption('mistral-small-4');
+    await category(a, 'models');
+    assert.equal(await a.locator('#setModel input:checked').inputValue(), 'flash');
+    await a.locator('#setModel input[value=mistral]').check();
+    assert.deepEqual(switches, []);
+    await a.locator('#switchModel').click();
+    await a.waitForFunction(() => document.getElementById('modelSwitchStatus').textContent.includes('Mistral'));
+    assert.deepEqual(switches, ['mistral']);
+    await category(a, 'tools');
     await a.locator('#setImageBackend').selectOption('comfy');
     // Enter submits the same controlled save path as the Save button.
     await a.locator('#setImageSize').press('Enter');
@@ -60,21 +81,19 @@ const { chromium } = require('playwright');
     await b.waitForFunction(() => !document.getElementById('settings').open);
     assert.equal(prompt.text, '');
     await open(a, '');
-    assert.equal(await a.locator('#setModel').inputValue(), 'mistral-small-4');
+    await category(a, 'models');
+    assert.equal(await a.locator('#setModel input:checked').inputValue(), 'mistral');
+    assert.equal(await a.locator('#switchModel').isDisabled(), true);
+    await category(a, 'tools');
     assert.equal(await a.locator('#setImageBackend').inputValue(), 'comfy');
-    await a.locator('#setModel').selectOption('@custom');
-    await a.locator('#setModelId').fill('my-model');
-    await a.locator('#setSave').click();
-    await a.waitForFunction(() => !document.getElementById('settings').open);
-    await open(a, '');
-    assert.equal(await a.locator('#setModel').inputValue(), '@custom');
-    assert.equal(await a.locator('#setModelId').inputValue(), 'my-model');
+    await category(a, 'assistant');
     failSave = true;
     await a.locator('#setSystem').fill('Сохранить позже');
     await a.locator('#setSave').click();
     await a.waitForFunction(() => document.getElementById('setPromptStatus').textContent.includes('SERVER_UNAVAILABLE'));
     assert.equal(await a.locator('#setSystem').inputValue(), 'Сохранить позже');
     assert.equal(prompt.text, '');
+    assert.deepEqual(switches, ['mistral']);
     assert.deepEqual(errors, []);
     console.log('PASS Edge desktop/mobile: shared prompt, Enter submit, conflict, reload, empty, 503 draft preservation');
   } finally {
