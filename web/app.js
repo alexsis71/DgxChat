@@ -89,6 +89,7 @@
 
   // Файлы чата (результаты кода, снимки страниц) качаются с заголовком ключа, поэтому <img src> не годится: берём blob
   const blobUrls = new Map();
+  const blobTypes = new Map();
   async function fileUrl(id) {
     if (blobUrls.has(id)) return blobUrls.get(id);
     const target = settings;
@@ -97,6 +98,7 @@
     if (!sameTarget(settings, target)) throw new DOMException('Account changed', 'AbortError');
     const url = URL.createObjectURL(blob);
     blobUrls.set(id, url);
+    blobTypes.set(url, blob.type);
     return url;
   }
   function b64Blob(b64, type) {
@@ -1074,7 +1076,11 @@
       try {
         await api('POST', '/shared/chats/' + chat.id + '/delete', {});
         if (!sameTarget(settings, target)) return;
-        if (conv && conv.id === chat.id) newChat();
+        if (conv && conv.id === chat.id) {
+          if (mobileDrawerOpen) toggleDrawer(false);
+          newChat();
+          elInput.focus();
+        }
         await refreshList();
         if (document.activeElement === document.body && !$('drawer').hidden) $('chatSearch').focus();
       } catch (e) {
@@ -1185,10 +1191,8 @@
   $('viewerSave').addEventListener('click', () => {
     const image = viewerImage;
     if (!image.startsWith('blob:')) { saveUrl(image, 'image' + (image.startsWith('data:image/png') ? '.png' : '.jpg')); return; }
-    fetch(image).then(response => response.blob()).then(blob => {
-      const extensions = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif', 'image/bmp': 'bmp' };
-      saveUrl(image, 'image.' + (extensions[blob.type] || 'bin'));
-    }).catch(error => setStatus(error.message));
+    const extensions = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif', 'image/bmp': 'bmp' };
+    saveUrl(image, 'image.' + (extensions[blobTypes.get(image)] || 'bin'));
   });
   const PROMPT_PATH = '/shared/settings/system-prompt';
   let promptVersion = null, promptTarget = null, promptGeneration = 0;
@@ -1295,6 +1299,7 @@
         $('viewerImg').removeAttribute('src');
         for (const url of blobUrls.values()) URL.revokeObjectURL(url);
         blobUrls.clear();
+        blobTypes.clear();
         lastStats = null;
         interrupted = 0;
         newChat();
@@ -1305,6 +1310,10 @@
       }
       saveSettings();
       $('settings').close('saved');
+      if (changedAccount) {
+        if (mobileDrawerOpen) toggleDrawer(false);
+        elInput.focus();
+      }
       refreshList();
       refreshModel();
     } catch (error) {

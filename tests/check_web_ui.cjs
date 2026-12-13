@@ -227,6 +227,7 @@ test('responsive workspace, safe Markdown, history, model panel and appearance',
   const sizes = [[1920, 1080], [1366, 768], [768, 1024], [390, 844], [360, 800], [800, 390]];
   for (const [width, height] of sizes) {
     await page.setViewportSize({ width, height });
+    await page.locator('#drawer').waitFor({ state: width > 840 ? 'visible' : 'hidden' });
     await sizeCheck(page);
     assert.equal(await page.locator('#drawer').isVisible(), width > 840);
     assert.ok(await cards.last().isEnabled());
@@ -357,6 +358,19 @@ test('responsive workspace, safe Markdown, history, model panel and appearance',
   await page.keyboard.press('Escape');
   assert.equal(await page.locator('#drawer').isHidden(), true);
 
+  await page.locator('#btnMenu').click();
+  await page.getByRole('button', { name: 'Действия чата «Анализ PostgreSQL»' }).click();
+  page.once('dialog', confirmation => confirmation.accept());
+  await page.getByRole('button', { name: 'Удалить чат' }).click();
+  await page.waitForFunction(() => document.activeElement === document.getElementById('input'));
+  await openSettings(page);
+  await page.locator('[data-category=connection]').click();
+  await page.locator('#setKey').fill('mock-account');
+  await page.locator('#setSave').click();
+  await page.locator('#setPromptStatus').filter({ hasText: /Проверьте текст/ }).waitFor();
+  await page.locator('#setSave').click();
+  await page.waitForFunction(() => document.activeElement === document.getElementById('input'));
+
   await goto('/?models');
   await page.getByRole('heading', { name: 'Модели DGX' }).waitFor();
   assert.equal(await page.locator('#workspace').isHidden(), true);
@@ -440,6 +454,9 @@ test('server job reconnect, explicit cancellation, retry, continuation and tool 
   await chart.waitFor();
   await chart.click();
   await page.locator('#viewer').waitFor();
+  const imageDownload = page.waitForEvent('download');
+  await page.locator('#viewerSave').click();
+  assert.equal((await imageDownload).suggestedFilename(), 'image.png');
   await page.locator('#viewerZoom').click();
   assert.equal(await page.locator('#viewerZoom').getAttribute('aria-pressed'), 'true');
   await page.keyboard.press('Escape');
