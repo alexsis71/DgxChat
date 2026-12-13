@@ -495,6 +495,8 @@ test('touch landscape keeps the composer, drawer and file actions available', as
   await page.getByText('sample.wav', { exact: false }).waitFor();
   assert.equal(api.requests.length, 0);
   await page.locator('#welcome').evaluate(node => { node.scrollTop = 0; });
+  assert.equal(await page.locator('#welcome [data-scenario=audio]').evaluate(card =>
+    card.getBoundingClientRect().bottom <= document.getElementById('welcome').getBoundingClientRect().bottom), true);
   await shot(page, '11-mobile-landscape');
   assert.deepEqual(errors, []);
 });

@@ -259,12 +259,13 @@ dialog p { font-size: 13px; }
 }
 @media (max-height: 500px) and (orientation: landscape) {
   #bar { min-height: 50px; }
-  #welcome { padding-top: 12px; }
-  .welcome-content h1 { font-size: 23px; margin-bottom: 12px; }
+  #welcome { padding-block: 8px; }
+  .welcome-content h1 { font-size: 23px; margin-bottom: 8px; }
   .welcome-content > p { display: none; }
   .scenarios { gap: 6px; }
-  .scenarios button { min-height: 55px; padding: 6px 9px; }
-  .scenarios .glyph { margin-bottom: 2px; }
+  .scenarios button { display: grid; grid-template-columns: auto 1fr; gap: 0 7px; min-height: 50px; padding: 5px 8px; }
+  .scenarios .glyph { grid-row: span 2; align-self: center; margin: 0; }
+  .scenarios span { font-size: 12px; margin: 0; }
 }
 @media (prefers-reduced-motion: reduce) {
   .spin { animation: none; }
