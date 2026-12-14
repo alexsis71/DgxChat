@@ -100,8 +100,9 @@ class SwitchTests(unittest.TestCase):
                 switcher.switch("comfy")
         self.assertEqual(self.docker_calls, [])
 
-    def test_llm_change_during_switch_is_rejected(self):
+    def test_llm_change_during_switch_is_rejected_and_rolled_back(self):
         original = self.inspect
+        ready_calls = []
 
         def changing(name):
             result = original(name)
@@ -109,9 +110,16 @@ class SwitchTests(unittest.TestCase):
                 self.llm_state["Pid"] = 200
             return result
 
-        with mock.patch.object(switcher, "inspect", changing):
+        with mock.patch.object(switcher, "inspect", changing), \
+                mock.patch.object(switcher, "ready", lambda target: ready_calls.append(target)):
             with self.assertRaisesRegex(RuntimeError, "LLM state changed"):
                 switcher.switch("comfy")
+        # итоговое состояние: прежний профиль восстановлен откатом
+        self.assertIn(("stop", "--time", "10", switcher.ACTIVE), self.docker_calls)
+        self.assertIn(("rename", switcher.ACTIVE, switcher.PROFILES["comfy"]), self.docker_calls)
+        self.assertIn(("rename", switcher.PROFILES["q8"], switcher.ACTIVE), self.docker_calls)
+        self.assertEqual(self.docker_calls[-1], ("start", switcher.ACTIVE))
+        self.assertEqual(ready_calls, ["comfy", "q8"])
 
 
 if __name__ == "__main__":

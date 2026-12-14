@@ -153,6 +153,11 @@ def switch(target):
         activated = True
         docker("start", ACTIVE)
         ready(target)
+        # Проверка внутри try: если LLM изменилась за время переключения, откат восстанавливает прежний профиль
+        after = inspect(llm)["State"]
+        for field in ("Running", "StartedAt", "Pid"):
+            if before[field] != after[field]:
+                raise RuntimeError("LLM state changed during image backend switch")
     except Exception:
         if activated:
             with contextlib.suppress(Exception):
@@ -164,10 +169,6 @@ def switch(target):
             docker("start", ACTIVE)
             ready(source)
         raise
-    after = inspect(llm)["State"]
-    for field in ("Running", "StartedAt", "Pid"):
-        if before[field] != after[field]:
-            raise RuntimeError("LLM state changed during image backend switch")
     print(f"Image backend {target} ready, LLM {llm} PID {after['Pid']}")
 
 
