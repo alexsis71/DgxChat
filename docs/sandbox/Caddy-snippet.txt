@@ -7,7 +7,7 @@
 #   POST /fetch               read a public web page as text
 #   POST /image               download a public image
 #   POST /screenshot          render a public web page to an image (headless Chromium)
-#   POST /pdf/extract         read a PDF (text layer, scanned pages are recognised with OCR), up to 8 MB (12 MB body)
+#   POST /pdf/extract         read a PDF (text layer, scanned pages are recognised with OCR), up to 16 MiB (24 MB body)
 #   POST /pdf/create          make a PDF
 #   GET/POST /dgx/status      fixed read-only DGX telemetry
 #   GET/POST /services/images* image server lifecycle and managed image API
@@ -68,7 +68,7 @@
 	}
 	handle @sbx_run {
 		request_body {
-			max_size 32MB
+			max_size 300MB
 		}
 		reverse_proxy 10.8.0.10:8020 {
 			header_up Authorization "Bearer {http.vars.dgx_sandbox_token}"
@@ -80,7 +80,7 @@
 	}
 	handle @sbx_pdf_extract {
 		request_body {
-			max_size 12MB
+			max_size 24MB
 		}
 		reverse_proxy 10.8.0.10:8020 {
 			header_up Authorization "Bearer {http.vars.dgx_sandbox_token}"
@@ -128,7 +128,7 @@
 	}
 	handle @sbx_files {
 		request_body {
-			max_size 32MB
+			max_size 110MB
 		}
 		reverse_proxy 10.8.0.10:8020 {
 			header_up Authorization "Bearer {http.vars.dgx_sandbox_token}"
@@ -153,7 +153,7 @@
 	@sbx_shared path /shared/*
 	handle @sbx_shared {
 		request_body {
-			max_size 100MB
+			max_size 110MB
 		}
 		reverse_proxy 10.8.0.10:8020 {
 			header_up Authorization "Bearer {http.vars.dgx_sandbox_token}"

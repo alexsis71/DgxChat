@@ -40,7 +40,7 @@ function SafePdfFileName(const ATitle: string): string;
 
 const
   /// <summary>Максимальный размер PDF, отправляемого на разбор.</summary>
-  MAX_PDF_BYTES = 8 * 1024 * 1024;
+  MAX_PDF_BYTES = 16 * 1024 * 1024;
   /// <summary>Сколько символов документа попадает в контекст модели.</summary>
   MAX_DOC_CHARS = 60000;
 
@@ -192,7 +192,7 @@ begin
   if Length(APdf) = 0 then
     raise EChatConfigException.Create('Файл пустой.');
   if Length(APdf) > MAX_PDF_BYTES then
-    raise EChatConfigException.Create('PDF слишком большой: максимум 8 МБ.');
+    raise EChatConfigException.Create('PDF слишком большой: максимум 16 МиБ.');
   LBody := TJSONObject.Create;
   try
     LBody.AddPair('pdf_base64', TNetEncoding.Base64String.EncodeBytesToString(APdf));

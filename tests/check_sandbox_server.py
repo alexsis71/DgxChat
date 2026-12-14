@@ -295,7 +295,7 @@ def check_cache():
     assert put_file(sha, b"other")[0] == 400
     assert put_file(sha, b"not zlib", encoding="deflate")[0] == 400
     assert put_file("zz" * 32, data)[0] == 404
-    assert put_file(sha, b"x" * (17 * 1024 * 1024))[0] == 413
+    assert put_file(sha, b"x" * (100 * 1024 * 1024 + 1))[0] == 413
 
     # сжатая загрузка (zlib): ужимается и распаковывается на сервере
     packed = zlib.compress(data, 1)
@@ -312,7 +312,7 @@ def check_cache():
     # плохие ссылки
     assert call("/run", {"code": code, "files": [{"name": "a", "sha256": "xyz", "size": 1}]})[0] == 400
     assert call("/run", {"code": code, "files": [{"name": "a", "sha256": sha}]})[0] == 400
-    assert call("/run", {"code": code, "files": [dict(ref, size=100 * 1024 * 1024)]})[0] == 400
+    assert call("/run", {"code": code, "files": [dict(ref, size=100 * 1024 * 1024 + 1)]})[0] == 400
 
     # крупный ответ сжимается, если клиент принимает deflate; без заголовка приходит как раньше
     big = "open('out.csv','w').write('x,y\\n' + '1,2\\n' * 100000)"
@@ -491,10 +491,17 @@ def check_files():
     assert names == ["out/a.txt"], names
 
     # крупный выходной файл пропускается с пометкой, остальные доходят; вывод кода цел
-    code = "open('big.bin', 'wb').write(b'x' * (17 * 1024 * 1024))\nopen('small.txt', 'w').write('ok')\nprint('done')"
+    code = "open('big.bin', 'wb').truncate(100 * 1024 * 1024 + 1)\nopen('small.txt', 'w').write('ok')\nprint('done')"
     status, r = call("/run", {"code": code})
     assert r["stdout"].strip() == "done" and [f["name"] for f in r["files"]] == ["small.txt"], r
     assert [f["name"] for f in r["files_skipped"]] == ["big.bin"], r
+
+    # Размер результата выше прежней границы 16 МиБ проходит через API.
+    size = 17 * 1024 * 1024
+    status, r = call("/run", {"code": "open('result.bin', 'wb').truncate(%d)" % size})
+    assert status == 200 and r["status"] == "ok"
+    assert [(f["name"], f["size"]) for f in r["files"]] == [("result.bin", size)]
+    assert len(base64.b64decode(r["files"][0]["b64"])) == size
 
     # ошибка кода: код возврата и stderr сохраняются, файлы, созданные до ошибки, возвращаются
     status, r = call("/run", {"code": "open('partial.txt', 'w').write('p')\nraise RuntimeError('x')"})
@@ -509,9 +516,9 @@ def check_files():
     assert call("/run", {"code": "1", "files": "x"})[0] == 413
     assert call("/run", {"code": "1", "files": [{"name": "a", "b64": "!!"}]})[0] == 400
     assert call("/run", {"code": "1", "files": [{"name": "..", "b64": ""}]})[0] == 400
-    assert call("/run", {"code": "1", "files": [{"name": "a%d" % i, "b64": ""} for i in range(17)]})[0] == 413
-    # суммарный размер ссылок на кэш: три файла по 16 МБ больше 32 МБ на запуск
-    refs = [{"name": n, "sha256": ("%d" % k) * 64, "size": 16 * 1024 * 1024} for k, n in enumerate("abc")]
+    assert call("/run", {"code": "1", "files": [{"name": "a%d" % i, "b64": ""} for i in range(65)]})[0] == 413
+    # суммарный размер ссылок на кэш: три файла по 100 МиБ больше 200 МиБ на запуск
+    refs = [{"name": n, "sha256": ("%d" % k) * 64, "size": 100 * 1024 * 1024} for k, n in enumerate("abc")]
     assert call("/run", {"code": "1", "files": refs})[0] == 413
 
     # /fetch без сети отвечает 503, плохие адреса — 400

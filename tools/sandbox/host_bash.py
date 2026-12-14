@@ -51,9 +51,9 @@ def main():
         raise ValueError("Invalid action")
     # Imported only from the root-owned installed directory, never a user checkout.
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from sandbox_server import BOOT, MAX_RUN_BODY, MAX_CODE_BYTES
-    data = sys.stdin.buffer.read(MAX_RUN_BODY + 1)
-    if len(data) > MAX_RUN_BODY:
+    from sandbox_server import BOOT, MAX_EXEC_BODY, MAX_CODE_BYTES
+    data = sys.stdin.buffer.read(MAX_EXEC_BODY + 1)
+    if len(data) > MAX_EXEC_BODY:
         raise ValueError("Request too large")
     request = json.loads(data)
     if request.get("shell") is not True or not isinstance(request.get("code"), str):

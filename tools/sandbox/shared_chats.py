@@ -22,7 +22,7 @@ import uuid
 import zlib
 from pathlib import Path
 
-MAX_FILE_BYTES = 16 * 1024 * 1024
+MAX_FILE_BYTES = 100 * 1024 * 1024
 MAX_TITLE = 200
 MAX_NAME = 200
 MAX_TEXT = 8 * 1024 * 1024          # поле сообщения: текст, документ
@@ -327,13 +327,14 @@ class SharedStore:
                 raise ApiError(409, "chat changed on another device")
 
     def _delete_messages(self, chat_id, count):
-        rows = self.db.execute("SELECT id FROM messages WHERE chat_id = ? ORDER BY seq DESC LIMIT ?", (chat_id, count)).fetchall()
+        rows = self.db.execute("SELECT id, seq FROM messages WHERE chat_id = ? ORDER BY seq DESC LIMIT ?", (chat_id, count)).fetchall()
         ids = [row["id"] for row in rows]
         if ids:
             marks = ",".join("?" * len(ids))
             shas = [row[0] for row in self.db.execute("SELECT sha256 FROM files WHERE message_id IN (%s)" % marks, ids)]
             self.db.execute("DELETE FROM messages WHERE id IN (%s)" % marks, ids)  # файлы сообщений уходят каскадом
             self._drop_unused_blobs(shas)
+            self._clear_compaction_at(chat_id, rows[-1]["seq"])
 
     def _touch(self, chat_id):
         self.db.execute("UPDATE chats SET updated_at = ?, revision = revision + 1 WHERE id = ?", (self._now(), chat_id))
@@ -365,6 +366,7 @@ class SharedStore:
                 raise ApiError(409, "chat changed on another device")
             self.db.execute("BEGIN")
             try:
+                self._clear_compaction_at(chat_id, row["seq"])
                 self.db.execute("UPDATE messages SET content = ? WHERE id = ?", (content, row["id"]))
                 self._delete_messages(chat_id, drop_after)
                 self.db.execute("COMMIT")
@@ -436,11 +438,18 @@ class SharedStore:
                 return None
             return json.loads(row["compaction"])
 
-    def set_compaction(self, chat_id, summary, through_seq):
+    def _clear_compaction_at(self, chat_id, seq):
+        compaction = self.compaction(chat_id)
+        if compaction and seq <= compaction["through_seq"]:
+            self.db.execute("UPDATE chats SET compaction = '' WHERE id = ?", (chat_id,))
+
+    def set_compaction(self, chat_id, summary, through_seq, expected_revision):
         with self.lock:
-            self._chat(chat_id)
+            if self._chat(chat_id)["revision"] != expected_revision:
+                return False
             value = json.dumps({"summary": summary, "through_seq": through_seq}, ensure_ascii=False)
             self.db.execute("UPDATE chats SET compaction = ? WHERE id = ?", (value, chat_id))
+            return True
 
     def generated_images(self, chat_id, max_bytes, max_files):
         """Сгенерированные изображения чата (ответы ассистента), новые первыми, в пределах бюджета.

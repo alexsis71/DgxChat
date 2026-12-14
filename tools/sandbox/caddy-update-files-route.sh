@@ -1,9 +1,9 @@
 #!/bin/sh
 # Обновляет маршрут /llm/sandbox/* в Caddy на Synology под файлы и чтение страниц:
-#   - /run принимает файлы пользователя: лимит тела до 32MB (файлы до 16 МБ в base64 ~ 22 МБ; было 128KB, потом 12MB);
+#   - /run принимает файлы пользователя: лимит тела до 300MB;
 #   - маршрут POST /fetch (чтение страницы по ссылке для инструмента fetch_url) добавляется, если его ещё нет.
 #   - маршрут POST /image (картинка со страницы для инструмента show_image) добавляется, если его ещё нет;
-#   - маршрут PUT /files/<sha256> (загрузка файла в кэш песочницы; тело до 32MB) добавляется, если его ещё нет;
+#   - маршрут PUT /files/<sha256> (загрузка файла в кэш песочницы; тело до 110MB) добавляется, если его ещё нет;
 #   - маршрут POST /screenshot (снимок публичной страницы для инструмента screenshot_url) добавляется, если его ещё нет;
 #   - ожидание ответа /run поднимается с 35 до 85 с (запуск по просьбе модели может идти до 60 с);
 #   - маршрут /shared/* (общие чаты на DGX, вкладка «Общие» приложения) добавляется, если его ещё нет.
@@ -32,14 +32,6 @@ import os, re, sys
 
 src = open(os.environ["CF"], encoding="utf-8").read()
 out = src
-
-# 1. лимит тела у /run
-pattern = re.compile(r"(handle @sbx_run \{\s*request_body \{\s*max_size )(\S+)")
-found = pattern.findall(out)
-if len(found) != 1:
-    sys.exit("не нашёл ровно один блок handle @sbx_run (Caddyfile изменён?)")
-if found[0][1] != "32MB":
-    out = pattern.sub(lambda m: m.group(1) + "32MB", out, count=1)
 
 # 2. маршрут /fetch
 if "@sbx_fetch" not in out:
@@ -250,6 +242,14 @@ if start >= 0:
     block = out[start:end if end > 0 else len(out)]
     if "response_header_timeout 35s" in block:
         out = out[:start] + block.replace("response_header_timeout 35s", "response_header_timeout 85s", 1) + (out[end:] if end > 0 else "")
+
+# Применяем лимиты и к уже существующим блокам.
+for handler, size in (("sbx_run", "300MB"), ("sbx_files", "110MB"),
+                      ("sbx_pdf_extract", "24MB"), ("sbx_shared", "110MB")):
+    pattern = re.compile(r"(handle @" + handler + r" \{\s*request_body \{\s*max_size )\S+")
+    out, count = pattern.subn(lambda match: match[1] + size, out)
+    if count != 1:
+        sys.exit("не нашёл ровно один блок handle @" + handler)
 
 open(os.environ["OUT"], "w", encoding="utf-8").write(out)
 print("изменений нет" if out == src else "правки внесены во временную копию")

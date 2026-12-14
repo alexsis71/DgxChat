@@ -68,7 +68,7 @@ MAX_OUTPUT_BYTES = 16 * 1024
 # Память хоста держит только первые MAX_OUTPUT_BYTES, остальное читается и выбрасывается.
 MAX_STREAM_BYTES = 2 * 1024 * 1024
 READ_CHUNK = 64 * 1024
-MAX_PDF_BYTES = 8 * 1024 * 1024
+MAX_PDF_BYTES = 16 * 1024 * 1024
 MAX_PDF_TEXT_BYTES = 256 * 1024
 # чтение PDF с распознаванием сканов: воркер сам ограничивает OCR бюджетом 45 с, маршрут Caddy ждёт 65 с
 PDF_EXTRACT_TIMEOUT = 55.0
@@ -77,9 +77,9 @@ MAX_CONTENT_BYTES = 200 * 1024
 PDF_TIMEOUT = 30.0
 WORKER_DIR = Path(__file__).resolve().parent / "worker"
 IMAGE_WORKER_DIR = "/opt/sandbox"
-# Файлы пользователя для кода: до 16 файлов, каждый до 16 МБ, суммарно до 32 МБ на запуск (через кэш по sha256 они
-# не едут в каждом запросе); в ответ — до 8 файлов и 16 МБ
-MAX_INPUT_FILES = 16
+# Файлы пользователя для кода: до 64 файлов, каждый до 100 МиБ, суммарно до 200 МиБ на запуск (через кэш по sha256 они
+# не едут в каждом запросе); в ответ — до 8 файлов и 100 МиБ
+MAX_INPUT_FILES = orch_tools.MAX_WORKSPACE_FILES
 # Модель может попросить больше времени на запуск (поле timeout запроса /run), но не больше этого предела
 MAX_RUN_TIMEOUT = 180.0
 HOST_BASH_HELPER = "/usr/local/lib/dgx-sandbox/host_bash.py"
@@ -89,11 +89,11 @@ HOST_BASH_HELPER = "/usr/local/lib/dgx-sandbox/host_bash.py"
 # окружения: при локальном клонировании git очищает их у дочернего процесса и safe.directory терялась бы)
 GIT_ENV = ["-e", "GIT_CONFIG_GLOBAL=/dev/null", "-e", "GIT_TERMINAL_PROMPT=0", "-e", "GIT_PAGER=cat",
            "-e", "GIT_OPTIONAL_LOCKS=0"]
-MAX_INPUT_BYTES = 16 * 1024 * 1024
-MAX_INPUT_TOTAL_BYTES = 32 * 1024 * 1024
+MAX_INPUT_BYTES = shared_chats.MAX_FILE_BYTES
+MAX_INPUT_TOTAL_BYTES = orch_tools.MAX_WORKSPACE_BYTES
 MAX_OUTPUT_FILES = 8
-MAX_OUTPUT_FILE_BYTES = 16 * 1024 * 1024
-MAX_OUTPUT_TOTAL_BYTES = 16 * 1024 * 1024
+MAX_OUTPUT_FILE_BYTES = shared_chats.MAX_FILE_BYTES
+MAX_OUTPUT_TOTAL_BYTES = 100 * 1024 * 1024
 MAX_FILE_NAME = 200
 MAX_WALK_FILES = 300
 # Файлы выходят хвостом stdout (после маркера): хвост хранится отдельно, а в счёт «убегающего» вывода не идёт
@@ -112,9 +112,10 @@ SESSION_MAX_BYTES = 2 * 1024 * 1024 * 1024
 SESSION_KEY_RE = re.compile(r"^s?[0-9]{1,18}-[0-9]{1,12}$")
 # общие чаты: сообщение с картинками и документом в base64 может быть большим; файл чата — как файл песочницы
 MAX_SHARED_BODY = 96 * 1024 * 1024
-MAX_SHARED_FILE_BODY = 16 * 1024 * 1024 + 4096
+MAX_SHARED_FILE_BODY = shared_chats.MAX_FILE_BYTES + 4096
 FILES_TAIL_BYTES = (MAX_OUTPUT_TOTAL_BYTES + MAX_SERVICE_TOTAL_BYTES) * 4 // 3 + 512 * 1024
-MAX_RUN_BODY = MAX_CODE_BYTES * 2 + MAX_INPUT_BYTES * 3 // 2 + 64 * 1024
+MAX_RUN_BODY = MAX_INPUT_TOTAL_BYTES * 4 // 3 + MAX_CODE_BYTES * 6 + 512 * 1024
+MAX_EXEC_BODY = MAX_RUN_BODY + (MAX_SERVICE_TOTAL_BYTES + shared_chats.MAX_PACKAGE_BYTES) * 4 // 3 + 1024 * 1024
 FETCH_TIMEOUT = 25.0
 MAX_FETCH_RESULT_BYTES = 256 * 1024
 # Кэш файлов по sha256: файл диалога приходит на сервер один раз, дальше запуски ссылаются на хеш
@@ -477,7 +478,7 @@ def parse_input_files(raw, cache=None):
                 if sha not in missing:
                     missing.append(sha)
         total += size
-        if total > MAX_INPUT_TOTAL_BYTES:
+        if size > MAX_INPUT_BYTES or total > MAX_INPUT_TOTAL_BYTES:
             return None, (413, "files too large")
         result[name] = {"name": name, "b64": payload, "sha": None if payload is not None else item["sha256"]}
     if missing:
@@ -785,8 +786,8 @@ class Runner:
                 return {"error": "Cannot load skill resources: " + str(error)}
             request = json.dumps({"code": code, "files": files, "nonce": nonce, "shell": bool(shell),
                                   "session": bool(session)}).encode("utf-8")
-            if skill_files and len(request) > MAX_RUN_BODY:
-                return {"error": "Conversation files and skill resources exceed the execution payload limit"}
+            if len(request) > MAX_EXEC_BODY:
+                return {"error": "Conversation files, session files and skill resources exceed the execution payload limit"}
             # Таймаут по умолчанию — из аргументов сервера; просьба модели может его только увеличить, до MAX_RUN_TIMEOUT
             limit_s = self.args.timeout
             if timeout is not None:
@@ -953,7 +954,7 @@ class RunnerBackend:
 
     def pdf_extract(self, data):
         if not data.startswith(b"%PDF-") or len(data) > MAX_PDF_BYTES:
-            return {"error": "не PDF или файл больше 8 МБ"}
+            return {"error": "не PDF или файл больше 16 МиБ"}
         return self.runner.worker("extract_pdf.py", data, MAX_PDF_TEXT_BYTES, timeout=PDF_EXTRACT_TIMEOUT)
 
     def pdf(self, title, content):
@@ -1267,7 +1268,7 @@ def make_handler(runner: Runner, token: str = "", accounts=None):
                     return
                 name, sha, size = (payload.get(key) for key in ("name", "sha256", "size"))
                 if (not isinstance(sha, str) or not SHA256_RE.fullmatch(sha)
-                        or type(size) is not int or not 0 < size <= shared_chats.MAX_FILE_BYTES):
+                        or type(size) is not int or not 0 < size <= 16 * 1024 * 1024):
                     raise shared_chats.ApiError(400, "Неверный хеш или размер аудиофайла (до 16 МБ)")
                 name = shared_chats.clean_name(name)
                 if not self.runner.cache.ensure(sha, size):

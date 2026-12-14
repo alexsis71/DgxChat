@@ -23,6 +23,7 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailers", "transfer-encoding", "upgrade",
        "content-length", "host"}
 MAX_BODY = 32 * 1024 * 1024
+MAX_SANDBOX_BODY = 300_000_000
 
 
 def make_handler(llm, sandbox, token):
@@ -45,7 +46,8 @@ def make_handler(llm, sandbox, token):
             base, rest, query = self._target()
             parts = urlsplit(base)
             length = int(self.headers.get("Content-Length") or 0)
-            if length > MAX_BODY:
+            limit = MAX_SANDBOX_BODY if urlsplit(self.path).path.startswith("/llm/sandbox/") else MAX_BODY
+            if length > limit:
                 return self._text(413, "body too large")
             body = self.rfile.read(length) if length else None
             headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP and k.lower() != "accept-encoding"}

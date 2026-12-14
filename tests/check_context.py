@@ -89,7 +89,7 @@ def main():
         assert store.compaction(chat) is None
         print("PASS предупреждение о лимите без сжатия (80-90%)")
 
-        # 2. автоматическое сжатие при >90%: сводка в system, старые сообщения не идут в запрос
+        # 2. автоматическое сжатие при >90%: сводка в истории, старые сообщения не идут в запрос
         STATE["limit"] = 10000
         STATE["requests"].clear()
         chat = store.create_chat("auto")["id"]
@@ -102,7 +102,8 @@ def main():
         assert compaction["through_seq"] == rows[-8]["seq"], (compaction, len(rows))
         stream = [r for r in STATE["requests"] if r.get("stream")]
         system = stream[-1]["messages"][0]["content"]
-        assert "Сжатая история диалога" in system and "СВОДКА1" in system
+        assert "СВОДКА1" not in system
+        assert any(m["role"] == "user" and "СВОДКА1" in str(m["content"]) for m in stream[-1]["messages"])
         joined = json.dumps(stream[-1]["messages"], ensure_ascii=False)
         assert "СТАРЫЙ-ОТВЕТ-0" not in joined, "старые сообщения не должны идти в запрос"
         assert "СТАРЫЙ-ОТВЕТ-19" in joined, "недавние сообщения сохраняются"
@@ -133,6 +134,11 @@ def main():
         assert second["summary"] == "СВОДКА2", second
         assert "Предыдущая сводка" in STATE["summaries"][-1]
         print("PASS /compact принудительно и повторное сжатие поверх сводки")
+        info = store.chat_info(chat)
+        assert not store.set_compaction(chat, "устарело", second["through_seq"], info["revision"] - 1)
+        store.delete_last(chat, info["last_seq"] - second["through_seq"] + 1)
+        assert store.compaction(chat) is None
+
 
         # 5. сервер не сообщил лимит: автоконтроль молчит, /compact работает
         STATE["limit"] = 0
