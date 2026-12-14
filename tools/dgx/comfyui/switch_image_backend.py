@@ -6,6 +6,7 @@ import json
 import re
 from pathlib import Path
 import subprocess
+import sys
 import time
 import urllib.request
 
@@ -15,8 +16,24 @@ LOCK = HOME / "model-switch/llama-swap-v273/image-memory.lock"
 MODELS = HOME / "comfyui-qwenimage21-20261119/models"
 ACTIVE = "qwen-image-sd"
 PROFILES = {"comfy": "qwen-image-comfy-api-standby", "q8": "qwen-image-q8-fallback"}
-LLM = "qwen38-fp4local-sglang-parallel"
 URL = "http://127.0.0.1:8010/sdcpp/v1"
+
+
+def load_model_control():
+    """Реестр текстовых контейнеров — из model_control.py (репозиторий или развёрнутый каталог рядом с lock)."""
+    for directory in (ROOT.parent / "llama-swap", HOME / "model-switch/llama-swap-v273"):
+        if (directory / "model_control.py").is_file():
+            sys.path.insert(0, str(directory))
+            import model_control
+            return model_control
+    raise RuntimeError("model_control.py registry not found")
+
+
+def select_llm(profiles, running):
+    candidates = [profile.container for profile in profiles if profile.container in running]
+    if len(candidates) != 1:
+        raise RuntimeError("Expected exactly one running registered LLM container, found %d" % len(candidates))
+    return candidates[0]
 
 
 def run(*args):
@@ -103,7 +120,9 @@ def create():
 
 
 def switch(target):
-    before = inspect(LLM)["State"]
+    control = load_model_control()
+    llm = select_llm(control.PROFILES.values(), control.running_containers())
+    before = inspect(llm)["State"]
     current = inspect(ACTIVE)
     source = (current["Config"].get("Labels") or {}).get("dgx.image.backend", "q8")
     if source == target:
@@ -113,7 +132,7 @@ def switch(target):
         return
     if target == "comfy":
         if not before["Running"]:
-            raise RuntimeError("Working Qwen profile must be running")
+            raise RuntimeError("Working LLM profile must be running")
         with open("/proc/meminfo") as handle:
             available = next(int(line.split()[1]) for line in handle if line.startswith("MemAvailable:"))
         if available < 8 * 2 ** 20:
@@ -145,11 +164,11 @@ def switch(target):
             docker("start", ACTIVE)
             ready(source)
         raise
-    after = inspect(LLM)["State"]
+    after = inspect(llm)["State"]
     for field in ("Running", "StartedAt", "Pid"):
         if before[field] != after[field]:
-            raise RuntimeError("Qwen state changed during image backend switch")
-    print(f"Image backend {target} ready, Qwen PID {after['Pid']}")
+            raise RuntimeError("LLM state changed during image backend switch")
+    print(f"Image backend {target} ready, LLM {llm} PID {after['Pid']}")
 
 
 def main():
