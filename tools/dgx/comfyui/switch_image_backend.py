@@ -15,7 +15,7 @@ LOCK = HOME / "model-switch/llama-swap-v273/image-memory.lock"
 MODELS = HOME / "comfyui-qwenimage21-20261119/models"
 ACTIVE = "qwen-image-sd"
 PROFILES = {"comfy": "qwen-image-comfy-api-standby", "q8": "qwen-image-q8-fallback"}
-LLM = "qwen38-fp4local"
+LLM = "qwen38-fp4local-sglang-parallel"
 URL = "http://127.0.0.1:8010/sdcpp/v1"
 
 
