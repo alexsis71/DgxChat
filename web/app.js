@@ -578,8 +578,16 @@
     stopLive(activeLive);
     preparing = false; loading = false;
     elSend.disabled = false;
+    $('contextWarn').hidden = true;
     setBusy(false);
     return view;
+  }
+  function showContextWarn(used, limit) {
+    const warn = $('contextWarn');
+    const percent = Math.round(used / limit * 100);
+    warn.textContent = 'Контекст заполнен на ' + percent + '% (≈' + used.toLocaleString('ru-RU') + ' из ' +
+      limit.toLocaleString('ru-RU') + ' токенов). При заполнении история сжимается автоматически; вручную — /compact.';
+    warn.hidden = false;
   }
   function autoGrow() { elInput.style.height = 'auto'; elInput.style.height = Math.min(elInput.scrollHeight, window.innerHeight * 0.4) + 'px'; }
 
@@ -875,6 +883,8 @@
           live.updateHead();
         }
         break;
+      case 'context': showContextWarn(ev.used, ev.limit); break;
+      case 'compacted': setStatus('История сжата: ранние сообщения заменены сводкой.'); break;
       case 'error': live.errors.push(ev.text); break;
       case 'done': live.done = ev; break;
       default: break;
@@ -1594,6 +1604,7 @@
     file: 'Прочитай приложенные документы и ',
     audio: '/transcribe ',
     skill: '/',
+    compact: '/compact',
   };
   const toolsMenu = $('toolsMenu');
   document.addEventListener('click', event => {
