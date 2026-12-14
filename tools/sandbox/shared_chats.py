@@ -426,6 +426,29 @@ class SharedStore:
             return {"deleted": 0}
         return self.delete_unlinked(row["chat_id"], file_id)
 
+    def generated_images(self, chat_id, max_bytes, max_files):
+        """Сгенерированные изображения чата (ответы ассистента), новые первыми, в пределах бюджета.
+        Только нужные поля; декодирование останавливается вместе с выборкой, история целиком не читается."""
+        items, total = [], 0
+        with self.lock:
+            self._chat(chat_id)
+            rows = self.db.execute(
+                "SELECT seq, image_base64 FROM messages WHERE chat_id = ? AND role = 2 AND image_base64 <> '' "
+                "ORDER BY seq DESC", (chat_id,))
+            for row in rows:
+                for index, b64 in enumerate(row["image_base64"].split("\n")):
+                    if not b64:
+                        continue
+                    try:
+                        size = len(base64.b64decode(b64, validate=True))
+                    except ValueError:
+                        continue
+                    if total + size > max_bytes or len(items) >= max_files:
+                        return items
+                    items.append({"seq": row["seq"], "index": index, "b64": b64, "size": size})
+                    total += size
+        return items
+
     def workspace(self, chat_id, max_bytes, max_files):
         """Рабочий каталог кода: последняя версия каждого имени среди файлов сохранённых сообщений; сначала файлы пользователя
         (данные, ради которых идёт разговор), потом созданные ответами, внутри группы самые новые; пока влезают в лимиты."""

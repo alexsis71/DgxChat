@@ -234,31 +234,6 @@ def image_input_name(seq, index, b64):
                                   "png" if b64.startswith("iVBOR") else "jpg")
 
 
-def generated_image_files(messages, live="", live_seq=0):
-    """Сгенерированные изображения чата как входы кода: generated-<seq>[-n].<ext>, новые первыми.
-    live — изображение текущей задачи (ещё не в ленте), live_seq — его будущий seq; имя стабильно между запусками."""
-    files = []
-    for row in messages:
-        if row["role"] != 2 or not row.get("image_base64"):
-            continue
-        for index, b64 in enumerate(row["image_base64"].split("\n")):
-            if not b64:
-                continue
-            try:
-                size = len(base64.b64decode(b64, validate=True))
-            except (binascii.Error, ValueError):
-                continue
-            files.append({"name": image_input_name(row["seq"], index, b64), "b64": b64, "size": size})
-    if live:
-        try:
-            size = len(base64.b64decode(live, validate=True))
-            files.append({"name": image_input_name(live_seq, 0, live), "b64": live, "size": size})
-        except (binascii.Error, ValueError):
-            pass
-    files.reverse()
-    return files
-
-
 def select_image_inputs(workspace, candidates):
     """Отбор изображений во входы конкретного запуска: остаток бюджета каталога, занятые имена пропускаются.
     Изображения не входят в state.workspace и не участвуют в вытеснении файлов кода/пользователя."""
@@ -373,6 +348,7 @@ class ToolState:
         self.vision = []                    # сообщения с картинками для модели, идут после ответов инструментов круга
         self.pdf = None                     # (имя, base64)
         self.skills = []                    # активные /имя; ресурсы сервер добавляет в .skills перед запуском
+        self.image_candidates = None        # кэш сгенерированных изображений чата на эту задачу (новые первыми)
 
     def add_source(self, title, url):
         if not any(s["url"].lower() == url.lower() for s in self.sources):
@@ -625,11 +601,26 @@ class ToolBox:
         job.emit("file", id=saved["id"], name=saved["name"], size=saved["size"])
         return merge_workspace(state.workspace, [{"name": saved["name"], "sha256": saved["sha256"], "size": saved["size"]}])
 
+    def _image_candidates(self, state, job):
+        """Кандидаты-изображения, новые первыми: выборка из ленты ограничена бюджетом и кэшируется на задачу,
+        изображение текущей задачи (ещё не в ленте) ставится первым."""
+        if state.image_candidates is None:
+            state.image_candidates = [
+                {"name": image_input_name(row["seq"], row["index"], row["b64"]), "b64": row["b64"], "size": row["size"]}
+                for row in self.store.generated_images(state.chat_id, MAX_WORKSPACE_BYTES, MAX_WORKSPACE_FILES)]
+        candidates = state.image_candidates
+        if job is not None and job.image:
+            try:
+                size = len(base64.b64decode(job.image, validate=True))
+            except (binascii.Error, ValueError):
+                return candidates
+            live_seq = self.store.chat_info(state.chat_id)["last_seq"] + 1
+            live = {"name": image_input_name(live_seq, 0, job.image), "b64": job.image, "size": size}
+            candidates = [live] + [c for c in candidates if c["name"] != live["name"]]
+        return candidates
+
     def _image_inputs(self, state, job):
-        rows = self.store.messages(state.chat_id)["messages"]
-        live = job.image if job is not None else ""
-        live_seq = self.store.chat_info(state.chat_id)["last_seq"] + 1 if live else 0
-        return select_image_inputs(state.workspace, generated_image_files(rows, live, live_seq))
+        return select_image_inputs(state.workspace, self._image_candidates(state, job))
 
     def _code(self, orch, job, args, state, shell):
         code = str(args.get("code") or "")
