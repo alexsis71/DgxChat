@@ -249,6 +249,24 @@ def generated_image_files(messages, live=""):
     return files
 
 
+def select_image_inputs(workspace, candidates):
+    """Отбор изображений во входы конкретного запуска: остаток бюджета каталога, занятые имена пропускаются.
+    Изображения не входят в state.workspace и не участвуют в вытеснении файлов кода/пользователя."""
+    names = {f["name"] for f in workspace}
+    files, total = len(workspace), sum(f["size"] for f in workspace)
+    taken = []
+    for item in candidates:
+        if item["name"] in names:
+            continue
+        if files >= MAX_WORKSPACE_FILES or total + item["size"] > MAX_WORKSPACE_BYTES:
+            break
+        taken.append(item)
+        names.add(item["name"])
+        files += 1
+        total += item["size"]
+    return taken
+
+
 def format_sources(sources):
     if not sources:
         return ""
@@ -399,6 +417,10 @@ class ToolBox:
                              "Для Python и интернета используй run_python. Файлы диалога доступны обоим инструментам.")
             if state.workspace:
                 parts.append(WORKSPACE_NOTE % ", ".join("%s (%s)" % (f["name"], format_size(f["size"])) for f in state.workspace))
+            images = self._image_inputs(state, None)
+            if images:
+                parts.append("Сгенерированные изображения чата также доступны коду в рабочем каталоге: %s." %
+                             ", ".join("%s (%s)" % (f["name"], format_size(f["size"])) for f in images))
             parts.append(CODE_GUIDE)
         return "\n\n".join(parts)
 
@@ -593,17 +615,9 @@ class ToolBox:
         job.emit("file", id=saved["id"], name=saved["name"], size=saved["size"])
         return merge_workspace(state.workspace, [{"name": saved["name"], "sha256": saved["sha256"], "size": saved["size"]}])
 
-    def _attach_images(self, state, job):
-        """Сгенерированные изображения этого чата доступны коду, но файлами ленты не становятся и данные пользователя
-        из каталога не вытесняют; имя, уже занятое файлом пользователя или кода, не перезаписывается."""
+    def _image_inputs(self, state, job):
         rows = self.store.messages(state.chat_id)["messages"]
-        for item in generated_image_files(rows, job.image):
-            if any(f["name"] == item["name"] for f in state.workspace):
-                continue
-            if len(state.workspace) >= MAX_WORKSPACE_FILES or \
-                    sum(f["size"] for f in state.workspace) + item["size"] > MAX_WORKSPACE_BYTES:
-                break
-            state.workspace.append(item)
+        return select_image_inputs(state.workspace, generated_image_files(rows, job.image if job is not None else ""))
 
     def _code(self, orch, job, args, state, shell):
         code = str(args.get("code") or "")
@@ -621,8 +635,8 @@ class ToolBox:
         timeout = args.get("timeout")
         timeout = min(float(timeout), 180.0) if isinstance(timeout, (int, float)) and not isinstance(timeout, bool) and timeout > 0 else None
         job.emit("status", text="Выполняю код…")
-        self._attach_images(state, job)
-        result = self.backend.run(code, wanted, state.workspace, "s%d-0" % state.chat_id, shell, timeout,
+        inputs = state.workspace + self._image_inputs(state, job)
+        result = self.backend.run(code, wanted, inputs, "s%d-0" % state.chat_id, shell, timeout,
                                   skills=state.skills)
         if result.get("error") == "busy":
             return "Песочница занята, повтори запуск чуть позже."

@@ -63,6 +63,9 @@ class GoalLlm(BaseHTTPRequestHandler):
             return call("generate_image", {"prompt": "a robot"}, "g1")
         elif "list files bash" in text:
             return call("run_bash", {"command": "ls generated-1.jpg"}, "b1")
+        elif "write result" in text:
+            return call("run_python", {"code": "open('result.csv','w').write('a,b\\n1,2\\n'); "
+                                               "import os; print(sorted(os.listdir('.')))"}, "w1")
         elif "list files" in text:
             return call("run_python", {"code": LIST_CODE}, "p1")
         else:
@@ -153,6 +156,21 @@ def main():
             fid = json.loads(reply.read())["id"]
         entries = user_entries(run_job({"chat_id": cid, "text": "list files", "files": [fid]}))
         assert entries == ["data.csv", "generated-1.jpg"], entries
+
+        # P1-1: изображения не вытесняют пользовательские файлы при переполнении каталога файлами кода
+        status, evict = call("POST", "/shared/chats", {"title": "image-workspace-evict"})
+        eid = evict["id"]
+        for i in range(15):
+            run_job({"chat_id": eid, "text": "/image 512x256 robot %d" % i})
+        request = urllib.request.Request(base + "/shared/chats/%d/files?name=user.csv" % eid,
+                                         data=b"u,v\n3,4\n", method="PUT")
+        with urllib.request.urlopen(request, timeout=30) as reply:
+            uid = json.loads(reply.read())["id"]
+        entries = user_entries(run_job({"chat_id": eid, "text": "write result", "files": [uid]}))
+        assert "user.csv" in entries and "result.csv" in entries, entries
+        events = run_job({"chat_id": eid, "text": "list files"})
+        entries = user_entries(events)
+        assert "user.csv" in entries and "result.csv" in entries, entries
         print("ok")
     finally:
         proc.terminate()
