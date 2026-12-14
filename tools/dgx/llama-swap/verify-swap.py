@@ -7,11 +7,11 @@ import urllib.error
 import urllib.request
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'qwen-b12x-20261113'))
-from compare import NAME, IMAGE_SERVER, api, ensure_idle, restore_image, running
+from compare import IMAGE_SERVER, api, ensure_idle, restore_image, running
 
-INGRESS = 'http://127.0.0.1:8033'
+INGRESS = 'http://127.0.0.1:8002'
 MODELS = [('mistral-small-4', 'mistral-small4-llama-swap', 18003),
-          ('qwen3.8-flash-next', NAME, 8002)]
+          ('qwen3.8-flash-next', 'qwen38-fp4local-sglang-parallel', 18038)]
 
 
 def activate(model):

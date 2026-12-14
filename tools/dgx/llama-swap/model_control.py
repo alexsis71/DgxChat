@@ -14,7 +14,7 @@ class Profile:
     model: str
     title: str
     container: str
-    port: int = 8002
+    port: int = 18038
     min_memory: int = 0
     exclusive_image: bool = False
 
@@ -24,9 +24,9 @@ class Profile:
 
 
 PROFILES = {
-    'qwen': Profile('qwen3.8-flash-next', 'Qwen 3.8 Flash Next', 'qwen38-fp4local', min_memory=86),
+    'qwen': Profile('qwen3.8-flash-next', 'Qwen 3.8 Flash Next', 'qwen38-fp4local-sglang-parallel', min_memory=86),
     'qwen4': Profile('qwen4-35b-a3b-nvfp4', 'Qwen4 35B A3B NVFP4', 'qwen4-cfky-candidate', port=18042, min_memory=76),
-    'hy4': Profile('hy4-flash', 'Hy4 Flash', 'hy4-flash', exclusive_image=True),
+    'hy4': Profile('hy4-flash', 'Hy4 Flash', 'hy4-flash', port=18044, exclusive_image=True),
     'mistral': Profile('mistral-small-4', 'Mistral Small 4', 'mistral-small4-llama-swap',
                        port=18003, min_memory=82, exclusive_image=True),
 }

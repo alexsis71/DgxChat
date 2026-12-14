@@ -3,7 +3,7 @@
     auto_https off
 }
 
-http://:8033 {
+http://:8002, http://:8033 {
     bind 127.0.0.1 10.8.0.10
 
     @model_reads {

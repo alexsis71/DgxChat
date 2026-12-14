@@ -9,7 +9,7 @@ models:
   qwen3.8-flash-next:
     cmd: /usr/bin/python3 /home/alex/model-switch/llama-swap-v273/lifecycle.py start qwen
     cmdStop: /usr/bin/python3 /home/alex/model-switch/llama-swap-v273/lifecycle.py stop qwen
-    proxy: http://127.0.0.1:8002
+    proxy: http://127.0.0.1:18038
   mistral-small-4:
     cmd: /usr/bin/python3 /home/alex/model-switch/llama-swap-v273/lifecycle.py start mistral
     cmdStop: /usr/bin/python3 /home/alex/model-switch/llama-swap-v273/lifecycle.py stop mistral
@@ -21,7 +21,7 @@ models:
   hy4-flash:
     cmd: /usr/bin/python3 /home/alex/model-switch/llama-swap-v273/lifecycle.py start hy4
     cmdStop: /usr/bin/python3 /home/alex/model-switch/llama-swap-v273/lifecycle.py stop hy4
-    proxy: http://127.0.0.1:8002
+    proxy: http://127.0.0.1:18044
 groups:
   text:
     swap: true

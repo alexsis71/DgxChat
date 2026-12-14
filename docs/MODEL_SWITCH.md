@@ -2,12 +2,18 @@
 
 DgxChat Web и Delphi показывают модель, которую DGX сейчас обслуживает. В настройках выберите профиль и нажмите «Переключить модель». Страница `/app/?models` открывает отдельную панель управления. Для чтения состояния и переключения используется действующий ключ API DgxChat. Выбор общий для всех клиентов этого DGX.
 
-| Профиль | Идентификатор API | Контейнер | Порт на DGX |
+| Профиль | Идентификатор API | Контейнер | Внутренний порт на DGX |
 | --- | --- | --- | --- |
-| Qwen Flash Next | `qwen3.8-flash-next` | `qwen38-fp4local` | 8002 |
+| Qwen Flash Next | `qwen3.8-flash-next` | `qwen38-fp4local-sglang-parallel` (SGLang с DFlash2) | 18038 |
 | Qwen4 | `qwen4-35b-a3b-nvfp4` | `qwen4-cfky-candidate` (SGLang с DFlash2) | 18042 (loopback) |
-| Hy4 | `hy4-flash` | `hy4-flash` | 8002 |
+| Hy4 | `hy4-flash` | `hy4-flash` | 18044 |
 | Mistral | `mistral-small-4` | `mistral-small4-llama-swap` | 18003 |
+
+Шлюз моделей на DGX слушает порт 8002 на loopback и VPN-интерфейсе. Порт 8033 обслуживает существующие подключения с теми же правилами доступа. Клиенты через NAS используют прежний маршрут /llm/v1 на 443 или 8002. При подготовке контейнеров Flash Next привязывайте к 127.0.0.1:18038, а для Hy4 публикуйте порт 8002 контейнера на 127.0.0.1:18044 DGX. Используйте API переключения для штатных профилей. Автономным экспериментальным контейнерам нужен свободный порт.
+
+Штатный контейнер Flash Next использует веса NVIDIA FP4-Local, черновую модель `incoai/Qwen3.8-Flash-Next-DFlash2` и шаблон Froggeric. Лимит контекста составляет 262 144 токена на запрос, общий KV-пул — 532 480 токенов. Планировщик допускает два запроса одновременно при `--max-mamba-cache-size 12`. Полные CUDA Graphs включены на этапе decode для батчей 1 и 2. Рабочие файлы на DGX находятся в `~/flash-local-dflash2-test`. Предыдущие контейнеры `qwen38-fp4local-sglang` и `qwen38-fp4local` сохранены для отката.
+
+Два запроса примерно по 251 тыс. токенов, отправленные одновременно при выключенном генераторе изображений, вернули правильные маркеры. SGLang зафиксировал decode-батч из двух запросов с 502 400 токенами в KV-кэше. Минимальный `MemAvailable` в этом прогоне составил 12,1 ГиБ. Отдельная проверка классического sd-server Q8_0 с остановленной текстовой моделью завершилась генерацией 512×512.
 
 Профиль Qwen4 запускает подготовленный контейнер `qwen4-cfky-candidate`. Для его создания используется `serve_1x_spark.sh` из [сборки cfkydev](https://huggingface.co/cfkydev/Qwen4-35B-A3B-NVFP4-DGX-Spark/tree/1b5bad2f9b682f72337aeda93d4b5c74a45b853f) с черновой моделью `RadixArk/Qwen4-35B-A3B-Dflash2` (`cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7`) и ARM64-образом `lmsysorg/sglang:qwen4` (`sha256:a574b8c4d271459718a64f9dacd5ba373fcd4e75ee99770abeab4203557eccbd`).
 
@@ -24,7 +30,7 @@ DgxChat Web и Delphi показывают модель, которую DGX се
 ## Развёртывание
 
 1. На DGX разместите `config.yaml`, `Caddyfile`, `lifecycle.py`, `model_control.py` и `pass_through.py` из `tools/dgx/llama-swap` в `~/model-switch/llama-swap-v273`. Сохраните прежние файлы перед заменой. Файл `Caddyfile` смонтирован в контейнер, поэтому обновляется записью в существующий файл.
-2. Установите `llama-swap-pass.service` в `~/.config/systemd/user/`, запустите `systemctl --user daemon-reload` и перезапустите `llama-swap.service`, `llama-swap-pass.service` и контейнер `dgx-llama-swap-ingress`, когда нет активных запросов. Изменение конфигурации llama-swap может выгрузить модель, которой он управляет. Проверьте `http://127.0.0.1:8033/v1/model-switch`.
+2. Установите `llama-swap-pass.service` в `~/.config/systemd/user/`, запустите `systemctl --user daemon-reload` и перезапустите `llama-swap.service`, `llama-swap-pass.service` и контейнер `dgx-llama-swap-ingress`, когда нет активных запросов. Изменение конфигурации llama-swap может выгрузить модель, которой он управляет. Проверьте `http://127.0.0.1:8002/v1/model-switch` и прежний адрес на 8033.
 3. На NAS положите `index.html`, `app.js`, `style.css`, `update-app-files.sh` и `enable-model-switch.sh` в один каталог. Запустите `sh enable-model-switch.sh --check`, затем `sudo sh enable-model-switch.sh`. Скрипт проверяет и публикует маршрут внутри существующего Bearer-гейта и сохраняет резервные копии.
 4. Соберите Delphi-клиент. У старых сборок оставшийся локальный выбор модели может потребовать ручной замены на активный идентификатор.
 
