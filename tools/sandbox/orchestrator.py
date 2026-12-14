@@ -929,7 +929,9 @@ class Orchestrator:
             job.emit("status", text="Изображение: подключаюсь к серверу…")
             attempted = True
             self._generate_image(job, opts, reference)
-            return "Изображение создано и показано пользователю в чате. Кратко подтверди результат; не придумывай URL.", True
+            name = orch_tools.generated_image_files(self.store.messages(job.chat_id)["messages"], job.image)[-1]["name"]
+            return ("Изображение создано и показано пользователю в чате. Коду оно доступно в рабочем каталоге как %s. "
+                    "Кратко подтверди результат; не придумывай URL." % name), True
         except (Cancelled, ApiError):
             raise
         except (ValueError, LlmError) as error:

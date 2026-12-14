@@ -229,6 +229,26 @@ def merge_workspace(workspace, new):
     return dropped
 
 
+def generated_image_files(messages, live=""):
+    """Сгенерированные изображения чата как файлы для кода: generated-<k>.<ext>, k — порядковый номер генерации.
+    live — изображение текущей задачи, ещё не сохранённое в ленту."""
+    blobs = []
+    for row in messages:
+        if row["role"] == 2 and row.get("image_base64"):
+            blobs.extend(b64 for b64 in row["image_base64"].split("\n") if b64)
+    if live:
+        blobs.append(live)
+    files = []
+    for index, b64 in enumerate(blobs, 1):
+        try:
+            size = len(base64.b64decode(b64, validate=True))
+        except (binascii.Error, ValueError):
+            continue
+        files.append({"name": "generated-%d.%s" % (index, "png" if b64.startswith("iVBOR") else "jpg"),
+                      "b64": b64, "size": size})
+    return files
+
+
 def format_sources(sources):
     if not sources:
         return ""
@@ -573,6 +593,18 @@ class ToolBox:
         job.emit("file", id=saved["id"], name=saved["name"], size=saved["size"])
         return merge_workspace(state.workspace, [{"name": saved["name"], "sha256": saved["sha256"], "size": saved["size"]}])
 
+    def _attach_images(self, state, job):
+        """Сгенерированные изображения этого чата доступны коду, но файлами ленты не становятся и данные пользователя
+        из каталога не вытесняют; имя, уже занятое файлом пользователя или кода, не перезаписывается."""
+        rows = self.store.messages(state.chat_id)["messages"]
+        for item in generated_image_files(rows, job.image):
+            if any(f["name"] == item["name"] for f in state.workspace):
+                continue
+            if len(state.workspace) >= MAX_WORKSPACE_FILES or \
+                    sum(f["size"] for f in state.workspace) + item["size"] > MAX_WORKSPACE_BYTES:
+                break
+            state.workspace.append(item)
+
     def _code(self, orch, job, args, state, shell):
         code = str(args.get("code") or "")
         if not code.strip():
@@ -589,6 +621,7 @@ class ToolBox:
         timeout = args.get("timeout")
         timeout = min(float(timeout), 180.0) if isinstance(timeout, (int, float)) and not isinstance(timeout, bool) and timeout > 0 else None
         job.emit("status", text="Выполняю код…")
+        self._attach_images(state, job)
         result = self.backend.run(code, wanted, state.workspace, "s%d-0" % state.chat_id, shell, timeout,
                                   skills=state.skills)
         if result.get("error") == "busy":
