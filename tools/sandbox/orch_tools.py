@@ -229,23 +229,33 @@ def merge_workspace(workspace, new):
     return dropped
 
 
-def generated_image_files(messages, live=""):
-    """Сгенерированные изображения чата как файлы для кода: generated-<k>.<ext>, k — порядковый номер генерации.
-    live — изображение текущей задачи, ещё не сохранённое в ленту."""
-    blobs = []
-    for row in messages:
-        if row["role"] == 2 and row.get("image_base64"):
-            blobs.extend(b64 for b64 in row["image_base64"].split("\n") if b64)
-    if live:
-        blobs.append(live)
+def image_input_name(seq, index, b64):
+    return "generated-%d%s.%s" % (seq, "" if index == 0 else "-%d" % (index + 1),
+                                  "png" if b64.startswith("iVBOR") else "jpg")
+
+
+def generated_image_files(messages, live="", live_seq=0):
+    """Сгенерированные изображения чата как входы кода: generated-<seq>[-n].<ext>, новые первыми.
+    live — изображение текущей задачи (ещё не в ленте), live_seq — его будущий seq; имя стабильно между запусками."""
     files = []
-    for index, b64 in enumerate(blobs, 1):
-        try:
-            size = len(base64.b64decode(b64, validate=True))
-        except (binascii.Error, ValueError):
+    for row in messages:
+        if row["role"] != 2 or not row.get("image_base64"):
             continue
-        files.append({"name": "generated-%d.%s" % (index, "png" if b64.startswith("iVBOR") else "jpg"),
-                      "b64": b64, "size": size})
+        for index, b64 in enumerate(row["image_base64"].split("\n")):
+            if not b64:
+                continue
+            try:
+                size = len(base64.b64decode(b64, validate=True))
+            except (binascii.Error, ValueError):
+                continue
+            files.append({"name": image_input_name(row["seq"], index, b64), "b64": b64, "size": size})
+    if live:
+        try:
+            size = len(base64.b64decode(live, validate=True))
+            files.append({"name": image_input_name(live_seq, 0, live), "b64": live, "size": size})
+        except (binascii.Error, ValueError):
+            pass
+    files.reverse()
     return files
 
 
@@ -617,7 +627,9 @@ class ToolBox:
 
     def _image_inputs(self, state, job):
         rows = self.store.messages(state.chat_id)["messages"]
-        return select_image_inputs(state.workspace, generated_image_files(rows, job.image if job is not None else ""))
+        live = job.image if job is not None else ""
+        live_seq = self.store.chat_info(state.chat_id)["last_seq"] + 1 if live else 0
+        return select_image_inputs(state.workspace, generated_image_files(rows, live, live_seq))
 
     def _code(self, orch, job, args, state, shell):
         code = str(args.get("code") or "")

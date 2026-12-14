@@ -56,13 +56,16 @@ class GoalLlm(BaseHTTPRequestHandler):
         if messages[-1]["role"] == "tool":
             tool_text = messages[-1]["content"] if isinstance(messages[-1]["content"], str) else ""
             if "Изображение создано" in tool_text:
-                assert "generated-1.jpg" in tool_text, "модель должна получить имя файла изображения"
+                if "blocked" in harness.last_user_text(messages):
+                    assert "Коду оно доступно" not in tool_text, "имя не должно объявляться, если картинка не проходит отбор"
+                else:
+                    assert "generated-2.jpg" in tool_text, "модель должна получить имя файла изображения"
                 return call("run_python", {"code": LIST_CODE}, "p1")
             harness.sse(self, harness.delta(content="listed"))
         elif "draw then list" in text:
             return call("generate_image", {"prompt": "a robot"}, "g1")
         elif "list files bash" in text:
-            return call("run_bash", {"command": "ls generated-1.jpg"}, "b1")
+            return call("run_bash", {"command": "ls generated-2.jpg"}, "b1")
         elif "write result" in text:
             return call("run_python", {"code": "open('result.csv','w').write('a,b\\n1,2\\n'); "
                                                "import os; print(sorted(os.listdir('.')))"}, "w1")
@@ -132,19 +135,19 @@ def main():
         assert status == 200 and ws["files"] == [], ws
 
         entries = user_entries(run_job({"chat_id": cid, "text": "list files"}))
-        assert entries == ["generated-1.jpg"], entries
+        assert entries == ["generated-2.jpg"], entries
         entries = user_entries(run_job({"chat_id": cid, "text": "list files"}))
-        assert entries == ["generated-1.jpg"], "повторный запуск кода сохраняет доступ"
+        assert entries == ["generated-2.jpg"], "повторный запуск кода сохраняет доступ"
 
         events = run_job({"chat_id": cid, "text": "list files bash"})
         text = "".join(e.get("text", "") for e in events if e["t"] == "delta")
-        assert "generated-1.jpg" in text and "No such file" not in text, "run_bash видит изображение"
+        assert "generated-2.jpg" in text and "No such file" not in text, "run_bash видит изображение"
 
         status, other = call("POST", "/shared/chats", {"title": "image-workspace-other"})
         entries = user_entries(run_job({"chat_id": other["id"], "text": "draw then list"}))
-        assert entries == ["generated-1.jpg"], "та же задача: генерация -> код"
+        assert entries == ["generated-2.jpg"], "та же задача: генерация -> код"
         entries = user_entries(run_job({"chat_id": other["id"], "text": "list files"}))
-        assert entries == ["generated-1.jpg"], entries
+        assert entries == ["generated-2.jpg"], entries
 
         status, empty = call("POST", "/shared/chats", {"title": "image-workspace-empty"})
         entries = user_entries(run_job({"chat_id": empty["id"], "text": "list files"}))
@@ -155,7 +158,7 @@ def main():
         with urllib.request.urlopen(request, timeout=30) as reply:
             fid = json.loads(reply.read())["id"]
         entries = user_entries(run_job({"chat_id": cid, "text": "list files", "files": [fid]}))
-        assert entries == ["data.csv", "generated-1.jpg"], entries
+        assert entries == ["data.csv", "generated-2.jpg"], entries
 
         # P1-1: изображения не вытесняют пользовательские файлы при переполнении каталога файлами кода
         status, evict = call("POST", "/shared/chats", {"title": "image-workspace-evict"})

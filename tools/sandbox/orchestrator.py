@@ -929,9 +929,17 @@ class Orchestrator:
             job.emit("status", text="Изображение: подключаюсь к серверу…")
             attempted = True
             self._generate_image(job, opts, reference)
-            name = orch_tools.generated_image_files(self.store.messages(job.chat_id)["messages"], job.image)[-1]["name"]
-            return ("Изображение создано и показано пользователю в чате. Коду оно доступно в рабочем каталоге как %s. "
-                    "Кратко подтверди результат; не придумывай URL." % name), True
+            # Имя сообщается только если текущая картинка реально проходит отбор входов кода (бюджет, занятые имена)
+            name = ""
+            state = job.tools
+            if self.toolbox is not None and state is not None and "code" in state.enabled:
+                live_name = orch_tools.image_input_name(self.store.chat_info(job.chat_id)["last_seq"] + 1, 0, job.image)
+                if any(t["name"] == live_name for t in self.toolbox._image_inputs(state, job)):
+                    name = live_name
+            if name:
+                return ("Изображение создано и показано пользователю в чате. Коду оно доступно в рабочем каталоге как %s. "
+                        "Кратко подтверди результат; не придумывай URL." % name), True
+            return "Изображение создано и показано пользователю в чате. Кратко подтверди результат; не придумывай URL.", True
         except (Cancelled, ApiError):
             raise
         except (ValueError, LlmError) as error:
