@@ -136,6 +136,7 @@ a { color: var(--accent); }
 summary { cursor: pointer; }
 .msg .think { color: var(--muted); font-size: .88em; margin: 8px 0 12px; padding: 7px 12px; border: 1px solid var(--line); background: var(--surface); border-radius: 10px; }
 .msg .think > div { white-space: pre-wrap; max-height: 220px; overflow-y: auto; }
+.live-text { white-space: pre-wrap; }
 .msg p { margin: 0 0 .85em; }
 .msg p:last-child { margin-bottom: 0; }
 .msg h3, .msg h4, .msg h5, .msg h6 { margin: .95em 0 .4em; line-height: 1.3; }

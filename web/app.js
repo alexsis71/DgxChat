@@ -330,8 +330,8 @@
 
   function setStatus(text) {
     const status = $('status');
-    status.textContent = text || '';
-    status.hidden = !text;
+    if (status.textContent !== (text || '')) status.textContent = text || '';
+    if (status.hidden !== !text) status.hidden = !text;
   }
   function nearBottom() { return elMessages.scrollHeight - elMessages.scrollTop - elMessages.clientHeight < 80; }
   function updateJump() { $('jumpLatest').hidden = elMessages.hidden || nearBottom(); }
@@ -739,16 +739,19 @@
         tokens = tokens >= 1000 ? Math.round(tokens / 100) * 100 : Math.round(tokens / 10) * 10;
         text += ' · ~' + tokens.toLocaleString('ru-RU') + ' ток.';
       }
-      b.headText.textContent = text;
+      if (b.headText.textContent !== text) b.headText.textContent = text;
     };
     live.updateHead();
     live.tick = setInterval(live.updateHead, 1000);
+    // Append deltas while streaming. The saved reply gets full Markdown formatting.
+    b.body.classList.add('live-text');
+    const replyText = b.body.appendChild(document.createTextNode(''));
+    let thoughtText;
     const paint = () => {
       live.timer = 0;
       const followTail = nearBottom();
-      if (live.content) renderMarkdown(b.body, live.content, false);
-      else if (live.thought) b.body.textContent = '';
-      if (b.thinkBody) b.thinkBody.textContent = live.thought;
+      if (replyText.length < live.content.length) replyText.appendData(live.content.slice(replyText.length));
+      if (thoughtText && thoughtText.length < live.thought.length) thoughtText.appendData(live.thought.slice(thoughtText.length));
       live.updateHead();
       scrollDown(followTail);
     };
@@ -780,6 +783,7 @@
         b.think = document.createElement('details'); b.think.className = 'think';
         const s = document.createElement('summary'); s.textContent = 'Размышления';
         b.thinkBody = document.createElement('div');
+        thoughtText = b.thinkBody.appendChild(document.createTextNode(''));
         b.think.appendChild(s); b.think.appendChild(b.thinkBody);
         b.el.insertBefore(b.think, b.body);
       }

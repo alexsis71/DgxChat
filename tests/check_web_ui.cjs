@@ -420,13 +420,16 @@ test('server job reconnect, explicit cancellation, retry, continuation and tool 
   await approval.getByText('Установка согласована.').waitFor();
   assert.deepEqual(api.pip, [{ session: 'session', remember: false }]);
   api.append('job-1', '\n\n' + longText);
-  await page.getByText('Проверка 28', { exact: true }).waitFor();
+  const liveText = page.locator('.live-text');
+  await liveText.filter({ hasText: 'Проверка 28' }).waitFor();
+  await liveText.evaluate(node => { window.liveReplyNode = node.firstChild; });
   const messages = page.locator('#messages');
   assert.ok(await messages.evaluate(node => node.scrollHeight - node.clientHeight - node.scrollTop < 80));
   await messages.evaluate(node => { node.scrollTop = 42; });
   await page.locator('#jumpLatest').waitFor();
   api.append('job-1', '\n\nПродолжаю расчёт.');
-  await page.getByText('Продолжаю расчёт.', { exact: true }).waitFor();
+  await liveText.filter({ hasText: 'Продолжаю расчёт.' }).waitFor();
+  assert.equal(await liveText.evaluate(node => node.firstChild === window.liveReplyNode), true);
   assert.equal(await messages.evaluate(node => node.scrollTop), 42);
 
   const title = api.chats[0].title;
