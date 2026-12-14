@@ -30,6 +30,8 @@
     return button;
   }
   const MAX_IMAGE_SIDE = 1280;
+  const FOLD_CODE_LINES = 24;
+  const FOLD_CODE_CHARS = 2000;
   const TITLE_MAX = 40;
   const MAX_IMAGES = 6;
   const MAX_FILES = 5;
@@ -169,7 +171,17 @@
         pre.setAttribute('aria-label', 'Блок кода');
         pre.appendChild(c);
         const language = line.slice(3).trim().split(/\s/)[0] || 'Текст';
-        el.appendChild(markdownBlock('code-block', language, 'Копировать код', () => c.textContent, pre, interactive));
+        const block = markdownBlock('code-block', language, 'Копировать код', () => c.textContent, pre, interactive);
+        if (interactive && (code.length > FOLD_CODE_LINES || c.textContent.length > FOLD_CODE_CHARS)) {
+          const fold = document.createElement('details');
+          fold.className = 'code-fold';
+          const summary = document.createElement('summary');
+          summary.textContent = (language === 'Текст' ? 'Вывод' : 'Код · ' + language) + ' · строк: ' + code.length;
+          fold.append(summary, block);
+          el.appendChild(fold);
+        } else {
+          el.appendChild(block);
+        }
         continue;
       }
       if (/^\s*$/.test(line)) { i++; continue; }
@@ -247,6 +259,7 @@
   }
   function renderedText(body, sources) {
     return Array.from(body.children, node => {
+      if (node.matches('.code-fold')) return node.querySelector('code').textContent;
       if (node.matches('.code-block')) return node.querySelector('code').textContent;
       if (node.matches('.table-block')) return tableText(node.querySelector('table'));
       if (node.matches('ol, ul')) return Array.from(node.children, (li, i) =>
