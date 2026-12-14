@@ -161,7 +161,7 @@ class HostToolsTests(unittest.TestCase):
     def test_host_profile_is_fixed(self):
         cmd = host_bash.command("dgx-bash-" + "a" * 32, "BOOT")
         for prop in ("DynamicUser=yes", "PrivateNetwork=yes", "ProtectHome=yes", "TasksMax=64",
-                     "MemoryMax=1G", "KillMode=control-group", "ProtectSystem=strict"):
+                     "MemoryMax=3G", "KillMode=control-group", "ProtectSystem=strict"):
             self.assertIn("--property=" + prop, cmd)
         self.assertEqual(cmd[-4:], ["/usr/bin/python3", "-I", "-c", "BOOT"])
         mounts = next(arg for arg in cmd if arg.startswith('--property=TemporaryFileSystem='))

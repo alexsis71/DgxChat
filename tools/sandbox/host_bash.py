@@ -27,7 +27,7 @@ def command(unit, boot):
         "RestrictNamespaces=yes", "ProtectKernelTunables=yes", "ProtectKernelModules=yes",
         "ProtectControlGroups=yes", "ProtectProc=invisible", "ProcSubset=pid",
         "RestrictAddressFamilies=AF_UNIX", "UMask=0077", "TasksMax=64",
-        "MemoryMax=1G", "MemorySwapMax=0", "CPUQuota=100%", "RuntimeMaxSec=65",
+        "MemoryMax=3G", "MemorySwapMax=0", "CPUQuota=800%", "RuntimeMaxSec=185",
         "KillMode=control-group", "TimeoutStopSec=2", "SendSIGKILL=yes",
         "TemporaryFileSystem=/run:rw,size=192M /var:ro /etc:ro /tmp:rw,size=64M "
         "/var/tmp:rw,size=64M /work:rw,size=512M,mode=1777", "WorkingDirectory=/work",

@@ -234,16 +234,16 @@ def main():
         events, requests = ask("что нового", [
             ("calls", [("web_search", {"query": "новости"})]),
             ("calls", [("fetch_url", {"url": "https://c.example/p"}), ("web_search", {"query": "второй"})]),
-            ("calls", [("web_search", {"query": "третий"})]),
+            ("calls", [("web_search", {"query": str(i)}) for i in range(3, 8)]),
             ("text", "Итог")])
-        assert events[-1]["state"] == "complete" and searx.queries[-3:] == ["новости", "второй"], searx.queries
+        assert events[-1]["state"] == "complete" and searx.queries[-6:] == ["новости", "второй", "3", "4", "5", "6"], searx.queries
         assert backend.fetches == ["https://c.example/p"]
         assert [e["text"] for e in events if e["t"] == "status"] == [
-            "Ищу: новости", "Читаю страницу: https://c.example/p", "Ищу: второй"], events
+            "Ищу: новости", "Читаю страницу: https://c.example/p", "Ищу: второй", "Ищу: 3", "Ищу: 4", "Ищу: 5", "Ищу: 6"], events
         last_tools = tool_texts(requests[-1])
         assert "1. Первая\nhttps://a.example/1\nпро новости" in last_tools[0]
         assert "Страница: https://c.example/p" in last_tools[1] and "show_image с адресом" in last_tools[1]
-        assert "Лимит поисковых запросов исчерпан" in last_tools[3]
+        assert "Лимит поисковых запросов исчерпан" in last_tools[7]
         sources = [e for e in events if e["t"] == "sources"][0]["items"]
         assert [s["url"] for s in sources] == ["https://a.example/1", "https://b.example/2", "https://c.example/p"], sources
         saved = rows()[-1]["content"]
@@ -276,7 +276,7 @@ def main():
         assert [f["name"] for f in backend.runs[-1]["files"]] == ["out.csv"], "второй запуск видит файл первого"
         assert backend.runs[-1]["session"] == "s%d-0" % chat
         first_tool = tool_texts(requests[1])[0]
-        assert "Статус: ok, код возврата: 0" in first_tool and "- out.csv (4 Б)" in first_tool and "Запуск кода 1 из 12" in first_tool, first_tool
+        assert "Статус: ok, код возврата: 0" in first_tool and "- out.csv (4 Б)" in first_tool and "Запуск кода 1 из 30" in first_tool, first_tool
         assert [e["name"] for e in events if e["t"] == "file"] == ["out.csv"]
         # следующий вопрос: файл диалога лежит в рабочем каталоге с самого начала
         events, requests = ask("ещё", [("calls", [("run_python", {"code": "print(1)"})]), ("text", "ok")])
@@ -286,7 +286,7 @@ def main():
         # --- интернет коду: по умолчанию разрешён (сервер сам решает, есть ли сеть); клиент может запретить network=False
         runs_before = len(backend.runs)
         events, requests = ask("сеть", [("calls", [("run_python", {"code": "print(1)", "network": True, "timeout": 500})]), ("text", "ok")])
-        assert len(backend.runs) == runs_before + 1 and backend.runs[-1]["network"] is True and backend.runs[-1]["timeout"] == 60.0
+        assert len(backend.runs) == runs_before + 1 and backend.runs[-1]["network"] is True and backend.runs[-1]["timeout"] == 180.0
         assert "Код выполнялся с доступом в интернет" in tool_texts(requests[-1])[0]
         events, requests = ask("сеть", [("calls", [("run_python", {"code": "print(1)", "network": True})]), ("text", "ok")], network=False)
         assert "не разрешил коду доступ в интернет" in tool_texts(requests[-1])[0] and len(backend.runs) == runs_before + 1
@@ -300,10 +300,10 @@ def main():
         texts = tool_texts(requests[-1])
         assert texts[0].startswith("Песочница занята") and texts[1] == "Не указан код.", texts
         # лимит запусков кода
-        events, requests = ask("много", [("calls", [("run_python", {"code": "print(%d)" % i}) for i in range(14)]), ("text", "ok")])
+        events, requests = ask("много", [("calls", [("run_python", {"code": "print(%d)" % i}) for i in range(32)]), ("text", "ok")])
         texts = tool_texts(requests[-1])
-        assert texts[11].startswith("Статус: ok") and "Запуск кода 12 из 12" in texts[11], texts[11]
-        assert texts[12].startswith("Лимит запусков кода исчерпан") and "Запуск кода" not in texts[13]
+        assert texts[29].startswith("Статус: ok") and "Запуск кода 30 из 30" in texts[29], texts[29]
+        assert texts[30].startswith("Лимит запусков кода исчерпан") and "Запуск кода" not in texts[31]
 
         # --- картинка и снимок страницы: файл в диалоге, модель получает картинку после всех ответов круга
         events, requests = ask("покажи", [("calls", [("show_image", {"url": "https://a.example/pic.jpg"}),

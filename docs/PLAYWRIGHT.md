@@ -67,7 +67,7 @@ systemctl --user restart dgx-sandbox.service
 Образ браузера: Playwright **1.64.1** в `/opt/playwright-venv`, совместимый Chromium headless shell в `/opt/playwright-browsers`.
 Обычный `dgx-sandbox:latest` и одобренные pip-окружения не меняются. Для обновления нужны также `sandbox_server.py`,
 `orch_tools.py`, `browser_request.py`; Dockerfile копирует воркер и его зависимости в образ.
-Используются лимиты существующего screenshot-воркера: 2 GiB, 512 PID, 1 CPU, read-only root,
+Используются лимиты существующего screenshot-воркера: 2 GiB, 512 PID, 8 CPU, read-only root,
 пользователь 65534, без capabilities, tmpfs `/work` 512 МБ. GPU, домашние каталоги, `/repos` и Docker socket не подключаются.
 
 Пустой `--browser-image`/`DGX_SANDBOX_BROWSER_IMAGE` выключает инструмент. `/health` сообщает `playwright: true/false`.

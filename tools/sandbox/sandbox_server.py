@@ -81,7 +81,7 @@ IMAGE_WORKER_DIR = "/opt/sandbox"
 # не едут в каждом запросе); в ответ — до 8 файлов и 16 МБ
 MAX_INPUT_FILES = 16
 # Модель может попросить больше времени на запуск (поле timeout запроса /run), но не больше этого предела
-MAX_RUN_TIMEOUT = 60.0
+MAX_RUN_TIMEOUT = 180.0
 HOST_BASH_HELPER = "/usr/local/lib/dgx-sandbox/host_bash.py"
 # Репозитории пользователя (--repos-dir) монтируются в /repos только на чтение. Окружение git для каталога, владелец которого не
 # совпадает с пользователем контейнера: без глобального конфига, без блокировок индекса (каталог только для чтения), без пейджера и
@@ -900,13 +900,13 @@ class RunnerBackend:
         if network is not True:
             return {'error': 'Browser requires user network permission'}
         try:
-            payload = browser_request.validate_request(request, min(self.runner.args.timeout, MAX_RUN_TIMEOUT))
+            payload = browser_request.validate_request(request, min(self.runner.args.timeout, 20.0))
         except (ValueError, TypeError) as error:
             return {'error': str(error)}
         net = self.runner.network_for(True)
         if net == 'none':
             return {'error': 'Network access is disabled on the server'}
-        limit = min(MAX_RUN_TIMEOUT, max(self.runner.args.timeout, payload['timeout']))
+        limit = min(60.0, max(min(self.runner.args.timeout, 20.0), payload['timeout']))
         payload['timeout'] = max(0.5, limit - 2)  # Leave time for JSON/driver shutdown within the existing outer deadline.
         started = time.monotonic()
         result = self.runner.worker('browser_playwright.py', json.dumps(payload, ensure_ascii=False).encode(), 32 * 1024**2,
@@ -1403,8 +1403,8 @@ def main():
                    help="enable user-approved Python wheel installations through the dedicated PyPI-only network")
     p.add_argument("--image-container", default=os.environ.get("DGX_SANDBOX_IMAGE_CONTAINER", ""),
                    help="enable on-demand lifecycle for this existing fixed Docker container (requires --sd-url)")
-    p.add_argument("--timeout", type=float, default=20.0)
-    p.add_argument("--memory", default="1g")
+    p.add_argument("--timeout", type=float, default=60.0)
+    p.add_argument("--memory", default="3g")
     p.add_argument("--cache-dir", default="~/.cache/dgx-sandbox/files",
                    help="кэш файлов диалога по sha256 (PUT /files/<sha256>)")
     p.add_argument("--cache-max-gb", type=float, default=4.0, help="предел размера кэша файлов")
@@ -1427,7 +1427,7 @@ def main():
                         "Пусто — без web_search. Переменная DGX_SANDBOX_SEARX_URL")
     p.add_argument("--system-prompt-file", default=os.environ.get("DGX_SANDBOX_SYSTEM_PROMPT_FILE", ""),
                    help="файл системного промпта оркестратора по умолчанию (клиент может прислать свой)")
-    p.add_argument("--cpus", type=float, default=1.0)
+    p.add_argument("--cpus", type=float, default=8.0)
     p.add_argument("--concurrency", type=int, default=2)
     p.add_argument("--allow-network", action="store_true",
                    help="дать /run исходящий интернет через сеть --network-name "
