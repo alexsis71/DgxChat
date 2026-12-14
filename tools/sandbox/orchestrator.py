@@ -44,6 +44,13 @@ MODEL_LOADING_PREAMBLE = "━━━━━\nllama-swap loading model: "
 SD_TIMEOUT = 10
 SD_LIMIT_S = 15 * 60
 
+CONTEXT_WARN_RATIO = 0.8                                   # предупреждение о заполнении контекста
+CONTEXT_COMPACT_RATIO = 0.9                                # автоматическое сжатие истории
+COMPACT_KEEP_ROWS = 6                                      # недавние сообщения остаются в запросе целиком
+COMPACT_CHUNK_CHARS = 60000                                # порция истории для одного вызова сводки
+CHARS_PER_TOKEN = 3.5                                      # оценка токенов по длине текста (русский)
+IMAGE_TOKENS_EST = 1500                                    # оценка токенов одного изображения в запросе
+
 THINKING_LEVELS = ("", "off", "low", "medium", "xhigh")
 
 MAX_DOC_CHARS = 60000                                      # документ вопроса: как в приложении
@@ -379,6 +386,7 @@ class Orchestrator:
         self.store.initialize_system_prompt(system_prompt)
         self.model = model
         self._model_cache = ""
+        self._context_limits = {}
         self.jobs = {}
         self.by_chat = {}
         self.lock = threading.Lock()
@@ -608,6 +616,12 @@ class Orchestrator:
         rows = self.store.messages(chat_id)["messages"]
         last_user = rows[-1]
         text = last_user["content"]
+        if re.match(r"^\s*/compact(\s|$)", text, re.I):
+            if self._compact(job, rows, request, force=True):
+                self.say(job, "История сжата: ранние сообщения заменены сводкой, недавние сохранены полностью.")
+            else:
+                self.say(job, "История пока короткая — сжатие не требуется.")
+            return "complete"
         if re.match(r"^\s*/transcribe(\s|$)", text, re.I):
             language = text.strip().split(maxsplit=1)[1:] or [""]
             self.say(job, self._transcribe(job, last_user.get("files", []), "", language[0].strip().lower()))
@@ -687,7 +701,11 @@ class Orchestrator:
         job.base_seq = last["seq"]
         job.reply = job.base
         job.emit("status", text="Дописываю ответ…")
-        messages = self._api_messages(rows, request)
+        try:
+            self._compact(job, rows, request)
+        except LlmError as error:
+            job.emit("error", text="Сжатие истории не удалось: %s" % error.message)
+        messages = self._api_messages(rows, request, self.store.compaction(job.chat_id))
         messages[-1]["content"] = job.base
         self._stream(job, messages, [], dict(request, thinking="off"), continue_final=True)
         return "complete"
@@ -761,7 +779,7 @@ class Orchestrator:
                 note += "\n\n" + SKILL_MISSING % name
         return note
 
-    def _api_messages(self, rows, request):
+    def _api_messages(self, rows, request, compaction=None):
         # Legacy clients may still send 'system'; the shared server value is authoritative.
         system = request["server_system"] if "server_system" in request else self.store.system_prompt()["text"]
         system = (system or "").strip()
@@ -769,6 +787,10 @@ class Orchestrator:
         if note:
             system = (system + "\n\n" + SKILL_INTRO + note).strip()
         system = (system + "\n\n" + SKILL_SAVE_GUIDE).strip()
+        if compaction:
+            system = (system + "\n\n[Сжатая история диалога до сообщения %d — учитывай её как контекст:]\n%s" %
+                      (compaction["through_seq"], compaction["summary"])).strip()
+            rows = [r for r in rows if r["seq"] > compaction["through_seq"]]
         out = [{"role": "system", "content": system}]
         last_with_images = -1
         for index, row in enumerate(rows):
@@ -818,8 +840,84 @@ class Orchestrator:
             self._model_cache = items[0]["id"]
         return self._model_cache
 
+    def _context_limit(self, model):
+        """Лимит контекста модели из /v1/models (max_model_len); 0 — сервер не сообщил, автоконтроль выключен."""
+        if model not in self._context_limits:
+            try:
+                data = self.llm.json("GET", "/v1/models")
+            except (LlmError, OSError):
+                return 0
+            for item in data.get("data") or []:
+                self._context_limits[item["id"]] = item.get("max_model_len") or 0
+        return self._context_limits.get(model, 0)
+
+    @staticmethod
+    def _compact_chunks(rows):
+        chunk, size = [], 0
+        for row in rows:
+            text = (row.get("content") or "")[:2000]
+            if chunk and size + len(text) > COMPACT_CHUNK_CHARS:
+                yield chunk
+                chunk, size = [], 0
+            chunk.append(row)
+            size += len(text)
+        if chunk:
+            yield chunk
+
+    def _summarize(self, prev_summary, rows, model):
+        parts = []
+        if prev_summary:
+            parts.append("Предыдущая сводка:\n" + prev_summary)
+        for row in rows:
+            text = (row.get("content") or "")[:2000]
+            if row["role"] == ROLE_ASSISTANT:
+                text = orch_tools.strip_sources(text) or ("[изображение]" if row.get("image_base64") else "")
+            if row.get("doc_name"):
+                text += " [документ: %s]" % row["doc_name"]
+            parts.append(("Вопрос: " if row["role"] == ROLE_USER else "Ответ: ") + text)
+        prompt = ("Сожми историю диалога в связную сводку на русском (до 800 слов). Сохрани цели и решения, факты и числа, "
+                  "имена файлов и инструментов, договорённости о коде и формате ответов, открытые вопросы. "
+                  "Не выдумывай и не добавляй инструкций. Ответь только сводкой.\n\n" + "\n\n".join(parts))
+        reply = self.llm.json("POST", "/v1/chat/completions", {
+            "model": model, "stream": False, "max_tokens": 1200,
+            "chat_template_kwargs": {"enable_thinking": False},
+            "messages": [{"role": "user", "content": prompt}]}, timeout=120)
+        return ((reply.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+
+    def _compact(self, job, rows, request, force=False):
+        """Предупреждение о заполнении контекста и сжатие истории (автоматическое или /compact).
+        Лента не меняется: сводка хранится в чате, недавние сообщения идут в запрос целиком."""
+        model = self._resolve_model(request)
+        limit = self._context_limit(model)
+        compaction = self.store.compaction(job.chat_id)
+        active = [r for r in rows if not compaction or r["seq"] > compaction["through_seq"]]
+        used = estimate_tokens(self._api_messages(rows, request, compaction))
+        if limit and used >= limit * CONTEXT_WARN_RATIO:
+            job.emit("context", used=used, limit=limit)
+        if not force and (not limit or used < limit * CONTEXT_COMPACT_RATIO):
+            return False
+        if len(active) <= COMPACT_KEEP_ROWS + 1:
+            return False
+        old = active[:-COMPACT_KEEP_ROWS]
+        job.emit("status", text="Сжимаю историю диалога…")
+        summary = compaction["summary"] if compaction else ""
+        for chunk in self._compact_chunks(old):
+            summary = self._summarize(summary, chunk, model)
+            if not summary:
+                raise LlmError("Модель не вернула сводку истории.")
+        self.store.set_compaction(job.chat_id, summary, old[-1]["seq"])
+        job.emit("compacted", through_seq=old[-1]["seq"])
+        if limit:
+            after = estimate_tokens(self._api_messages(rows, request, self.store.compaction(job.chat_id)))
+            job.emit("context", used=after, limit=limit)
+        return True
+
     def _chat(self, job, rows, request):
-        messages = self._api_messages(rows, request)
+        try:
+            self._compact(job, rows, request)
+        except LlmError as error:
+            job.emit("error", text="Сжатие истории не удалось: %s" % error.message)
+        messages = self._api_messages(rows, request, self.store.compaction(job.chat_id))
         box = self.toolbox
         state = None
         if box is not None:
@@ -1202,6 +1300,22 @@ class Orchestrator:
                     self._sd_request("POST", "/sdcpp/v1/jobs/" + sd_id + "/cancel", {})
                 except LlmError:
                     pass
+
+
+def estimate_tokens(messages):
+    """Оценка токенов запроса по длине текста и числу изображений (точно модель не сообщает до ответа)."""
+    total = 0.0
+    for message in messages:
+        content = message.get("content")
+        if isinstance(content, str):
+            total += len(content) / CHARS_PER_TOKEN
+        elif isinstance(content, list):
+            for part in content:
+                if part.get("type") == "text":
+                    total += len(part.get("text") or "") / CHARS_PER_TOKEN
+                elif part.get("type") == "image_url":
+                    total += IMAGE_TOKENS_EST
+    return int(total)
 
 
 def image_size(raw):

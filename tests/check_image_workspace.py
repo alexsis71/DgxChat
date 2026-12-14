@@ -21,6 +21,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, "..", "tools", "sandbox"))
 import check_orchestrator as harness  # noqa: E402
+import orch_tools  # noqa: E402
 
 LIST_CODE = "import os; print(sorted(os.listdir('.')))"
 

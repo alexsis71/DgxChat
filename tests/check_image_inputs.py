@@ -56,7 +56,7 @@ class SelectionTests(unittest.TestCase):
     def test_priority_and_budget(self):
         taken = orch_tools.select_image_inputs([], [self.item("new"), self.item("old1"), self.item("old2")])
         self.assertEqual([t["name"] for t in taken], ["new", "old1", "old2"])
-        taken = orch_tools.select_image_inputs([self.item("user.csv")] * 15,
+        taken = orch_tools.select_image_inputs([self.item("user.csv")] * (orch_tools.MAX_WORKSPACE_FILES - 1),
                                                [self.item("new"), self.item("old1")])
         self.assertEqual([t["name"] for t in taken], ["new"])
 
@@ -66,7 +66,7 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual([t["name"] for t in taken], ["generated-3.jpg"])
 
     def test_full_workspace_takes_nothing(self):
-        taken = orch_tools.select_image_inputs([self.item("f%d.csv" % i) for i in range(16)], [self.item("new")])
+        taken = orch_tools.select_image_inputs([self.item("f%d.csv" % i) for i in range(orch_tools.MAX_WORKSPACE_FILES)], [self.item("new")])
         self.assertEqual(taken, [])
 
     def test_byte_budget(self):

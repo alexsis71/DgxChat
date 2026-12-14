@@ -126,6 +126,9 @@ class SharedStore:
         # название дал сервер (автоназвание): его можно обновлять; ручное переименование признак снимает
         if "auto_title" not in [row["name"] for row in self.db.execute("PRAGMA table_info(chats)")]:
             self.db.execute("ALTER TABLE chats ADD COLUMN auto_title INTEGER NOT NULL DEFAULT 0")
+        # сжатие контекста: сводка ранних сообщений и граница seq; сама лента не меняется
+        if "compaction" not in [row["name"] for row in self.db.execute("PRAGMA table_info(chats)")]:
+            self.db.execute("ALTER TABLE chats ADD COLUMN compaction TEXT NOT NULL DEFAULT ''")
 
     # ------------------------------------------------------------------------------------------------ вспомогательное
     @staticmethod
@@ -425,6 +428,19 @@ class SharedStore:
         if row is None:
             return {"deleted": 0}
         return self.delete_unlinked(row["chat_id"], file_id)
+
+    def compaction(self, chat_id):
+        with self.lock:
+            row = self._chat(chat_id)
+            if not row["compaction"]:
+                return None
+            return json.loads(row["compaction"])
+
+    def set_compaction(self, chat_id, summary, through_seq):
+        with self.lock:
+            self._chat(chat_id)
+            value = json.dumps({"summary": summary, "through_seq": through_seq}, ensure_ascii=False)
+            self.db.execute("UPDATE chats SET compaction = ? WHERE id = ?", (value, chat_id))
 
     def generated_images(self, chat_id, max_bytes, max_files):
         """Сгенерированные изображения чата (ответы ассистента), новые первыми, в пределах бюджета.
