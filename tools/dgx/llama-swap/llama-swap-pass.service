@@ -4,7 +4,7 @@ After=llama-swap.service
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/python3 %h/model-switch/llama-swap-v273/pass_through.py --listen 127.0.0.1:8034 --llama-swap http://127.0.0.1:8032 --main http://127.0.0.1:8002 --thinking-map off=no_think,medium=high,xhigh=max --managed
+ExecStart=/usr/bin/python3 %h/model-switch/llama-swap-v273/pass_through.py --listen 127.0.0.1:8034 --llama-swap http://127.0.0.1:8032 --main http://127.0.0.1:8002 --thinking-map off=no_think,medium=high,xhigh=max --inkling-thinking-map off=none --managed
 Restart=on-failure
 RestartSec=5
 

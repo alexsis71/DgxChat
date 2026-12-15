@@ -1,4 +1,5 @@
 """Exercise the shared model API without starting or stopping Docker containers."""
+from contextlib import contextmanager
 import json
 from pathlib import Path
 import sys
@@ -155,6 +156,56 @@ class ModelSwitchTests(unittest.TestCase):
             self.assertEqual(self.finished()['active_model'], flash.model)
             lifecycle.assert_called_once()
             self.assertTrue(self.images)
+
+
+class ThinkingMapTests(unittest.TestCase):
+    INKLING = control.PROFILES['inkling'].model
+
+    def handler(self, thinking_map=None, inkling_map=None):
+        h = pass_through.PassThrough.__new__(pass_through.PassThrough)
+        h.thinking_map = thinking_map or {}
+        h.inkling_thinking_map = inkling_map or {}
+        return h
+
+    def managed_forward(self, h, payload):
+        captured = {}
+
+        class FakeControl:
+            def inference(self, model):
+                @contextmanager
+                def cm():
+                    yield 'http://upstream'
+                return cm()
+
+        h.control = FakeControl()
+        h.forward = lambda target, body=None: captured.update(target=target, body=body)
+        h.forward_managed(json.dumps(payload).encode())
+        return captured
+
+    def test_inkling_off_becomes_reasoning_effort_none(self):
+        h = self.handler(inkling_map={'off': 'none'})
+        captured = self.managed_forward(h, {'model': self.INKLING,
+                                            'chat_template_kwargs': {'enable_thinking': False}})
+        self.assertEqual(json.loads(captured['body'])['reasoning_effort'], 'none')
+
+    def test_inkling_explicit_off_and_valid_levels(self):
+        h = self.handler(inkling_map={'off': 'none'})
+        captured = self.managed_forward(h, {'model': self.INKLING, 'reasoning_effort': 'off'})
+        self.assertEqual(json.loads(captured['body'])['reasoning_effort'], 'none')
+        captured = self.managed_forward(h, {'model': self.INKLING, 'reasoning_effort': 'xhigh'})
+        self.assertEqual(json.loads(captured['body'])['reasoning_effort'], 'xhigh')
+
+    def test_inkling_without_map_is_untouched(self):
+        h = self.handler()
+        payload = {'model': self.INKLING, 'chat_template_kwargs': {'enable_thinking': False}}
+        captured = self.managed_forward(h, payload)
+        self.assertEqual(json.loads(captured['body']), payload)
+
+    def test_hy4_map_still_applies(self):
+        h = self.handler(thinking_map={'off': 'no_think', 'medium': 'high'})
+        captured = self.managed_forward(h, {'model': 'hy4-flash',
+                                            'chat_template_kwargs': {'enable_thinking': False}})
+        self.assertEqual(json.loads(captured['body'])['reasoning_effort'], 'no_think')
 
 
 if __name__ == '__main__':

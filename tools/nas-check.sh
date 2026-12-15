@@ -99,7 +99,7 @@ sec "DGX ($DGX)"
 dgx_out=$($SSH "$DGX" 'sh -s' 2>&1 <<'REMOTE'
 echo "sandbox_unit=$(systemctl --user is-active dgx-sandbox.service 2>/dev/null)"
 echo "image=$(docker images dgx-sandbox --format '{{.Size}}' 2>/dev/null | head -1)"
-echo "vllm=$(docker ps --filter name=qwen38-fp4local --format '{{.Status}}' 2>/dev/null | head -1)"
+echo "model_switch=$(curl -s -m 6 http://127.0.0.1:8033/v1/model-switch | python3 -c 'import json,sys; s=json.load(sys.stdin); print(s["status"], s["active_model"] or "-")' 2>/dev/null)"
 echo "disk=$(df -P / | awk 'NR==2 {print $5}')"
 python3 - <<'PY'
 import json, os, urllib.request
@@ -138,7 +138,11 @@ if [ "$dgx_ok" = 0 ] || [ -z "$(val "$dgx_out" sandbox_unit)" ]; then
 else
   [ "$(val "$dgx_out" sandbox_unit)" = active ] && ok "служба dgx-sandbox активна" || bad "служба dgx-sandbox: '$(val "$dgx_out" sandbox_unit)'"
   [ -n "$(val "$dgx_out" image)" ] && ok "образ dgx-sandbox на месте ($(val "$dgx_out" image))" || bad "нет образа dgx-sandbox"
-  [ -n "$(val "$dgx_out" vllm)" ] && ok "контейнер модели qwen38-fp4local: $(val "$dgx_out" vllm)" || bad "контейнер qwen38-fp4local не запущен"
+  case "$(val "$dgx_out" model_switch)" in
+    ready\ *) ok "модель DGX готова: $(val "$dgx_out" model_switch)" ;;
+    '') bad "не удалось прочитать /v1/model-switch на DGX (127.0.0.1:8033)" ;;
+    *) warn "model-switch: $(val "$dgx_out" model_switch)" ;;
+  esac
   [ "$(val "$dgx_out" shared)" = yes ] && ok "общие чаты на DGX включены (хранилище вкладки «Общие»)" \
     || bad "сервер песочницы без общих чатов (shared_chats): обновите sandbox_server.py и shared_chats.py на DGX"
   case "$(val "$dgx_out" repos)" in

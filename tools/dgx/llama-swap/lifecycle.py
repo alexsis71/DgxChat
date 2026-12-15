@@ -13,10 +13,9 @@ from model_control import IMAGE_CONTAINER, PROFILES, docker, fetch, idle, model_
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
-from model_switch import available_memory_gib, stop_image_server, validate_download
+from model_switch import available_memory_gib, stop_image_server
 
-OTHER_MODELS = {'mistral-small4-nvfp4', 'mistral-small4-nvfp4-eager',
-                'qwen38-tensorfold-experimental', 'hy4-flash-512k-f16'}
+OTHER_MODELS = {'qwen38-tensorfold-experimental', 'hy4-flash-512k-f16'}
 
 
 def drain(profile):
@@ -28,10 +27,7 @@ def drain(profile):
     raise RuntimeError('Active inference remains on ' + profile)
 
 
-def prepare(profile):
-    if profile == 'mistral':
-        spec = json.loads((HERE.parent / 'profiles.json').read_text())[profile]
-        validate_download(spec)
+def prepare():
     if IMAGE_CONTAINER in running_containers():
         stop_image_server()
 
@@ -43,7 +39,7 @@ def start(profile, name):
         raise RuntimeError('Another text model is still running: ' + ', '.join(sorted(conflicts)))
     if name in live:
         return
-    prepare(profile)
+    prepare()
     if available_memory_gib() < PROFILES[profile].min_memory:
         raise RuntimeError('Insufficient available memory for ' + profile)
     docker('start', name)
@@ -69,7 +65,7 @@ def main():
     args = parser.parse_args()
     name = PROFILES[args.profile].container
     if args.action == 'prepare':
-        prepare(args.profile)
+        prepare()
         return
     if args.action == 'restore-images':
         # A compatible profile drops the lock once its API responds.

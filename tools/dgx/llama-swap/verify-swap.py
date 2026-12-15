@@ -1,4 +1,4 @@
-"""Exercise a cold switch to Mistral and restore Qwen and image service."""
+"""Exercise a cold switch to Inkling and restore Qwen and image service."""
 import json
 from pathlib import Path
 import sys
@@ -10,7 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'qwen-b12x-20261113
 from compare import IMAGE_SERVER, api, ensure_idle, restore_image, running
 
 INGRESS = 'http://127.0.0.1:8002'
-MODELS = [('mistral-small-4', 'mistral-small4-llama-swap', 18003),
+MODELS = [('inkling-2-mini-uncensored-nvfp4', 'inkling2-mini-uncensored-nvfp4', 18046),
           ('qwen3.8-flash-next', 'qwen38-fp4local-sglang-parallel', 18038)]
 
 

@@ -74,6 +74,7 @@ class PassThrough(BaseHTTPRequestHandler):
     llama_swap = "http://127.0.0.1:8032"
     main_url = "http://127.0.0.1:8002"
     thinking_map = {}
+    inkling_thinking_map = {}
     control = None
 
     def log_message(self, fmt, *args):
@@ -154,6 +155,8 @@ class PassThrough(BaseHTTPRequestHandler):
             body = json.dumps(data, ensure_ascii=False).encode()
         if model == 'hy4-flash' and self.thinking_map:
             body = self.normalize_thinking(body)
+        elif model == 'inkling-2-mini-uncensored-nvfp4' and self.inkling_thinking_map:
+            body = self.normalize_thinking(body, self.inkling_thinking_map)
         try:
             with self.control.inference(model) as target:
                 self.forward(target, body)
@@ -163,12 +166,13 @@ class PassThrough(BaseHTTPRequestHandler):
             log(f'model-switch inference: {error}')
             self.send_error_json(503, 'Сервис моделей DGX недоступен.')
 
-    def normalize_thinking(self, body):
-        """Уровни размышлений DgxChat (off/low/medium/xhigh) → уровни модели основного адреса.
+    def normalize_thinking(self, body, mapping=None):
+        """Уровни размышлений DgxChat (off/low/medium/xhigh) → уровни модели.
 
         «off» клиент выражает как chat_template_kwargs.enable_thinking=false; явный
         reasoning_effort главнее. Запросы в llama-swap не меняются.
         """
+        mapping = self.thinking_map if mapping is None else mapping
         try:
             data = json.loads(body)
         except ValueError:
@@ -178,12 +182,12 @@ class PassThrough(BaseHTTPRequestHandler):
         effort = data.get("reasoning_effort")
         kwargs = data.get("chat_template_kwargs")
         if isinstance(effort, str):
-            mapped = self.thinking_map.get(effort)
+            mapped = mapping.get(effort)
             if not mapped:
                 return body
             data["reasoning_effort"] = mapped
         elif isinstance(kwargs, dict) and kwargs.get("enable_thinking") is False:
-            mapped = self.thinking_map.get("off")
+            mapped = mapping.get("off")
             if not mapped:
                 return body
             data["reasoning_effort"] = mapped
@@ -270,14 +274,15 @@ class PassThrough(BaseHTTPRequestHandler):
             pass
 
 
-def serve(listen, llama_swap, main_url, thinking_map=None, managed=False):
+def serve(listen, llama_swap, main_url, thinking_map=None, managed=False, inkling_thinking_map=None):
     host, port = listen.rsplit(":", 1)
     handler = type("Handler", (PassThrough,), {"llama_swap": llama_swap, "main_url": main_url,
                                                "thinking_map": thinking_map or {},
+                                               "inkling_thinking_map": inkling_thinking_map or {},
                                                "control": ModelControl(llama_swap, log) if managed else None})
     server = ThreadingHTTPServer((host, int(port)), handler)
-    log("pass-through listening on %s (llama-swap %s, main %s, thinking map %s)"
-        % (listen, llama_swap, main_url, thinking_map or {}))
+    log("pass-through listening on %s (llama-swap %s, main %s, thinking map %s, inkling map %s)"
+        % (listen, llama_swap, main_url, thinking_map or {}, inkling_thinking_map or {}))
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server
 
@@ -290,8 +295,11 @@ def main():
     parser.add_argument("--managed", action="store_true", help="enable explicit DGX model selection")
     parser.add_argument("--thinking-map", default="",
                         help="уровни DgxChat → уровни модели основного адреса, напр. off=no_think,medium=high,xhigh=max")
+    parser.add_argument("--inkling-thinking-map", default="",
+                        help="уровни DgxChat → уровни Inkling, напр. off=none")
     args = parser.parse_args()
-    server = serve(args.listen, args.llama_swap, args.main, parse_thinking_map(args.thinking_map), args.managed)
+    server = serve(args.listen, args.llama_swap, args.main, parse_thinking_map(args.thinking_map), args.managed,
+                   parse_thinking_map(args.inkling_thinking_map))
     try:
         threading.Event().wait()
     except KeyboardInterrupt:

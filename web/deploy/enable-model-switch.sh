@@ -16,7 +16,7 @@ for file in index.html app.js style.css update-app-files.sh; do
     [ -f "$here/$file" ] || { echo "Missing $file" >&2; exit 1; }
 done
 curl -fsS --max-time 8 http://10.8.0.10:8033/v1/model-switch |
-    python3 -c 'import json,sys; assert {m["id"] for m in json.load(sys.stdin)["models"]} == {"qwen3.8-flash-next", "qwen4-35b-a3b-nvfp4", "hy4-flash", "mistral-small-4", "inkling-2-mini-uncensored-nvfp4"}'
+    python3 -c 'import json,sys; assert {m["id"] for m in json.load(sys.stdin)["models"]} == {"qwen3.8-flash-next", "qwen4-35b-a3b-nvfp4", "hy4-flash", "inkling-2-mini-uncensored-nvfp4"}'
 python3 - "$conf" "$work/candidate" <<'PY'
 from pathlib import Path
 import re

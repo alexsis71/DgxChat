@@ -10,10 +10,6 @@ models:
     cmd: /usr/bin/python3 /home/alex/model-switch/llama-swap-v273/lifecycle.py start qwen
     cmdStop: /usr/bin/python3 /home/alex/model-switch/llama-swap-v273/lifecycle.py stop qwen
     proxy: http://127.0.0.1:18038
-  mistral-small-4:
-    cmd: /usr/bin/python3 /home/alex/model-switch/llama-swap-v273/lifecycle.py start mistral
-    cmdStop: /usr/bin/python3 /home/alex/model-switch/llama-swap-v273/lifecycle.py stop mistral
-    proxy: http://127.0.0.1:18003
   qwen4-35b-a3b-nvfp4:
     cmd: /usr/bin/python3 /home/alex/model-switch/llama-swap-v273/lifecycle.py start qwen4
     cmdStop: /usr/bin/python3 /home/alex/model-switch/llama-swap-v273/lifecycle.py stop qwen4
@@ -30,4 +26,4 @@ groups:
   text:
     swap: true
     exclusive: true
-    members: [qwen3.8-flash-next, mistral-small-4, qwen4-35b-a3b-nvfp4, hy4-flash, inkling-2-mini-uncensored-nvfp4]
+    members: [qwen3.8-flash-next, qwen4-35b-a3b-nvfp4, hy4-flash, inkling-2-mini-uncensored-nvfp4]
