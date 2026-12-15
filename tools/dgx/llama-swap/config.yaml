@@ -22,8 +22,12 @@ models:
     cmd: /usr/bin/python3 /home/alex/model-switch/llama-swap-v273/lifecycle.py start hy4
     cmdStop: /usr/bin/python3 /home/alex/model-switch/llama-swap-v273/lifecycle.py stop hy4
     proxy: http://127.0.0.1:18044
+  inkling-2-mini-uncensored-nvfp4:
+    cmd: /usr/bin/python3 /home/alex/model-switch/llama-swap-v273/lifecycle.py start inkling
+    cmdStop: /usr/bin/python3 /home/alex/model-switch/llama-swap-v273/lifecycle.py stop inkling
+    proxy: http://127.0.0.1:18046
 groups:
   text:
     swap: true
     exclusive: true
-    members: [qwen3.8-flash-next, mistral-small-4, qwen4-35b-a3b-nvfp4, hy4-flash]
+    members: [qwen3.8-flash-next, mistral-small-4, qwen4-35b-a3b-nvfp4, hy4-flash, inkling-2-mini-uncensored-nvfp4]

@@ -29,6 +29,8 @@ PROFILES = {
     'hy4': Profile('hy4-flash', 'Hy4 Flash', 'hy4-flash', port=18044, exclusive_image=True),
     'mistral': Profile('mistral-small-4', 'Mistral Small 4', 'mistral-small4-llama-swap',
                        port=18003, min_memory=82, exclusive_image=True),
+    'inkling': Profile('inkling-2-mini-uncensored-nvfp4', 'Inkling 2 Mini Uncensored NVFP4',
+                       'inkling2-mini-uncensored-nvfp4', port=18046, min_memory=76),
 }
 BY_MODEL = {profile.model: profile for profile in PROFILES.values()}
 ALIASES = {'qwen4-35b-a3b-nvfp': PROFILES['qwen4'].model}
